@@ -23,13 +23,39 @@
 - isthmus `compatibility.json`은 아직 schemagraph 0.7.0을 고정한다. 갱신은 isthmus 저장소의 일이다.
 - 브랜치 `ccr-37904670-hxdjsx`는 `origin/main` `f670995`(PR #64 머지)에서 다시 시작한 라운드 6 작업이며
   [PR #65](https://github.com/ictechgy/schemagraph/pull/65)다. 커밋: `63f9384`(parser, T-SQL 선언 모드), `8193271`(parser, 세미콜론 없는
-  `RECEIVE`), `012e184`(문서, push됨), PR #65 리뷰 반영 `0b7f1fb`(parser, SF1·nit)와 문서 커밋(아래 "PR #65 리뷰 반영" 절, push 전).
+  `RECEIVE`), `012e184`(문서, push됨), PR #65 리뷰 반영 `0b7f1fb`(parser, SF1·nit)·`9b98c1d`(문서, push됨), 재확인 반영 문서 커밋(아래
+  "PR #65 재확인 반영" 절, push 전).
   라운드 5의 커밋 목록은 PR #64에, 라운드 4의 커밋 목록은 PR #63에 있다.
 - 원격에 이 세션과 무관한 브랜치 `fix/postgres-ascii-identifier-fold`(`5ff7a51`, 다른 세션, 2026-11-22, PR 없음)가 있다.
   후속 후보의 PostgreSQL 미인용 식별자 ASCII 접기(`scope.rs` `name()`)를 다룬다. 겹치지 않게 라운드 4·5는 그 항목과
   `scope.rs`를 건드리지 않았다. 그 브랜치(병합 기준 `1365d37`)는 `parser/src/lib.rs`의 `as_dollar_body_end`·`search_path_entry`
   근처만 고쳐 라운드 5·6의 `lib.rs` 변경(절차형 추출기와 T-SQL 끊기 규칙)과 겹치는 덩어리가 없다. 함께 머지하면
   RELEASE-NOTES·HANDOFF 충돌을 확인한다.
+
+### PR #65 재확인 반영 (2026-11-28, 문서만)
+
+`9b98c1d` 좁은 재확인은 SF1이 고쳐졌고 새 거짓 간선이 없음을 확인했다(정의문 머리로 감싼 퍼즈 6,000개에서 브랜치 거짓 접기 0, main은
+1,500개당 49–75; trigger·함수 변경 없거나 맞음; 다른 방언 같음; 코퍼스 재현). 문서 should-fix 1과 nit 2를 문서로만 반영했다(코드 변경
+없음). 예시는 `9b98c1d`과 main을 다시 빌드해 확인했다.
+
+- 문서 should-fix: `WITH EXECUTE AS` 몸체에서 미추출 수가 main보다 주는 일은 "두 몸체"보다 훨씬 잦다(재확인의 머리 퍼즈에서 1,500개당
+  10–15개). 예: `CREATE PROCEDURE s.p WITH EXECUTE AS OWNER AS DECLARE @s nvarchar(200) = N'UPDATE audit SET name = 1'; CLOSE c; EXEC(@s);`는
+  main `partial []`(미추출 1), 브랜치 `complete [writes audit]`. main은 잘못된 `AS` 뒤 텍스트(`OWNER AS DECLARE @s …`)를 선언으로 읽어 `@s`를
+  선언하지 못했고 그래서 `EXEC(@s)`를 셌다. 근거는 동치다: 옵션 없는 판도 문장 추출기로 읽히면(통째 파싱 실패, 또는 `DECLARE`·`EXEC`·
+  `EXECUTE`·`SET @…`) 머리 뒤 텍스트가 같아 간선과 미추출 수가 같다. RELEASE-NOTES·PR에서 "두 몸체" 틀을 지우고 이 동치를 적었다. `DECLARE`
+  기본값에 묻힌 세미콜론 없는 `RECEIVE` 2개(퍼즈 1, `adv2` r22)는 같은 몸체의 세미콜론 판과 같다는 예로 남겼다.
+- Nit 1(남은 틈, main부터): 머리 끝 `IS` 찾기는 `find_top_level`이라 `@` 이름을 건너뛰지 않는다. `CREATE PROCEDURE s.p @is int AS UPDATE
+  orders …; UPDATE customers …;`는 머리를 `@is`의 `is`에서 끝낸다 — 이제 그 조각을 세어 `partial`이고, main은 `writes orders`를 잃은 채
+  `complete`였다. `@id AS int` 옆 후속 후보에 적었다.
+- Nit 2(문구): "옵션 없는 판과 같은 간선"은 늘 참이 아니다. 머리의 `EXEC`·`EXECUTE` 단어만으로도 `needs_procedural_recovery`가 몸체를 문장
+  추출기로 보내, 옵션 없는 판이 sqlparser로 통째 읽히면 다를 수 있다. 예: `create procedure s.p with exec as caller as DBCC … OPEN c IF @m = 1
+  BEGIN INSERT INTO log (msg) SELECT name FROM customers END`는 `partial []`, 옵션 없는 판은 `partial [reads customers, writes log]`(main도 같고
+  세어짐). RELEASE-NOTES 문장을 옵션 없는 판도 추출기로 읽히는 경우로 좁혔다.
+- 함께 기록(남은 틈): 몸체 `AS`가 없는 T-SQL 함수 머리(`CREATE FUNCTION f() RETURNS int WITH EXECUTE AS CALLER BEGIN …`)에서는
+  `tsql_routine_body_as`가 몸체 안까지 `AS`를 찾는다. 결과는 세어진다 — `… WITH EXECUTE AS CALLER BEGIN DECLARE @n int; SELECT @n = COUNT(*)
+  FROM orders; RETURN @n; END`는 `reads orders`를 남긴 채 `partial`이다(main은 `EXECUTE AS`의 `AS`에서 잘라 뒤를 선언으로 삼키고 `complete`).
+  `AS` 없는 함수 머리는 main부터 잘못 자른다. 최상위 `BEGIN`에서 찾기를 멈추면 좁힐 수 있다.
+- 확인: `cargo fmt --all -- --check` 통과(문서만 바뀜).
 
 ### PR #65 리뷰 반영 (2026-11-28)
 
@@ -1051,7 +1077,11 @@ PR #59는 GLM 리뷰 없이 머지됐다.
    - (라운드 5에서 확인, main부터) T-SQL 정의문 머리의 `WITH EXECUTE AS OWNER`로 `CREATE PROCEDURE p @id int = 1 WITH EXECUTE AS OWNER AS
      BEGIN UPDATE audit …; END`가 `unsupported`이던 것은 PR #65 리뷰 반영에서 고쳤다(`writes audit`, `complete`). 괄호 없는 머리의 매개변수
      `@id AS int`는 여전히 머리 끝을 첫 `AS`로 자른다 — 그 뒤 `int AS BEGIN TRY UPDATE audit …` 조각을 이제 미추출로 세어 `partial`이다(main은
-     같은 몸체가 `unsupported`, 간선 없음). `@변수` 바로 뒤 `AS`를 건너뛰면 되찾을 수 있지만 `AS` 없는 함수 머리와 함께 확인해야 한다. MySQL `WHILE … DO … END WHILE`은 절차형 추출기로 가는 몸체에서
+     같은 몸체가 `unsupported`, 간선 없음). `@변수` 바로 뒤 `AS`를 건너뛰면 되찾을 수 있지만 `AS` 없는 함수 머리와 함께 확인해야 한다.
+     머리 끝 `IS` 찾기(`find_top_level`)도 `@` 이름을 건너뛰지 않아 `CREATE PROCEDURE s.p @is int AS UPDATE orders …; …`를 `@is`에서 자른다
+     (이제 세어 `partial`; main은 `writes orders`를 잃은 `complete`). `WITH EXECUTE AS`가 있고 몸체 `AS`가 없는 함수 머리에서는
+     `tsql_routine_body_as`가 몸체 안까지 찾는다(세어짐) — 최상위 `BEGIN`에서 멈추면 좁힐 수 있다. 머리의 `EXEC`·`EXECUTE` 단어만으로 몸체가
+     문장 추출기로 가, 옵션 없는 판이 통째 파싱되는 몸체와 결과가 다를 수 있다(세어짐, main부터). MySQL `WHILE … DO … END WHILE`은 절차형 추출기로 가는 몸체에서
      `DO`를 몰라 루프 안 문장을 미추출로 센다.
    - (PR #63 좁은 재리뷰) 거절된 MySQL DELETE 안의 함수 호출과, 앞에 WITH가 붙은 거절 DELETE의 CTE 컬럼 읽기는 남는다. `=` 리셋은 비교도
      대입으로 봐 참인 접기를 버릴 수 있다(`partial`).
