@@ -2342,9 +2342,13 @@ fn extract_procedural_statements(
     let mut stmts: Vec<String> = Vec::new();
     let mut unextracted = 0usize;
     // DECLARE/IS 섹션 안의 조각은 선언문 — 의존 대상이 아니라 미추출로 세지
-    // 않되, DEFAULT/:= 안의 서브쿼리는 추출한다.
+    // 않되, DEFAULT/:= 안의 서브쿼리는 추출한다. T-SQL에는 선언 섹션이 없어 `DECLARE` 문장 하나에서만
+    // 참이다(`tsql_declaration_closes`).
     let mut in_declare = starts_in_declare;
     for chunk in split_top_level(body) {
+        if tsql_declaration_closes(state) {
+            in_declare = false;
+        }
         let mut rest = chunk;
         loop {
             // 주석이 선두를 가리면 문장 머리 판별이 깨져 조각째 버려진다 —
@@ -2380,6 +2384,8 @@ fn extract_procedural_statements(
                     {
                         extract_decl_default(&rest[..end], &mut stmts, state);
                         rest = &rest[end..];
+                        // 끊은 뒤는 다음 문장이다 — 선언으로 읽지 않는다(`tsql_declaration_closes`).
+                        in_declare = false;
                     }
                 }
                 "END" => {
@@ -2659,6 +2665,19 @@ fn assign_tsql_variable(name: &str, lhs: &str, rhs: &str, state: &mut Extraction
 /// T-SQL이 아니거나 뒤에 다음 문장이 없으면 `None`이다.
 fn tsql_declaration_end(after_declare: &str, state: &ExtractionState) -> Option<usize> {
     tsql_statement_end(after_declare, state)
+}
+
+/// 이 방언에서 선언 모드가 `DECLARE` 문장 하나로 끝나, 다음 `;` 조각이나 그 문장이 끊긴 뒤(`tsql_declaration_end`)로
+/// 이어지지 않는가.
+///
+/// PL/pgSQL·PL/SQL의 `DECLARE`·`IS` 섹션은 `;`로 끝나는 선언 여럿을 담지만, T-SQL `DECLARE`는 문장 하나이고 선언
+/// 섹션이 없다. 선언 모드가 `;` 너머로 이어지면, `DECLARE @m int; RECEIVE TOP (1) @s = message_body FROM q;
+/// EXEC(@s);`처럼 추출기가 갈래로 읽지 않는 문장이 선언으로 읽혔다. 그러면 `RECEIVE`의 대입을 버리지 않아 뒤
+/// `EXEC(@s)`를 선언 때 값으로 접는 거짓 쓰기 간선이 생겼고, 그런 문장(`SAVE TRANSACTION`·`DBCC`·레이블 뒤 문장)은
+/// 미추출로 세지 않은 채 사라졌다. 다른 문장 뒤에서처럼 모르는 문장으로 읽어 세게 한다. T-SQL에서는 몸체가 선언
+/// 모드로 시작하지 않는다(`quoted_routine_body`가 T-SQL 문자열 몸체를 찾지 않는다).
+fn tsql_declaration_closes(state: &ExtractionState) -> bool {
+    state.dialect == constant_sql::TextDialect::MsSql
 }
 
 /// T-SQL `SELECT`·`UPDATE`·`DELETE`·`MERGE` 문장(`statement`, 머리 단어 `head`부터) 바로 뒤에 세미콜론 없이 붙은

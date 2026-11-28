@@ -2675,6 +2675,65 @@ fn tsql_update_set_list_does_not_stop_at_throw_or_call_columns() {
     }
 }
 
+/// T-SQL `DECLARE`는 문장 하나라 선언 모드가 `;` 너머나 끊긴 `DECLARE` 뒤로 이어지지 않는다. 이전에는 뒤 조각의
+/// `RECEIVE TOP (1) @s = …`를 선언으로 읽어 `@s`를 버리지 않았고, `EXEC(@s)`가 선언 때 값의 거짓 `writes audit`가
+/// 됐다(main부터). 추출기가 모르는 문장(`SAVE TRANSACTION`·`DBCC`·레이블 뒤 문장)은 미추출로 세지 않은 채 사라졌다
+/// — 이제 다른 문장 뒤에서와 같이 센다. PL/pgSQL 선언 섹션은 이전처럼 `;` 너머로 이어진다.
+#[test]
+fn tsql_declaration_mode_ends_with_the_declare_statement() {
+    let stale = "DECLARE @s nvarchar(100) = N'UPDATE audit SET name = 1'; ";
+    let receive = "RECEIVE TOP (1) @s = message_body FROM q";
+    for middle in [
+        "DECLARE @m int; ",
+        "DECLARE @m int = 1, @n int = 2; ",
+        "DECLARE @m int; SET @m = 1; ",
+        "DECLARE @m int; PRINT 'x'; ",
+        "BEGIN DECLARE @m int; ",
+        "declare @m int; /* c */ ",
+        "DECLARE @m int OPEN c ",
+    ] {
+        let body = format!("{stale}{middle}{receive}; EXEC(@s);");
+        let facts = routine_edges_and_state(&body, "sqlserver");
+        assert!(
+            !facts.0.iter().any(|edge| edge == "Writes s.audit"),
+            "{body}: {facts:?}"
+        );
+        assert_eq!(facts.1, AnalysisState::Partial, "{body}: {facts:?}");
+    }
+    // 변수에 값을 넣지 않는 `RECEIVE`는 `@s`를 바꾸지 않는다 — 선언 때 값으로 접는 것이 맞다.
+    let body = format!("{stale}DECLARE @m int; RECEIVE * FROM q; EXEC(@s);");
+    let facts = routine_edges_and_state(&body, "sqlserver");
+    assert!(
+        facts.0.iter().any(|edge| edge == "Writes s.audit"),
+        "{body}: {facts:?}"
+    );
+    for statement in [
+        "SAVE TRANSACTION sp",
+        "DBCC CHECKIDENT ('orders', RESEED, 0)",
+        "retry: UPDATE orders SET amount = (SELECT max(id) FROM customers)",
+    ] {
+        let tail = format!("{statement}; UPDATE customers SET name = 'x';");
+        let declared = routine_edges_and_state(&format!("DECLARE @n int; {tail}"), "sqlserver");
+        assert_eq!(
+            declared.1,
+            AnalysisState::Partial,
+            "{statement}: {declared:?}"
+        );
+        assert_eq!(
+            declared,
+            routine_edges_and_state(&format!("SET NOCOUNT ON; {tail}"), "sqlserver"),
+            "{statement}"
+        );
+    }
+    let graph = scan_routine_kind(
+        "DECLARE n int; c CURSOR FOR SELECT name FROM customers; BEGIN UPDATE orders SET amount = n; END",
+        "postgres",
+        "plpgsql",
+        "procedure",
+    );
+    assert!(edge(&graph, "s.mutate", "s.customers", EdgeKind::Reads));
+}
+
 /// T-SQL 스칼라 함수와 다중 문장 테이블 반환 함수의 머리는 `AS`를 생략할 수 있다(`CREATE FUNCTION f(@a int)
 /// RETURNS int BEGIN …`). 그 머리를 블록 밖 문장으로 보아 완전한 함수를 `partial`로 표시하지 않는다. 머리 뒤에
 /// 실제 문장이 있으면 이전처럼 표시한다.
