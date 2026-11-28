@@ -1,6 +1,6 @@
 # HANDOFF.md
 
-## 현재 상태 (2026-11-25, 라운드 5 작업 브랜치)
+## 현재 상태 (2026-11-28, 라운드 6 작업 브랜치)
 
 - 발행본은 **0.9.0**이다. 태그 `v0.9.0` = `fad8e9d`([#58](https://github.com/ictechgy/schemagraph/pull/58)).
   그 커밋의 [CI](https://github.com/ictechgy/schemagraph/actions/runs/41583763434)·
@@ -10,7 +10,8 @@
 - [PR #59](https://github.com/ictechgy/schemagraph/pull/59)(`bdac8a6`, 2026-11-09),
   [PR #61](https://github.com/ictechgy/schemagraph/pull/61)(`b8e4054`, 2026-11-16),
   [PR #62](https://github.com/ictechgy/schemagraph/pull/62)(`1365d37`, 2026-11-22),
-  [PR #63](https://github.com/ictechgy/schemagraph/pull/63)(`96d5c4f`, 2026-11-22)이 `main`으로 스쿼시 머지됐다.
+  [PR #63](https://github.com/ictechgy/schemagraph/pull/63)(`96d5c4f`, 2026-11-22),
+  [PR #64](https://github.com/ictechgy/schemagraph/pull/64)(`f670995`, 2026-11-26)이 `main`으로 스쿼시 머지됐다.
   아직 발행하지 않았다. RELEASE-NOTES `# Unreleased`가 미발행 변경 목록의 정본이다: facts의 스키마 필터·교환
   불가 식별자 범위 공백과 SQLite 예약 관계 선언, COPY 테이블·컬럼 간선, SQLite 수집기 3종 수정(네이티브·Go·JDBC),
   대소문자 접기 방언의 관계·routine 해석과 몸체 캐시 지문, 서버 대소문자 규칙 수집(`context.lower_case_table_names`·
@@ -20,16 +21,95 @@
   crates.io에는 0.7.1·0.8.0·0.8.1이 없고, Maven Central에는 0.7.1이 없다(2026-11-03 조회).
   GitHub Release v0.1.0–v0.3.0에는 첨부 아카이브가 없다(2026-11-09 조회). 누락 버전은 다시 게시하지 않는다.
 - isthmus `compatibility.json`은 아직 schemagraph 0.7.0을 고정한다. 갱신은 isthmus 저장소의 일이다.
-- 브랜치 `ccr-37904670-hxdjsx`는 `origin/main` `96d5c4f`(PR #63 머지)에서 다시 시작한 라운드 5 작업이며
-  [PR #64](https://github.com/ictechgy/schemagraph/pull/64)다. 커밋: `3cf7882`(parser, T-SQL END 꼬리·OPEN), `17ce099`(parser, T-SQL
-  routine 블록 밖), `cbccc61`(parser, 문자열 별칭), `bb29526`(문서, push됨), PR #64 리뷰 반영 `e3dd771`(B1·B2·S2·N1)·`5e55e28`(S1·N2)·
-  `ecefcd7`(문서, push됨), 재검토 반영 `fbea4cd`(blocker·S-a)·`a69fcba`(S-b)·`2e27f23`(문서), 2차 재검토 반영 `5367217`(S1·N1)과 그
-  문서 커밋(아래 "PR #64 2차 재검토 반영" 절, push 전).
-  라운드 4의 커밋 목록은 PR #63에 있다.
+- 브랜치 `ccr-37904670-hxdjsx`는 `origin/main` `f670995`(PR #64 머지)에서 다시 시작한 라운드 6 작업이다(push·PR 전).
+  커밋: `63f9384`(parser, T-SQL 선언 모드), `8193271`(parser, 세미콜론 없는 `RECEIVE`), 문서 커밋(아래 "라운드 6" 절).
+  라운드 5의 커밋 목록은 PR #64에, 라운드 4의 커밋 목록은 PR #63에 있다.
 - 원격에 이 세션과 무관한 브랜치 `fix/postgres-ascii-identifier-fold`(`5ff7a51`, 다른 세션, 2026-11-22, PR 없음)가 있다.
   후속 후보의 PostgreSQL 미인용 식별자 ASCII 접기(`scope.rs` `name()`)를 다룬다. 겹치지 않게 라운드 4·5는 그 항목과
   `scope.rs`를 건드리지 않았다. 그 브랜치(병합 기준 `1365d37`)는 `parser/src/lib.rs`의 `as_dollar_body_end`·`search_path_entry`
-  근처만 고쳐 라운드 5의 `lib.rs` 변경과 겹치는 덩어리가 없다. 함께 머지하면 RELEASE-NOTES·HANDOFF 충돌을 확인한다.
+  근처만 고쳐 라운드 5·6의 `lib.rs` 변경(절차형 추출기와 T-SQL 끊기 규칙)과 겹치는 덩어리가 없다. 함께 머지하면
+  RELEASE-NOTES·HANDOFF 충돌을 확인한다.
+
+### 라운드 6 (2026-11-28)
+
+HANDOFF 후속 후보 가운데 사용자 결정이 필요 없는 정확성 항목 하나(T-SQL 선언 모드가 `;` 너머로 이어지는 거짓 접기)와, 그것을 공격하다
+찾은 같은 뿌리의 세미콜론 없는 판(main부터)을 골랐다. 근거와 결과의 정본은 RELEASE-NOTES `# Unreleased`의 두 항목("statements after a
+`DECLARE` are no longer read as declarations", "Semicolon-free T-SQL `RECEIVE`")이다. 재현은 모두 origin/main(`f670995`)을 따로 빌드한
+바이너리로 `scan --document`를 돌린 것이다(세션 scratchpad `r6-schemagraph/work/`의 `run.py`, 카탈로그 `s.orders`·`customers`·`audit`·
+`log`·`items`).
+
+- parser `63f9384` — T-SQL 선언 모드. 재현: `DECLARE @s nvarchar(100) = N'UPDATE audit SET name = 1'; DECLARE @m int; RECEIVE TOP (1)
+  @s = message_body FROM q; EXEC(@s);`가 `writes s.audit`·`complete`. 절차형 추출기의 `in_declare`는 PL/pgSQL·PL/SQL 선언 섹션용이라
+  `BEGIN`이나 `is_statement_head` 문장(DML·`COMMIT`·`ALTER`·`DROP` 등)까지 `;`를 넘어 이어졌고, `SET`·`EXEC`·`PRINT`·`OPEN` 같은
+  갈래는 끄지 않았다. 그래서 갈래 없는 T-SQL 문장(`RECEIVE`·`SAVE TRANSACTION`·`DBCC`·`BULK INSERT`·`BACKUP`·`END CONVERSATION @h`의
+  `@h`·레이블 뒤 문장)이 `extract_decl_default`로 선언처럼 읽혀 대입을 버리지 않고 미추출로도 세지 않았다. 수정: T-SQL에서는 `;` 조각마다,
+  그리고 세미콜론 없는 `DECLARE`가 `tsql_declaration_end`로 끊긴 뒤에 선언 모드를 끈다(`tsql_declaration_closes`). 그런 문장은 다른 문장
+  뒤에서와 같이 모르는 문장 갈래로 가서 `=` 대입 변수를 버리고 미추출로 센다. `RECEIVE`가 메시지를 받으면 `@s`가 바뀌므로 선언 때 값
+  접기는 확정이 아니다(빈 큐면 옛 값이 남는다) — `SELECT @s = …`·`FETCH … INTO`처럼 값을 버리고 동적 SQL을 미추출로 센다.
+  대가(세어짐): 그런 문장이 든 몸체는 `complete`(간선 없으면 `unsupported`)에서 `partial`이 된다. `DECLARE @n int; retry: UPDATE orders
+  SET amount = (SELECT max(id) FROM customers);`는 선언 읽기가 우변 하위 질의로 얻던 참 `reads customers`를 잃는다(`writes orders`는
+  main에서도 없었다). 다른 문장 뒤의 같은 레이블 문장과 결과가 같아진다.
+  테스트: `tsql_declaration_mode_ends_with_the_declare_statement`(거짓 접기 7꼴, 값을 넣지 않는 `RECEIVE *`는 접기 유지, `SAVE
+  TRANSACTION`·`DBCC`·레이블 뒤 문장이 `SET NOCOUNT ON` 뒤와 같음, 세미콜론 없는 `DECLARE @n int OPEN c SAVE TRANSACTION sp UPDATE …`,
+  PL/pgSQL 선언 섹션의 `c CURSOR FOR SELECT …` 읽기 유지).
+- parser `8193271` — 세미콜론 없는 `RECEIVE`. `63f9384`만으로는 `DECLARE @m int RECEIVE TOP (1) @s = … FROM q EXEC(@s)`, `SET @m = 1
+  RECEIVE …; EXEC(@s);`, `SET NOCOUNT ON RECEIVE …; EXEC(@s);`, `EXEC p RECEIVE …; EXEC(@s);`가 거짓 `writes audit`로 남았다(main부터).
+  `RECEIVE`는 예약어가 아니라 끊기 머리가 아니어서 앞 문장 텍스트에 묻혔다. 수정: `RECEIVE` 뒤가 `TOP`·`*`·`@`면(`opens_tsql_receive`,
+  `tsql_swallows_statement`가 쓰던 조건) 다음 문장 머리로 끊는다(`is_tsql_statement_cut` — `next_statement_start`와
+  `starts_with_tsql_statement_head`가 같은 규칙을 쓰므로 `END` 꼬리로도 먹지 않는다). 추출기에 T-SQL `RECEIVE` 갈래를 두어 다음 문장
+  머리까지의 텍스트에서 `=` 대입 변수를 버리고 미추출로 센 뒤 계속 꺼낸다. 끊기만 넣은 첫 판은 `RECEIVE`가 모르는 문장 갈래로 가서 조각
+  끝까지를 삼켜, 뒤 문장의 참 간선(`MERGE`·`UPDATE`·`TRY` 블록)을 잃고 미추출 수가 2→1로 줄어드는 몸체가 생겨 버렸다. 세미콜론으로 끝난
+  `RECEIVE`는 `63f9384`와 결과가 같다(대항 a01–a40이 같음). 이 갈래는 `RECEIVE` 텍스트의 `=` 대입만 버린다 — 그 텍스트에는 끊기 머리가
+  아닌 문장(`SAVE TRANSACTION`·`RETURN`·레이블·`CREATE TABLE`)이 남을 수 있고, main의 다른 문장 갈래와 같은 틈이다(예: `RECEIVE … FROM q
+  RETURN SET @s = N'…' EXEC(@s)`는 `RETURN` 뒤 문장을 접는다 — 세미콜론 판은 main에서도 그렇다).
+  테스트: `tsql_receive_is_a_statement_boundary_without_semicolons`(세미콜론 없는 6꼴이 세미콜론 판과 같고 거짓 접기 없음, `RECEIVE` 뒤
+  `UPDATE`·`END` 뒤 `RECEIVE`·`RECEIVE *` 뒤 접기가 세미콜론 판과 같음, `GOTO receive`는 문장이 아님).
+- 두 테스트 모두 origin/main parser 소스에서 실패하고, 둘째는 `63f9384` parser 소스에서도 실패한다. 변이 15종(세션 scratchpad
+  `r6-schemagraph/work/mutate.py`·`mut2.json`·`mut3.json`): 조각 경계 끄기 없음·끊긴 뒤 끄기 없음·모든 방언에서 끄기·끄지 않기, 끊기에서
+  `RECEIVE` 뺌·`RECEIVE` 갈래 없음·갈래가 조각 끝까지 읽기·갈래가 평가를 끔·갈래가 세지 않음·갈래가 대입을 버리지 않음·`receive`를 늘
+  문장으로·`TOP`/`*`/`@` 조건 하나씩 뺌·`END` 꼬리 판정에서 `RECEIVE` 뺌. 모두 잡힌다. 끊긴 뒤 끄기와 `END` 꼬리 판정 변이는 처음에 살아남아
+  세미콜론 없는 `DECLARE … OPEN c SAVE TRANSACTION sp UPDATE …`와 `END {RECEIVE} UPDATE …` 사례를 더했다.
+- 대항 입력(`adv.py` 188개, `adv2.py` 72개; main·`63f9384`·최종 바이너리): `DECLARE` 뒤 `RECEIVE` 28꼴(사이에 `SET`·`EXEC`·`PRINT`·
+  `WAITFOR`·`GOTO`·`OPEN`·`FETCH`·`SAVE`·`DBCC`·`END/MOVE/GET CONVERSATION`·`EXECUTE AS`·`REVERT`, `BEGIN`, 소문자, `[@m]`), `RECEIVE`
+  변형(소문자, 두 변수, `CAST`, `*`, 주석 낀 `=`, `INTO @t`, `TOP (@m)`, `WAITFOR (RECEIVE …)`, 새 값 대입 뒤), 세미콜론 없는 15꼴, 모르는
+  문장 30종 × 앞(`DECLARE`·`DECLARE; SET`·`SET NOCOUNT ON`·`BEGIN DECLARE`), 정의문 전체 10개, 다른 방언 4개, `RECEIVE` 경계 30쌍
+  (`WHERE`, `INTO`, 붙여 쓴 `TOP(1) @s=`, 컬럼·커서·레이블·`GLOBAL` 커서 이름 `receive`, 문자열·주석·`[receive]`, `IF`·`RETURN`·`TRY`·
+  DML·CTE가 뒤에 옴, `EXEC p @s OUTPUT`·`GET CONVERSATION GROUP` 앞, `CREATE PROCEDURE`), 다른 방언 12개. main 대비 사라진 간선은
+  `RECEIVE`가 바꾼 `@s`의 옛 값 접기(`writes audit`+컬럼) 55몸체와 위 레이블 대가(`reads customers`) 6몸체뿐이다. 더해진 간선은 5몸체이고
+  모두 세미콜론 판이 main에서도 내는 간선이다: 세미콜론 없는 `RECEIVE` 뒤 DML·CTE 2, `RECEIVE` 뒤 새 값 대입 접기 1, `RECEIVE`가 앞
+  `DECLARE @t … = N'…'` 텍스트에 묻혀 잃던 `@t` 접기 1, `RETURN` 뒤 대입 접기 1. `RECEIVE *`·`INTO @t`만 쓴 몸체의 `writes audit`(참)는 남는다.
+  최종 바이너리에서 세미콜론 없는 판과 세미콜론 판의 간선·상태가 다른 쌍은 4개이고 모두 main과 같다(커서 `receive` 선언 질의 2,
+  레이블 1, `SELECT receive * 2 …` 1 — round 5의 보수 오인).
+- 코퍼스(`corpus.py`, 1,612개): parser 테스트가 실제로 스캔한 routine 몸체 678개(테스트 실행 중 몸체를 덤프하는 임시 계측으로 수확, 커밋
+  안 함), SQL Server fixture procedure 9개의 세미콜론 있는 판·지운 판, chinook SQL Server 정확도 질의 16개, 고정 시드 T-SQL 조합 900개.
+  T-SQL 1,289개를 SQL Server로 돌리면 98개가 바뀌고 사라진 간선·origin은 0이다: 93개가 미추출을 더 센다(`complete`→`partial` 21,
+  `unsupported`→`partial` 23), 6개는 세미콜론 없는 텍스트가 숨기던 참 간선을 얻는다. 테스트 몸체 중 바뀐 것은 라운드 5 가드 테스트의
+  `BULK INSERT`·`SAVE TRANSACTION` 두 개(`writes audit` 단언은 그대로, `partial`)다. fixture·chinook은 같다. 미추출 수가 준 몸체는 없다.
+- 방언 격리: T-SQL 1,289개를 MySQL·MariaDB·PostgreSQL·Oracle·SQLite·H2·Db2·Informix·generic으로 돌린 11,601개, 대항 260개 × 9방언
+  2,340개가 main과 간선·origin·상태·진단·한계가 모두 같다. 다른 방언 몸체(코퍼스 323개)도 같다.
+- 시간(디버그, 5회 최소, main → 최종): 세미콜론 없는 `RECEIVE` 1천·2천·4천 개 0.09·0.19·0.33초 → 0.06·0.10·0.16초, 세미콜론 판
+  0.08·0.18·0.28 → 0.09·0.12·0.19초, `DECLARE; SAVE TRANSACTION;` 0.05·0.16·0.29 → 0.07·0.17·0.26초, 세미콜론 없는 `DECLARE … RECEIVE …
+  UPDATE …` 0.14·0.21·0.45 → 0.20·0.28·0.53초, `SET @m = 1 RECEIVE * FROM q PRINT 'x'` 0.05·0.10·0.26 → 0.08·0.09·0.16초. 모두 선형이다.
+- `--cache-dir`: 대항 T-SQL 244개를 한 문서로 캐시 없이·cold·warm 돌린 graph.json이 같다(hits 244). 캐시 이름공간에 실행 파일 해시가
+  들어가 엔진이 바뀌면 옛 항목을 쓰지 않는다.
+- 검증(Rust 1.97.0, `CARGO_PROFILE_DEV_DEBUG=0`, `-j 2`): `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked
+  -- -D warnings`, `cargo test --workspace --locked` 762개 통과(760 + 2). 중간 커밋 `63f9384`도 parser 테스트 267·clippy·fmt를 따로
+  통과했다. 실제 PostgreSQL 16.15(시스템 패키지 바이너리, `postgres` 계정으로 `/tmp/sg-r6-pg`에서 실행, 끝나고 지움): PG 골든 diff 0(main·
+  최종), `verify-dynamic-sql.py`·`verify-document-versions.py` 통과, `verify-accuracy.py --sqlglot --suite all --strict` 실패 0(chinook 23·
+  pagila 20+28; main과 다른 곳은 바이너리 해시와 sqlglot 어댑터 오류 목록 순서뿐). SQLite 3.53.1(Python `sqlite3`로 fixture 적용) 골든 diff
+  0과 `verify-document-versions.py`(SQLite) 통과. SQL Server fixture 근사 카탈로그(`mssql_fixture.py`, 정의문 원문, 세미콜론 있는 판·지운 판)는
+  main과 graph.json이 바이트 단위로 같고 `verify-dynamic-sql.py … sqlserver`를 통과한다. Python CI 테스트 11개, `test-dml-producers.py`,
+  `test-capture-migration.py`, `verify-contracts.py`(jsonschema 4.23.0·sqlglot 30.18.0), `verify-competitive.py`, `verify-cancellation.py`
+  통과, SKILL.md·라이선스 사본 비교 통과.
+- 돌리지 못한 것: SQL Server·MySQL·MariaDB 실서버와 Docker fixture(Docker 데몬 없음 — T-SQL 판정은 Microsoft 문서의 `RECEIVE`·`DECLARE`
+  문법과 세미콜론 판 대조에 근거한다), DML 정확도 워크플로, JDBC `gradle check`, Go(코드 변경 없음), `verify-html.py`(이 환경의 headless
+  Chrome이 120초 제한에 걸린다 — main 바이너리도 같다), `verify-review-action.py`(SARIF 스키마 내려받기), `verify-external-imports.py`(dbt),
+  `verify-mysql-accuracy.py`, `verify-bridge-facts.py`(isthmus), `cargo package`(패키징 영향 없는 변경이라 공유 기계에서 전체 재빌드를
+  생략), GLM 리뷰.
+- 남은 틈(관찰, main부터, 고치지 않음): `EXEC @s = proc`·`EXECUTE @s = proc`(반환 코드 대입)와 `GET CONVERSATION GROUP @s FROM q`는 `=`
+  대입이 아니거나 호출 인자로 읽혀 `@s`의 옛 값을 버리지 않는다(`DECLARE @s … = N'UPDATE audit …'; EXEC @s = p; EXEC(@s);`가 `writes
+  audit`). 둘 다 SQL 텍스트를 담은 변수에 정수·GUID를 넣는 꼴이라 실사용 영향은 작다고 봤다. T-SQL 레이블(`retry:`)은 여전히 갈래가
+  없어 그 문장이 미추출로 센다.
 
 ### PR #64 2차 재검토 반영 (2026-11-25)
 
@@ -866,16 +946,16 @@ PR #59는 GLM 리뷰 없이 머지됐다.
 - JDBC 프로브의 JUnit 실행은 이 세션에서 Maven Central 429로 의존성을 받지 못해 못 돌렸다.
   바뀐 `CatalogScopeTest.systemSchemasDependOnTheDialect`만 컴파일된 클래스를 직접 실행해 확인했다(수정 전 실패).
 
-## 다음 할 일 (2026-11-25)
+## 다음 할 일 (2026-11-28)
 
 1. 다음 릴리스는 **0.10.0**이다 — `CollectionContext`에 공개 필드가 늘었다. [RELEASING.md](RELEASING.md) 절차로
    GitHub Release·crates.io·Maven Central을 **각각** 게시하고, 채널 표를 실제 조회 결과로 갱신한다.
    crates.io 누락분(0.7.1·0.8.0·0.8.1)은 다시 게시하지 않고 0.10.0이 그 변경을 담는다.
 2. isthmus 쪽 `compatibility.json`의 schemagraph 고정을 올리는 일은 isthmus 저장소에 맡긴다.
-3. 라운드 5 브랜치: push·PR 뒤 CI를 확인하고 머지한다. 이 세션에서 돌리지 못한 검증은 위 "라운드 5 대항 입력·코퍼스·검증"과
-   PR 본문의 Verification 절에 적었다(SQL Server·MySQL 실서버, Docker DB fixture, DML 정확도, JDBC, GLM 리뷰 등). CI의 SQL Server
-   fixture 단계(`verify-dynamic-sql.py … sqlserver`)는 `dynamic_branch`가 `partial`로 바뀐 그래프를 받는다(로컬 근사 카탈로그에서
-   통과 확인). 원격의 `fix/postgres-ascii-identifier-fold`와 함께 머지하면 RELEASE-NOTES·HANDOFF의 충돌을 확인한다.
+3. 라운드 6 브랜치: push·PR 뒤 CI를 확인하고 머지한다. 이 세션에서 돌리지 못한 검증은 위 "라운드 6" 절과 PR 본문의 Verification
+   절에 적었다(SQL Server·MySQL 실서버, Docker DB fixture, DML 정확도, JDBC, `verify-html.py`, GLM 리뷰 등). CI의 SQL Server fixture
+   단계는 로컬 근사 카탈로그에서 main과 같은 그래프였다. 원격의 `fix/postgres-ascii-identifier-fold`와 함께 머지하면 RELEASE-NOTES·
+   HANDOFF의 충돌을 확인한다.
 4. 후속 후보(관찰했지만 고치지 않음):
    - 대소문자 접기 방언(MySQL `lower_case_table_names` 1·2, SQL Server `_CI` collation)은 routine·trigger 몸체의
      객체 단위 간선만 대소문자만 다른 관계로 잇는다. 뷰 몸체와 컬럼 단위 간선(Binder)은 정확 비교라 같은 참조가
@@ -933,8 +1013,8 @@ PR #59는 GLM 리뷰 없이 머지됐다.
      (`promoted_update_factor`·`scope.rs` `promoted_update_target`)은 아직 문서의 별칭 대소문자 규칙을 보지 않고 늘 대소문자를 무시하며,
      대상 철자를 문장 전체 읽기에서 뺀다(main부터; DELETE는 PR #63 리뷰에서 고침). MariaDB의 별칭·CTE 이름 규칙은 확인하지 않았다.
    - (PR #64 2차 재검토) 세미콜론 없는 T-SQL 문장에 다른 문장이 묻히면 몸체의 나머지 동적 SQL을 접지 않는다(세어짐). 묻힌 문장이
-     바꾸는 변수만 버리면 되찾을 수 있다(묻힌 분기·레이블·`DECLARE` 용량을 따로 다뤄야 한다). T-SQL 선언 모드가 `;` 너머로 이어져
-     `DECLARE @m int; RECEIVE TOP (1) @s = … FROM q; EXEC(@s);`가 거짓 `writes audit`다(main부터; 위 "PR #64 2차 재검토 반영" 절).
+     바꾸는 변수만 버리면 되찾을 수 있다(묻힌 분기·레이블·`DECLARE` 용량을 따로 다뤄야 한다). T-SQL 선언 모드가 `;` 너머로 이어지던
+     `DECLARE @m int; RECEIVE TOP (1) @s = … FROM q; EXEC(@s);`의 거짓 `writes audit`는 라운드 6에서 고쳤다(위 "라운드 6" 절).
    - (sqlparser 0.58 한계, 라운드 4에서 확인) T-SQL 문장 사이 `;`는 `END` 앞에서만 생략할 수 있다. `UPDATE a … UPDATE b …`는
      미추출로 세고, 세미콜론 없는 `DECLARE @n int BEGIN TRY …`는 추출기가 DECLARE 조각에 나머지를 삼켜 몸체가 unsupported다(라운드 4
      전후 같음). `DELETE TOP (n) FROM …`과 FROM 없는 `DELETE app.dbo.audit WHERE …`도 파싱하지 못해 미추출이다.
