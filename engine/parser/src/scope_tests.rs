@@ -2725,6 +2725,15 @@ fn tsql_declaration_mode_ends_with_the_declare_statement() {
             "{statement}"
         );
     }
+    // 세미콜론 없는 `DECLARE`가 다음 문장 머리(`OPEN`)에서 끊긴 뒤도 선언이 아니다 — 모르는 문장이 뒤 `UPDATE`를
+    // 선언 텍스트로 삼킨 채 간선 없이 사라지지 않고 미추출로 센다.
+    let tail = "OPEN c SAVE TRANSACTION sp UPDATE customers SET name = 'x'";
+    let declared = routine_edges_and_state(&format!("DECLARE @n int {tail}"), "sqlserver");
+    assert_eq!(declared.1, AnalysisState::Partial, "{declared:?}");
+    assert_eq!(
+        declared,
+        routine_edges_and_state(&format!("SET NOCOUNT ON {tail}"), "sqlserver")
+    );
     let graph = scan_routine_kind(
         "DECLARE n int; c CURSOR FOR SELECT name FROM customers; BEGIN UPDATE orders SET amount = n; END",
         "postgres",
@@ -2732,6 +2741,97 @@ fn tsql_declaration_mode_ends_with_the_declare_statement() {
         "procedure",
     );
     assert!(edge(&graph, "s.mutate", "s.customers", EdgeKind::Reads));
+}
+
+/// 세미콜론 없는 T-SQL에서 `RECEIVE TOP|*|@…`는 앞 문장(`DECLARE`·`SET`·`EXEC`)의 텍스트가 아니라 다음 문장이다.
+/// 이전에는 그 텍스트에 묻혀 `RECEIVE`의 대입을 버리지 않아 `EXEC(@s)`가 선언 때 값의 거짓 `writes audit`가
+/// 됐다(main부터). `RECEIVE` 뒤에 세미콜론 없이 붙은 문장은 그 머리에서 끊어 계속 읽고, `RECEIVE`가 값을 넣지 않은
+/// 변수는 그대로 접는다. 이름으로 쓴 `receive`(`GOTO receive`)는 문장이 아니다.
+#[test]
+fn tsql_receive_is_a_statement_boundary_without_semicolons() {
+    let stale = "DECLARE @s nvarchar(100) = N'UPDATE audit SET name = 1'; ";
+    let receive = "RECEIVE TOP (1) @s = message_body FROM q";
+    for (without, with) in [
+        (
+            format!("DECLARE @m int {receive} EXEC(@s)"),
+            format!("DECLARE @m int; {receive}; EXEC(@s);"),
+        ),
+        (
+            format!("DECLARE @m int; SET @m = 1 {receive}; EXEC(@s);"),
+            format!("DECLARE @m int; SET @m = 1; {receive}; EXEC(@s);"),
+        ),
+        (
+            format!("SET NOCOUNT ON {receive}; EXEC(@s);"),
+            format!("SET NOCOUNT ON; {receive}; EXEC(@s);"),
+        ),
+        (
+            format!("EXEC p {receive}; EXEC(@s);"),
+            format!("EXEC p; {receive}; EXEC(@s);"),
+        ),
+        (
+            format!("PRINT 'x' {receive} EXEC(@s)"),
+            format!("PRINT 'x'; {receive}; EXEC(@s);"),
+        ),
+        (
+            "SET NOCOUNT ON RECEIVE @s = message_body FROM q EXEC(@s)".into(),
+            "SET NOCOUNT ON; RECEIVE @s = message_body FROM q; EXEC(@s);".into(),
+        ),
+    ] {
+        let (without, with) = (format!("{stale}{without}"), format!("{stale}{with}"));
+        let facts = routine_edges_and_state(&without, "sqlserver");
+        assert!(
+            !facts.0.iter().any(|edge| edge == "Writes s.audit"),
+            "{without}: {facts:?}"
+        );
+        assert_eq!(facts.1, AnalysisState::Partial, "{without}: {facts:?}");
+        assert_eq!(
+            facts,
+            routine_edges_and_state(&with, "sqlserver"),
+            "{without}"
+        );
+    }
+    for (without, with) in [
+        (
+            format!("{receive} UPDATE orders SET amount = 0"),
+            format!("{receive}; UPDATE orders SET amount = 0;"),
+        ),
+        (
+            format!("{stale}RECEIVE * FROM q EXEC(@s)"),
+            format!("{stale}RECEIVE * FROM q; EXEC(@s);"),
+        ),
+        // `END` 뒤 `RECEIVE`는 그 `END`의 꼬리가 아니다(`starts_with_tsql_statement_head`).
+        (
+            format!("DECLARE @n int; IF @n = 1 BEGIN PRINT 'x' END {receive} UPDATE orders SET amount = 0"),
+            format!("DECLARE @n int; IF @n = 1 BEGIN PRINT 'x'; END; {receive}; UPDATE orders SET amount = 0;"),
+        ),
+    ] {
+        let facts = routine_edges_and_state(&without, "sqlserver");
+        assert!(
+            facts
+                .0
+                .iter()
+                .any(|edge| edge == "Writes s.orders" || edge == "Writes s.audit"),
+            "{without}: {facts:?}"
+        );
+        // `RECEIVE` 자체는 읽지 못한 문장으로 센다.
+        assert_eq!(facts.1, AnalysisState::Partial, "{without}: {facts:?}");
+        assert_eq!(
+            facts,
+            routine_edges_and_state(&with, "sqlserver"),
+            "{without}"
+        );
+    }
+    for body in [
+        "GOTO receive UPDATE orders SET amount = 0",
+        "GOTO receive; UPDATE orders SET amount = 0;",
+    ] {
+        let facts = routine_edges_and_state(body, "sqlserver");
+        assert!(
+            facts.0.iter().any(|edge| edge == "Writes s.orders"),
+            "{body}: {facts:?}"
+        );
+        assert_eq!(facts.1, AnalysisState::Complete, "{body}: {facts:?}");
+    }
 }
 
 /// T-SQL 스칼라 함수와 다중 문장 테이블 반환 함수의 머리는 `AS`를 생략할 수 있다(`CREATE FUNCTION f(@a int)
