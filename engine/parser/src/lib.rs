@@ -2342,9 +2342,13 @@ fn extract_procedural_statements(
     let mut stmts: Vec<String> = Vec::new();
     let mut unextracted = 0usize;
     // DECLARE/IS 섹션 안의 조각은 선언문 — 의존 대상이 아니라 미추출로 세지
-    // 않되, DEFAULT/:= 안의 서브쿼리는 추출한다.
+    // 않되, DEFAULT/:= 안의 서브쿼리는 추출한다. T-SQL에는 선언 섹션이 없어 `DECLARE` 문장 자신의 텍스트에서만
+    // 참이다 — 정의문 머리의 `AS` 뒤도, `;` 조각 경계 너머도 선언이 아니다(`has_no_declaration_section`).
     let mut in_declare = starts_in_declare;
     for chunk in split_top_level(body) {
+        if has_no_declaration_section(state) {
+            in_declare = false;
+        }
         let mut rest = chunk;
         loop {
             // 주석이 선두를 가리면 문장 머리 판별이 깨져 조각째 버려진다 —
@@ -2369,7 +2373,8 @@ fn extract_procedural_statements(
                     rest = &rest[wlen..];
                 }
                 "DECLARE" | "DEFINE" | "IS" | "AS" => {
-                    in_declare = true;
+                    in_declare =
+                        word.eq_ignore_ascii_case("DECLARE") || !has_no_declaration_section(state);
                     rest = &rest[wlen..];
                     // T-SQL `DECLARE`는 문장 하나다. 세미콜론 없는 조각에서는 뒤 문장이 기본값으로 읽히지
                     // 않게 다음 문장 머리에서 끝내고 계속 꺼낸다(`tsql_declaration_end`).
@@ -2380,6 +2385,8 @@ fn extract_procedural_statements(
                     {
                         extract_decl_default(&rest[..end], &mut stmts, state);
                         rest = &rest[end..];
+                        // 끊은 뒤는 다음 문장이다 — 선언으로 읽지 않는다(`has_no_declaration_section`).
+                        in_declare = false;
                     }
                 }
                 "END" => {
@@ -2508,13 +2515,13 @@ fn extract_procedural_statements(
                     rest = strip_do(rest, wlen, &mut stmts, &mut unextracted, state)
                 }
                 "PROCEDURE" | "FUNCTION" | "PACKAGE" => {
-                    rest = strip_routine_header(rest, wlen, &mut unextracted);
-                    in_declare = true;
+                    rest = strip_routine_header(rest, wlen, &mut unextracted, state);
+                    in_declare = !has_no_declaration_section(state);
                 }
                 "CREATE" => {
                     if create_is_routine_header(rest) {
-                        rest = strip_routine_header(rest, wlen, &mut unextracted);
-                        in_declare = true;
+                        rest = strip_routine_header(rest, wlen, &mut unextracted, state);
+                        in_declare = !has_no_declaration_section(state);
                     } else {
                         // `CREATE TABLE #t (…)` 뒤에 세미콜론 없이 붙은 문장도 이 텍스트에 묻힌다 — 문장 머리
                         // 갈래와 같이 평가를 끈다(`tsql_swallows_statement`).
@@ -2526,6 +2533,21 @@ fn extract_procedural_statements(
                         stmts.push(rest.trim().to_owned());
                         break;
                     }
+                }
+                // T-SQL Service Broker `RECEIVE`는 변수에 값을 넣지만 추출기가 읽지 않는 문장이다. 그 텍스트의 `=`
+                // 대입 변수를 버리고 미추출로 센다. 세미콜론 없이 붙은 다음 문장(`RECEIVE … FROM q EXEC(@s)`)은
+                // 그 머리에서 끊어 계속 꺼낸다 — 다음 문장까지 한 덩어리로 버리면 그 문장의 간선을 잃는다.
+                "RECEIVE"
+                    if state.dialect == constant_sql::TextDialect::MsSql
+                        && opens_tsql_receive(&rest[wlen..]) =>
+                {
+                    let end = tsql_statement_end(&rest[wlen..], state).map(|at| wlen + at);
+                    invalidate_assigned_names(&rest[..end.unwrap_or(rest.len())], state);
+                    unextracted += 1;
+                    let Some(end) = end else {
+                        break;
+                    };
+                    rest = &rest[end..];
                 }
                 "GOTO" | "GET" | "RAISE" | "SIGNAL" | "RESIGNAL" | "NULL" | "PRAGMA" | "CLOSE"
                 | "FETCH" | "MOVE" | "LEAVE" | "ITERATE" | "PRINT" | "THROW" | "RAISERROR"
@@ -2599,7 +2621,7 @@ fn extract_procedural_statements(
                         }
                     } else {
                         let tsql = state.dialect == constant_sql::TextDialect::MsSql;
-                        // 추출기가 모르는 T-SQL 문장(`SAVE TRANSACTION`·`DBCC`·`BULK INSERT`·`RECEIVE` 등)은 조각
+                        // 추출기가 모르는 T-SQL 문장(`SAVE TRANSACTION`·`DBCC`·`BULK INSERT` 등)은 조각
                         // 끝까지를 한 덩어리로 읽는다. 그 뒤에 묻힌 문장은 따라가지 않으므로 평가를 끈다
                         // (`tsql_swallows_statement`). `DECLARE @a int` 뒤 남은 선언 텍스트에는 다음 문장 머리가 없다
                         // (`tsql_declaration_end`가 거기서 끊는다).
@@ -2619,8 +2641,8 @@ fn extract_procedural_statements(
                             }
                         } else {
                             if tsql {
-                                // 버리는 텍스트의 대입(`RECEIVE TOP (1) @s = message_body FROM q`)도 따라가지
-                                // 않으므로 그 이름의 값을 버린다.
+                                // 버리는 텍스트의 `=` 대입도 따라가지 않으므로 그 이름의 값을 버린다(변수에 값을
+                                // 넣는 `RECEIVE`는 위 갈래가 따로 읽는다).
                                 invalidate_assigned_names(rest, state);
                             }
                             if !bare_call(rest, &mut stmts, state) {
@@ -2659,6 +2681,21 @@ fn assign_tsql_variable(name: &str, lhs: &str, rhs: &str, state: &mut Extraction
 /// T-SQL이 아니거나 뒤에 다음 문장이 없으면 `None`이다.
 fn tsql_declaration_end(after_declare: &str, state: &ExtractionState) -> Option<usize> {
     tsql_statement_end(after_declare, state)
+}
+
+/// 이 방언에 선언 섹션이 없어, 선언 모드가 `DECLARE` 문장 자신의 텍스트에서만 참인가.
+///
+/// PL/pgSQL·PL/SQL의 `DECLARE`·`IS` 섹션과 routine 정의문 머리(`PROCEDURE p IS`) 뒤 선언부는 `;`로 끝나는 선언 여럿을
+/// 담지만, T-SQL `DECLARE`는 문장 하나이고 선언 섹션이 없다. 정의문 머리(`CREATE PROCEDURE p AS`) 뒤에는 바로 문장이
+/// 온다. 그런데 선언 모드가 머리 `AS` 뒤에서 켜지고 `;` 너머로 이어져, `DECLARE @m int; RECEIVE TOP (1) @s =
+/// message_body FROM q; EXEC(@s);`처럼 추출기가 갈래로 읽지 않는 문장이 선언으로 읽혔다. 그러면 `RECEIVE`의 대입을
+/// 버리지 않아 뒤 `EXEC(@s)`를 선언 때 값으로 접는 거짓 쓰기 간선이 생겼고, 그런 문장(`SAVE TRANSACTION`·`DBCC`·
+/// `BULK INSERT`·레이블 뒤 문장)은 미추출로 세지 않은 채 사라졌다. T-SQL에서는 머리 `AS`·`IS` 뒤에서 선언 모드를 켜지
+/// 않고, `;` 조각마다와 세미콜론 없는 `DECLARE`가 끊긴 뒤(`tsql_declaration_end`)에 끈다 — 그런 문장은 다른 문장
+/// 뒤에서처럼 모르는 문장으로 읽혀 세어진다. T-SQL 몸체는 선언 모드로 시작하지도 않는다(`quoted_routine_body`가 T-SQL
+/// 문자열 몸체를 찾지 않는다).
+fn has_no_declaration_section(state: &ExtractionState) -> bool {
+    state.dialect == constant_sql::TextDialect::MsSql
 }
 
 /// T-SQL `SELECT`·`UPDATE`·`DELETE`·`MERGE` 문장(`statement`, 머리 단어 `head`부터) 바로 뒤에 세미콜론 없이 붙은
@@ -2707,7 +2744,7 @@ fn tsql_exec_after_statement(
 /// (`UPDATE log SET msg = 'x' SET @s = N'…' PRINT 'x'; EXEC(@s);`). 묻힌 문장이 있으면 호출자가 평가를 끈다.
 ///
 /// 묻힌 문장의 머리는 다음 문장 머리(`TSQL_STATEMENT_HEADS`)와 CTE를 여는 `WITH`, 그리고 변수에 값을 넣는
-/// `RECEIVE`(뒤가 `TOP`·`*`·`@`일 때 — 예약어가 아니라 컬럼 이름이면 그렇게 이어지지 않는다)다. `THROW`와 `CALL`은
+/// `RECEIVE`(뒤가 `TOP`·`*`·`@`일 때 — `opens_tsql_receive`)다. `THROW`와 `CALL`은
 /// 빼는데, T-SQL 예약어가 아니라 컬럼 이름으로 올 수 있고 `THROW` 문장은 앞 문장이 `;`로 끝나야 해서 묻힐 수 없으며
 /// `CALL`은 T-SQL 문장이 아니기 때문이다. 최상위 `END` 뒤는 `parse_sql_prefix`가 평가를 끈 새 상태로 다시 꺼내 이 추출
 /// 상태가 보지 못하지만, 그 뒤에서 변수에 값을 넣거나 흐름을 바꾸는 문장은 위 머리로 시작하므로 `END` 자체는 묻힌
@@ -2724,10 +2761,7 @@ fn tsql_swallows_statement(statement: &str, head: &str) -> bool {
     let is_head = |upper: &str, after: &str| match upper {
         "WITH" => opens_cte(after),
         "THROW" | "CALL" => false,
-        "RECEIVE" => {
-            let next = skip_ws_comments(after);
-            starts_with_keyword(next, "TOP") || next.starts_with(['*', '@'])
-        }
+        "RECEIVE" => opens_tsql_receive(after),
         word => TSQL_STATEMENT_HEADS.contains(&word),
     };
     if head == "WITH" {
@@ -2815,10 +2849,10 @@ fn tsql_swallows_statement(statement: &str, head: &str) -> bool {
 /// 문장마다 `;`가 있어 `END` 뒤 다른 문장은 같은 조각에 오지 않는다. T-SQL은 문장 사이 `;`를 생략할 수 있어
 /// `… END UPDATE orders …`의 `UPDATE`를 꼬리로 먹으면 그 문장을 잃었다(미추출로 셈). 그래서 T-SQL에서는
 /// 다른 T-SQL 끊기 자리와 같은 다음 문장 머리(`starts_with_tsql_statement_head`: DML·`EXEC`·`SET`·`IF`·`WHILE`·
-/// `DECLARE`·`FETCH`·`PRINT` 등 `TSQL_STATEMENT_HEADS`와 CTE를 여는 `WITH`)를 먹지 않는다. 블록 단어(`BEGIN`·`END`)와
-/// 그 밖의 단어(`TRY`·`CATCH`·`ELSE`·`COMMIT` 등)는 이전처럼 먹는다 — `BEGIN`을 따로 보내면 `observe_begin`이 이어진
-/// 블록을 제어 흐름으로 보아 접히던 동적 SQL이 미추출이 되고, `COMMIT` 같은 머리는 따로 보내면 조각 끝까지를 한
-/// 문장으로 읽어 뒤 문장을 잃는다.
+/// `DECLARE`·`FETCH`·`PRINT` 등 `TSQL_STATEMENT_HEADS`, CTE를 여는 `WITH`, 변수에 값을 넣는 `RECEIVE`)를 먹지
+/// 않는다. 블록 단어(`BEGIN`·`END`)와 그 밖의 단어(`TRY`·`CATCH`·`ELSE`·`COMMIT` 등)는 이전처럼 먹는다 —
+/// `BEGIN`을 따로 보내면 `observe_begin`이 이어진 블록을 제어 흐름으로 보아 접히던 동적 SQL이 미추출이 되고,
+/// `COMMIT` 같은 머리는 따로 보내면 조각 끝까지를 한 문장으로 읽어 뒤 문장을 잃는다.
 fn end_consumes_tail(tail: &str, state: &ExtractionState) -> bool {
     if state.dialect != constant_sql::TextDialect::MsSql || !starts_with_tsql_statement_head(tail) {
         return true;
@@ -2995,16 +3029,42 @@ fn tsql_statement_end(text: &str, state: &ExtractionState) -> Option<usize> {
 ///
 /// 인용·주석·괄호 안과 `CASE … END` 안은 보지 않고, 최상위 단어 가운데 간선을 낼 수 있는 문장 머리
 /// (`SELECT`·`INSERT`·`UPDATE`·`DELETE`·`MERGE`·`TRUNCATE`·`EXEC`·`EXECUTE`·`CALL`·`SET`)와 블록·제어 머리
-/// (`BEGIN`·`END`·`IF`·`WHILE`·`DECLARE`), 그리고 CTE를 여는 `WITH 이름 [(컬럼…)] AS (`에서 끊는다.
+/// (`BEGIN`·`END`·`IF`·`WHILE`·`DECLARE`), CTE를 여는 `WITH 이름 [(컬럼…)] AS (`, 변수에 값을 넣는
+/// `RECEIVE`(`opens_tsql_receive`)에서 끊는다(`is_tsql_statement_cut`).
 /// `RAISERROR … WITH NOWAIT`의 `WITH`는 CTE 꼴이 아니라 끊지 않는다(T-SQL의 무시하는 문장 절에는
 /// `SET` 단어가 없다 — `WITH SETERROR`는 한 단어다). `@`·`.`·`:`나 ASCII 밖 글자 바로 뒤의 단어는
 /// 변수·한정 이름의 일부다.
 fn next_statement_start(text: &str) -> Option<usize> {
-    find_top_level_word(text, |upper, after| match upper {
+    find_top_level_word(text, is_tsql_statement_cut)
+}
+
+/// 최상위 단어(`upper`, 대문자)와 그 뒤 텍스트(`after`)가 T-SQL 문장 절을 끊는 다음 문장 머리인가
+/// (`next_statement_start`·`starts_with_tsql_statement_head`가 같은 규칙을 쓴다).
+///
+/// `RECEIVE`는 예약어가 아니어서 다른 끊기 머리(`TSQL_STATEMENT_HEADS`)에 없지만, `FETCH … INTO`처럼 변수에 값을
+/// 넣는 문장이다. 끊지 않으면 세미콜론 없이 이어진 `DECLARE @m int RECEIVE TOP (1) @s = message_body FROM q
+/// EXEC(@s)`·`SET @m = 1 RECEIVE …`·`EXEC p RECEIVE …`에서 그 대입이 앞 문장의 텍스트에 묻혀, 뒤 `EXEC(@s)`를
+/// 선언 때 값으로 접는 거짓 쓰기 간선이 됐다. 끊으면 추출기의 `RECEIVE` 갈래가 대입한 변수를 버리고 미추출로 센다.
+fn is_tsql_statement_cut(upper: &str, after: &str) -> bool {
+    match upper {
         "END" => true,
         "WITH" => opens_cte(after),
+        "RECEIVE" => opens_tsql_receive(after),
         head => TSQL_STATEMENT_HEADS.contains(&head),
-    })
+    }
+}
+
+/// `RECEIVE` 뒤 텍스트(`after`)가 Service Broker `RECEIVE` 문장의 열 목록(`TOP (n)`·`*`·`@변수 = …`)으로 이어지는가.
+///
+/// `RECEIVE`는 T-SQL 예약어가 아니라 컬럼·커서·레이블 이름으로도 온다(`UPDATE customers SET receive = 1`,
+/// `GOTO receive`). 그 이름 뒤에는 `TOP`·`@`가 오지 않는다. 곱셈 `receive * 2`는 문장으로 오인한다. 문장을 끊는
+/// 자리(`SET`·`DECLARE`·`EXEC`·무시하는 문장의 절, 조각 머리)에는 유효한 T-SQL이 컬럼을 그렇게 쓸 수 없지만,
+/// `tsql_swallows_statement`가 보는 문장 텍스트에는 올 수 있다 — `UPDATE orders SET amount = receive * 2; EXEC(@s);`는
+/// 묻힌 문장으로 보아 평가를 꺼 참 접기를 잃는다(세어짐, main부터). 오인은 늘 대입 변수를 버리거나 평가를 끄고
+/// 미추출로 세는 보수 쪽이다.
+fn opens_tsql_receive(after: &str) -> bool {
+    let next = skip_ws_comments(after);
+    starts_with_keyword(next, "TOP") || next.starts_with(['*', '@'])
 }
 
 /// 인용·주석·괄호와 `CASE … END` 밖의 최상위 단어 가운데 `is_cut(대문자 단어, 그 뒤 텍스트)`가 참인 첫 단어의
@@ -3085,12 +3145,7 @@ const TSQL_STATEMENT_HEADS: [&str; 23] = [
 /// 조각 길이에 비례하는 일을 하지 않는다.
 fn starts_with_tsql_statement_head(text: &str) -> bool {
     let (word, len) = head_word(text);
-    let upper = word.to_ascii_uppercase();
-    match upper.as_str() {
-        "END" => true,
-        "WITH" => opens_cte(&text[len..]),
-        head => TSQL_STATEMENT_HEADS.contains(&head),
-    }
+    is_tsql_statement_cut(&word.to_ascii_uppercase(), &text[len..])
 }
 
 /// `WITH` 뒤가 CTE 정의(`이름 [(컬럼…)] AS (`)로 이어지는가.
@@ -3883,12 +3938,22 @@ fn do_block_body(tail: &str) -> Option<std::borrow::Cow<'_, str>> {
 
 /// `PROCEDURE p(a int)`·`FUNCTION f RETURN t IS`·`PACKAGE BODY x IS` 같은
 /// 정의 헤더를 IS/AS까지 건너뛴다 — 인자 목록은 괄호 안이라 최상위
-/// 키워드 검색이 건너뛴다. 헤더 뒤는 선언부다.
-fn strip_routine_header<'a>(rest: &'a str, kwlen: usize, unextracted: &mut usize) -> &'a str {
+/// 키워드 검색이 건너뛴다. 헤더 뒤는 선언부다(T-SQL은 문장 목록 — `has_no_declaration_section`).
+fn strip_routine_header<'a>(
+    rest: &'a str,
+    kwlen: usize,
+    unextracted: &mut usize,
+    state: &ExtractionState,
+) -> &'a str {
     let tail = &rest[kwlen..];
+    let body_as = if state.dialect == constant_sql::TextDialect::MsSql {
+        tsql_routine_body_as(tail)
+    } else {
+        find_top_level(tail, "AS", true)
+    };
     let pos = find_top_level(tail, "IS", true)
         .into_iter()
-        .chain(find_top_level(tail, "AS", true))
+        .chain(body_as)
         .min();
     match pos {
         Some(p) => &tail[p + 2..],
@@ -3897,6 +3962,22 @@ fn strip_routine_header<'a>(rest: &'a str, kwlen: usize, unextracted: &mut usize
             ""
         }
     }
+}
+
+/// T-SQL 정의문 머리 뒤 몸체를 여는 `AS`의 위치(`PROCEDURE` 등 뒤 텍스트 기준)다.
+///
+/// 머리의 `WITH` 옵션에는 `EXECUTE AS { CALLER | SELF | OWNER | '사용자' }`가 올 수 있다(다른 옵션 `ENCRYPTION`·
+/// `RECOMPILE`·`SCHEMABINDING`·`NATIVE_COMPILATION`·`RETURNS NULL ON NULL INPUT`에는 `AS`가 없다). 그 `AS`에서 머리를
+/// 끝내면 `CREATE PROCEDURE p WITH EXECUTE AS OWNER AS BEGIN UPDATE orders …; …`의 `OWNER AS BEGIN UPDATE orders …`를
+/// 몸체 첫 조각으로 읽어, 그 `UPDATE`가 선언으로 삼켜진 채 소리 없이 빠졌다. `EXECUTE`·`EXEC` 바로 뒤의 최상위 `AS`는
+/// 건너뛴다. 괄호 안(`CAST(x AS int)`, 괄호 친 매개변수 목록)은 보지 않는다.
+fn tsql_routine_body_as(tail: &str) -> Option<usize> {
+    // 바로 앞 최상위 단어가 `EXECUTE`·`EXEC`였는가.
+    let after_execute = Cell::new(false);
+    find_top_level_word(tail, |upper, _| {
+        let follows_execute = after_execute.replace(matches!(upper, "EXECUTE" | "EXEC"));
+        upper == "AS" && !follows_execute
+    })
 }
 
 /// `CREATE [OR REPLACE] PROCEDURE/FUNCTION/PACKAGE` 꼴이면 routine 헤더다 —
