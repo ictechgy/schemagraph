@@ -2834,6 +2834,69 @@ fn tsql_receive_is_a_statement_boundary_without_semicolons() {
     }
 }
 
+/// T-SQL 정의문 머리(`CREATE PROCEDURE … AS`) 뒤에는 선언 섹션이 없다. 이전에는 머리 `AS` 뒤에서 선언 모드가 켜져,
+/// 머리와 같은 조각의 모르는 문장(`BULK INSERT`, 레이블 뒤 `BEGIN TRY UPDATE …`, 세미콜론 없는 `OPEN c SAVE
+/// TRANSACTION sp UPDATE …`)이 미추출로 세지 않은 채 사라졌다(main부터). 이제 `SET NOCOUNT ON;` 뒤에서와 같이 센다.
+/// 머리의 `WITH EXECUTE AS …` 옵션의 `AS`는 몸체를 여는 `AS`가 아니다. PL/SQL 머리 뒤 선언부는 이전처럼 선언이다.
+#[test]
+fn tsql_routine_header_does_not_open_a_declaration_section() {
+    let tail = "UPDATE customers SET name = 'x';";
+    for (header, statement) in [
+        ("CREATE PROCEDURE s.mutate AS", "BULK INSERT orders FROM 'f.csv';"),
+        ("CREATE PROCEDURE s.mutate AS", "SAVE TRANSACTION sp;"),
+        (
+            "CREATE PROCEDURE s.mutate @id int, @n nvarchar(10) = N'a' AS",
+            "SAVE TRANSACTION sp;",
+        ),
+        (
+            "CREATE PROCEDURE s.mutate AS",
+            "retry: BEGIN TRY UPDATE orders SET amount = 1; END TRY BEGIN CATCH GOTO retry; END CATCH;",
+        ),
+        (
+            "CREATE PROCEDURE s.mutate AS",
+            "OPEN c SAVE TRANSACTION sp UPDATE orders SET amount = 1;",
+        ),
+        // 머리 단어가 조각 머리에 오는 꼴(`PROCEDURE …`, 머리를 벗긴 `AS …`)도 같다.
+        ("PROCEDURE s.mutate AS", "SAVE TRANSACTION sp;"),
+        ("AS", "SAVE TRANSACTION sp;"),
+    ] {
+        let first = routine_edges_and_state(&format!("{header} {statement} {tail}"), "sqlserver");
+        assert_eq!(first.1, AnalysisState::Partial, "{header} {statement}: {first:?}");
+        assert_eq!(
+            first,
+            routine_edges_and_state(
+                &format!("{header} SET NOCOUNT ON; {statement} {tail}"),
+                "sqlserver"
+            ),
+            "{header} {statement}"
+        );
+    }
+    let block = "BEGIN UPDATE orders SET amount = 1; UPDATE customers SET name = 'x'; END";
+    let plain = routine_edges_and_state(
+        &format!("CREATE PROCEDURE s.mutate AS {block}"),
+        "sqlserver",
+    );
+    assert!(
+        plain.0.iter().any(|edge| edge == "Writes s.orders"),
+        "{plain:?}"
+    );
+    for options in [
+        "WITH EXECUTE AS OWNER",
+        "WITH RECOMPILE, EXECUTE AS 'dbo'",
+        "with exec as caller",
+    ] {
+        let body = format!("CREATE PROCEDURE s.mutate {options} AS {block}");
+        assert_eq!(routine_edges_and_state(&body, "sqlserver"), plain, "{body}");
+    }
+    let graph = scan_routine_kind(
+        "PROCEDURE mutate IS c CURSOR FOR SELECT name FROM customers; BEGIN UPDATE orders SET amount = 1; END;",
+        "oracle",
+        "plsql",
+        "procedure",
+    );
+    assert!(edge(&graph, "s.mutate", "s.customers", EdgeKind::Reads));
+}
+
 /// T-SQL 스칼라 함수와 다중 문장 테이블 반환 함수의 머리는 `AS`를 생략할 수 있다(`CREATE FUNCTION f(@a int)
 /// RETURNS int BEGIN …`). 그 머리를 블록 밖 문장으로 보아 완전한 함수를 `partial`로 표시하지 않는다. 머리 뒤에
 /// 실제 문장이 있으면 이전처럼 표시한다.
