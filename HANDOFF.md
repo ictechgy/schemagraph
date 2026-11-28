@@ -21,14 +21,67 @@
   crates.io에는 0.7.1·0.8.0·0.8.1이 없고, Maven Central에는 0.7.1이 없다(2026-11-03 조회).
   GitHub Release v0.1.0–v0.3.0에는 첨부 아카이브가 없다(2026-11-09 조회). 누락 버전은 다시 게시하지 않는다.
 - isthmus `compatibility.json`은 아직 schemagraph 0.7.0을 고정한다. 갱신은 isthmus 저장소의 일이다.
-- 브랜치 `ccr-37904670-hxdjsx`는 `origin/main` `f670995`(PR #64 머지)에서 다시 시작한 라운드 6 작업이다(push·PR 전).
-  커밋: `63f9384`(parser, T-SQL 선언 모드), `8193271`(parser, 세미콜론 없는 `RECEIVE`), 문서 커밋(아래 "라운드 6" 절).
+- 브랜치 `ccr-37904670-hxdjsx`는 `origin/main` `f670995`(PR #64 머지)에서 다시 시작한 라운드 6 작업이며
+  [PR #65](https://github.com/ictechgy/schemagraph/pull/65)다. 커밋: `63f9384`(parser, T-SQL 선언 모드), `8193271`(parser, 세미콜론 없는
+  `RECEIVE`), `012e184`(문서, push됨), PR #65 리뷰 반영 `0b7f1fb`(parser, SF1·nit)와 문서 커밋(아래 "PR #65 리뷰 반영" 절, push 전).
   라운드 5의 커밋 목록은 PR #64에, 라운드 4의 커밋 목록은 PR #63에 있다.
 - 원격에 이 세션과 무관한 브랜치 `fix/postgres-ascii-identifier-fold`(`5ff7a51`, 다른 세션, 2026-11-22, PR 없음)가 있다.
   후속 후보의 PostgreSQL 미인용 식별자 ASCII 접기(`scope.rs` `name()`)를 다룬다. 겹치지 않게 라운드 4·5는 그 항목과
   `scope.rs`를 건드리지 않았다. 그 브랜치(병합 기준 `1365d37`)는 `parser/src/lib.rs`의 `as_dollar_body_end`·`search_path_entry`
   근처만 고쳐 라운드 5·6의 `lib.rs` 변경(절차형 추출기와 T-SQL 끊기 규칙)과 겹치는 덩어리가 없다. 함께 머지하면
   RELEASE-NOTES·HANDOFF 충돌을 확인한다.
+
+### PR #65 리뷰 반영 (2026-11-28)
+
+`012e184` 독립 리뷰는 blocker 없이 수치(퍼즈 6,000개에서 새 거짓 간선·미추출 감소 없음, 방언 격리, 선형 시간)를 확인했고 should-fix 3,
+nit 1을 냈다. main(`f670995`)·`012e184`·수정본을 한 target 디렉터리에서 차례로 빌드하고(`lib.rs`를 바꿀 때마다 `touch`, 소스·바이너리 md5
+확인) 리뷰어 도구(`r6-review-schemagraph/tools/`의 `cmp.py`·`fuzz.py`·`c1`–`c7`·`timing.py`, 경로만 바꾼 사본을 `r6-schemagraph/tools/`)로
+재현했다.
+
+- SF1(main부터, 고침): T-SQL 정의문 머리(`CREATE PROCEDURE … AS`, `PROCEDURE …`, 조각 머리 `AS`·`IS`)가 선언 모드를 켰다. SQL Server
+  몸체는 정의문 전체로 오므로 머리와 같은 첫 조각의 모르는 문장이 소리 없이 빠졌다 — `CREATE PROCEDURE s.p AS retry: BEGIN TRY UPDATE
+  orders …; END TRY BEGIN CATCH GOTO retry; END CATCH; UPDATE customers …;`가 `writes customers`만 남긴 `complete`, `AS BULK INSERT …;`·
+  `AS OPEN c SAVE TRANSACTION sp UPDATE customers …;`도 `complete`. 또 `strip_routine_header`가 `WITH EXECUTE AS OWNER`의 `AS`에서 머리를
+  끝내 `CREATE PROCEDURE s.p WITH EXECUTE AS OWNER AS BEGIN UPDATE orders …; UPDATE customers …; END`가 `writes orders`를 잃었다(`@id int = 1
+  WITH EXECUTE AS OWNER AS BEGIN UPDATE audit …; END`는 `unsupported` — 라운드 5 후속 후보). 수정: T-SQL에서는 머리 갈래와 `AS`·`IS` 조각
+  머리가 선언 모드를 켜지 않고(`has_no_declaration_section`, 옛 `tsql_declaration_closes`를 이름과 문서를 고쳐 씀; `DECLARE`만 켠다),
+  T-SQL 머리의 몸체 `AS`는 `EXECUTE`·`EXEC` 바로 뒤 최상위 `AS`를 건너뛰고 찾는다(`tsql_routine_body_as`). 다른 머리 옵션에는 `AS`가 없다.
+  리뷰가 짚은 `lib.rs`의 두 주석("`DECLARE` 문장 하나에서만", "몸체가 선언 모드로 시작하지 않는다")은 이제 참이다. PL/SQL·PL/pgSQL 머리
+  뒤 선언부는 그대로다(테스트의 PL/SQL `c CURSOR FOR SELECT …`). 매개변수 `@id AS int`(괄호 없는 머리)와 `CREATE OR ALTER`·`CREATE PROC`
+  머리 인식은 고치지 않았다 — 앞의 것은 이제 첫 조각을 미추출로 세고(이전에는 소리 없음), 뒤의 둘은 main과 같이 조각째 문장으로 넘겨 센다.
+  테스트: `tsql_routine_header_does_not_open_a_declaration_section`(머리 뒤 모르는 문장 7꼴이 `SET NOCOUNT ON;` 뒤와 같음, `WITH EXECUTE AS
+  OWNER`·`WITH RECOMPILE, EXECUTE AS 'dbo'`·`with exec as caller`가 옵션 없는 판과 같음, PL/SQL 머리 뒤 선언부 유지). `012e184` parser
+  소스에서 실패한다.
+- SF2(문서): 선언 모드를 끝내면 main이 모르는 문장의 텍스트에서 선언 읽기(`extract_decl_default`)로 얻던 읽기 — 첫 `=`·`DEFAULT` 우변의
+  하위 질의와 `FOR` 뒤 질의 — 도 잃는다(세어짐). 레이블만이 아니라 `DECLARE @h uniqueidentifier END CONVERSATION @h UPDATE orders SET
+  amount = (SELECT max(id) FROM customers)`(main `complete [reads customers]` → `partial []`), `END CONVERSATION @h DECLARE c CURSOR FOR
+  SELECT …`, `lbl: DECLARE c CURSOR FOR SELECT …`, 머리 뒤 레이블도 같다. 모두 `SET NOCOUNT ON` 판과 같다. RELEASE-NOTES·PR 문구를 이
+  범위로 고치고 잰 수를 적었다: T-SQL 코퍼스 1,289개 중 0개, 대항 288개 중 7개(모두 레이블 꼴), 퍼즈 6,000개 중 1개(`END CONVERSATION @h`
+  뒤 커서 선언).
+- SF3(문서, main부터, 고치지 않음): 세미콜론 없는 `DECLARE` 바로 뒤의 문장 머리 없는 문장(`DECLARE @n int SAVE TRANSACTION sp UPDATE
+  customers …`, `DBCC …`, 레이블)은 여전히 선언 텍스트에 묻혀 세지 않는다(`SET NOCOUNT ON SAVE TRANSACTION sp UPDATE …`는 `partial`).
+  선언의 타입·기본값 식(`CASE … END`·`COLLATE`·여러 단어 타입)과 가르려면 `DECLARE` 문법을 읽어야 해 이번에는 문구를 좁히고 남은 틈으로
+  적었다. RELEASE-NOTES·PR의 "DECLARE 뒤에서도 `SET NOCOUNT ON` 뒤와 같이 센다"는 `;`로 끝났거나 다음 문장 머리에서 끊긴 `DECLARE`
+  뒤로 좁혔다.
+- Nit(문서): `receive * 2` 오인은 끊는 자리에서는 유효한 T-SQL에 오지 않지만 `tsql_swallows_statement`가 보는 문장 텍스트에서는 온다 —
+  `UPDATE orders SET amount = receive * 2; EXEC(@s);`는 참 `writes audit`를 잃는다(세어짐, main과 같음). `opens_tsql_receive` 문서 주석과
+  RELEASE-NOTES를 그렇게 고쳤다.
+- 변이 21종(`mut-r2.json`: 이전 15종 + 머리 갈래 셋(`CREATE`·`PROCEDURE`·`AS`)이 선언 모드를 켬, `EXECUTE AS` 건너뛰기 없음·T-SQL도 평범한
+  `AS` 검색·`EXEC AS`만 안 건너뜀)을 최종 코드에서 모두 잡는다.
+- 대조(main → 수정본): T-SQL 코퍼스 1,289개 중 100개가 바뀌고(`012e184` 대비 머리 바로 뒤 모르는 문장 2개가 더 세어짐) 잃은 간선 0, 미추출이
+  는 95개(`complete`→`partial` 21, `unsupported`→`partial` 24), 참 간선을 얻은 6개다. 머리 대항 28개(`adv3`): `012e184` 대비 18개가 바뀌고
+  사라진 간선은 레이블 우변 `reads customers` 1개(세어짐), 얻은 간선은 `WITH EXECUTE AS`·`EXEC AS` 옵션 판 6개의 참 `writes`다. 대항 260개
+  (`adv`·`adv2`)는 `012e184`와 같다. 리뷰어 퍼즈(시드 1–4 × 1,500): 새 거짓 쓰기 0(main 68·70·67·69), 미추출 감소 1(아래), 잃은 간선 1
+  (SF2), `012e184` 대비 시드 1·2에서 바뀐 몸체 0. 미추출 감소 2개(퍼즈 1, `adv2` r22)는 둘 다 `DECLARE` 기본값 텍스트에 `RECEIVE`가 묻혀
+  main이 선언과 `EXEC`를 둘 다 읽지 못하던 꼴이다 — 이제 `RECEIVE`를 세고 `EXEC`를 참 간선(`RECEIVE *`·다른 변수라 값이 바뀌지 않음)으로
+  접는다.
+- 방언 격리: T-SQL 1,289개 × 9방언 11,601개, 대항 288개 × 9방언 2,592개가 main과 같고, 다른 방언 코퍼스 323개도 같다.
+- 시간(디버그): 리뷰어 `timing.py`(정의문 머리로 감싼 4꼴, 2천·4천·8천)와 위 6꼴(머리 `WITH EXECUTE AS OWNER AS` 뒤 모르는 문장 사슬 포함)이
+  모두 선형이다(예: `recv_then_endconv` main 0.31·0.90·0.90초 → 0.23·0.53·0.71초).
+- 검증: 아래 "검증" 줄과 같은 명령을 수정본으로 다시 돌렸다 — fmt·clippy·`cargo test --workspace` 통과, PostgreSQL 16.15 골든 diff 0·
+  `verify-dynamic-sql.py`·`verify-document-versions.py`·`verify-accuracy.py --sqlglot --suite all --strict` 실패 0(main과 다른 곳은 해시와
+  오류 목록 순서뿐), SQLite 골든 diff 0, SQL Server fixture 근사 카탈로그 main과 바이트 단위로 같음·`verify-dynamic-sql.py … sqlserver` 통과,
+  `verify-contracts.py`·`verify-competitive.py`·`verify-cancellation.py`·`test-capture-migration.py` 통과. 돌리지 못한 것은 라운드 6과 같다.
 
 ### 라운드 6 (2026-11-28)
 
@@ -109,7 +162,8 @@ HANDOFF 후속 후보 가운데 사용자 결정이 필요 없는 정확성 항�
 - 남은 틈(관찰, main부터, 고치지 않음): `EXEC @s = proc`·`EXECUTE @s = proc`(반환 코드 대입)와 `GET CONVERSATION GROUP @s FROM q`는 `=`
   대입이 아니거나 호출 인자로 읽혀 `@s`의 옛 값을 버리지 않는다(`DECLARE @s … = N'UPDATE audit …'; EXEC @s = p; EXEC(@s);`가 `writes
   audit`). 둘 다 SQL 텍스트를 담은 변수에 정수·GUID를 넣는 꼴이라 실사용 영향은 작다고 봤다. T-SQL 레이블(`retry:`)은 여전히 갈래가
-  없어 그 문장이 미추출로 센다.
+  없어 그 문장이 미추출로 센다. 세미콜론 없는 `DECLARE` 바로 뒤의 문장 머리 없는 문장은 선언 텍스트에 묻혀 세지 않는다(PR #65 리뷰 SF3,
+  위 절). `CREATE OR ALTER PROCEDURE`·`CREATE PROC` 머리는 정의문 머리로 인식하지 않아 첫 조각을 한 문장으로 넘긴다(세어짐).
 
 ### PR #64 2차 재검토 반영 (2026-11-25)
 
@@ -994,10 +1048,10 @@ PR #59는 GLM 리뷰 없이 머지됐다.
      audit …; IF … BEGIN … END …`)는 같은 모양이 여전히 블록 안 간선만 남기고 `complete`다 — 통째로 읽으면 sqlparser가 실패하고
      trigger에는 추출기 대체 경로가 없어 `unsupported`가 된다(라운드 5에서 시도해 확인). 표시만 하려면 `SET NOCOUNT ON;` 같은 머리
      뒤 설정문도 `partial`이 되는 것을 받아들여야 한다.
-   - (라운드 5에서 확인, main부터) T-SQL 정의문 머리의 `WITH EXECUTE AS OWNER`는 `EXECUTE` 단어 때문에 절차형 추출기로 가고, 추출기가
-     블록을 읽지 못해 `CREATE PROCEDURE p @id int = 1 WITH EXECUTE AS OWNER AS BEGIN UPDATE audit …; END`가 `unsupported`(간선 없음)다.
-     매개변수 `@id AS int`(함수 문서의 문법)는 추출기의 머리 끝을 첫 `AS`로 잘라 `int AS BEGIN TRY UPDATE audit …`를 선언으로 삼키고,
-     `BEGIN TRY … END CATCH` 몸체가 `writes audit` 없이 `complete`다. MySQL `WHILE … DO … END WHILE`은 절차형 추출기로 가는 몸체에서
+   - (라운드 5에서 확인, main부터) T-SQL 정의문 머리의 `WITH EXECUTE AS OWNER`로 `CREATE PROCEDURE p @id int = 1 WITH EXECUTE AS OWNER AS
+     BEGIN UPDATE audit …; END`가 `unsupported`이던 것은 PR #65 리뷰 반영에서 고쳤다(`writes audit`, `complete`). 괄호 없는 머리의 매개변수
+     `@id AS int`는 여전히 머리 끝을 첫 `AS`로 자른다 — 그 뒤 `int AS BEGIN TRY UPDATE audit …` 조각을 이제 미추출로 세어 `partial`이다(main은
+     같은 몸체가 `unsupported`, 간선 없음). `@변수` 바로 뒤 `AS`를 건너뛰면 되찾을 수 있지만 `AS` 없는 함수 머리와 함께 확인해야 한다. MySQL `WHILE … DO … END WHILE`은 절차형 추출기로 가는 몸체에서
      `DO`를 몰라 루프 안 문장을 미추출로 센다.
    - (PR #63 좁은 재리뷰) 거절된 MySQL DELETE 안의 함수 호출과, 앞에 WITH가 붙은 거절 DELETE의 CTE 컬럼 읽기는 남는다. `=` 리셋은 비교도
      대입으로 봐 참인 접기를 버릴 수 있다(`partial`).
