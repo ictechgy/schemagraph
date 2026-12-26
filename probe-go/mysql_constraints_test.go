@@ -3,7 +3,6 @@ package main
 import (
 	"database/sql/driver"
 	"encoding/json"
-	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -70,11 +69,11 @@ func TestMySQLConstraintsKeepOnlyTheirOwnKeyColumns(t *testing.T) {
 }
 
 // mariadbSharedConstraintName은 테이블 c에 이름이 같은 UNIQUE와 FK(dup, 두 컬럼)가 있는 MariaDB 11.4다. 키 컬럼 행은
-// 키 순서마다 두 제약의 것이 하나씩 있다. 테이블 하나를 묻는 서버 조인은 그 행들을 제약 행마다 짝지어 키 순서로
-// 돌려주고, 같은 키 순서 안에서는 FK 행을 먼저 낸다(실제 MariaDB 11.4.13의 순서). 스키마 단위 제약 행 질의는 UNIQUE를
-// 먼저 낸다. 테이블 plain의 FK는 이름이 겹치지 않는다.
-func mariadbSharedConstraintName(query string, args []driver.NamedValue) scriptedReply {
-	unique := func(column string) []driver.Value { return []driver.Value{"app", "c", "dup", column, nil, nil, nil} }
+// 키 순서마다 두 제약의 것이 하나씩 섞여 온다. 테이블 plain에는 이름이 같은 UNIQUE와 CHECK(MySQL 8)가 있다.
+func mariadbSharedConstraintName(query string, _ []driver.NamedValue) scriptedReply {
+	unique := func(table, column string) []driver.Value {
+		return []driver.Value{"app", table, "dup", column, nil, nil, nil}
+	}
 	foreign := func(column, target string) []driver.Value {
 		return []driver.Value{"app", "c", "dup", column, "app", "p", target}
 	}
@@ -83,67 +82,40 @@ func mariadbSharedConstraintName(query string, args []driver.NamedValue) scripte
 		return scriptedRows([]driver.Value{"app"})
 	case strings.Contains(query, "FROM information_schema.tables"):
 		return scriptedRows([]driver.Value{"c", "BASE TABLE"}, []driver.Value{"plain", "BASE TABLE"})
-	case strings.Contains(query, "LEFT JOIN"):
-		if len(args) != 2 || args[1].Value != "c" {
-			return scriptedReply{err: fmt.Errorf("unexpected per-table constraint join for %v", args)}
-		}
-		var rows [][]driver.Value
-		for _, keys := range [][2][]driver.Value{{foreign("a", "x"), unique("a")}, {foreign("b", "y"), unique("b")}} {
-			for _, kind := range []string{"FOREIGN KEY", "UNIQUE"} {
-				for _, key := range keys {
-					rows = append(rows, append([]driver.Value{"dup", kind}, key...))
-				}
-			}
-		}
-		return scriptedRows(rows...)
 	case strings.Contains(query, "FROM information_schema.table_constraints"):
 		return scriptedRows([]driver.Value{"c", "dup", "UNIQUE"}, []driver.Value{"c", "dup", "FOREIGN KEY"},
-			[]driver.Value{"plain", "fk_plain", "FOREIGN KEY"})
+			[]driver.Value{"plain", "dup", "CHECK"}, []driver.Value{"plain", "dup", "UNIQUE"})
 	case strings.Contains(query, "FROM information_schema.key_column_usage") && !strings.Contains(query, "'PRIMARY'"):
-		return scriptedRows(unique("a"), foreign("a", "x"), unique("b"), foreign("b", "y"),
-			[]driver.Value{"app", "plain", "fk_plain", "a", "app", "p", "x"},
-			[]driver.Value{"app", "plain", "fk_plain", "b", "app", "p", "y"})
+		return scriptedRows(unique("c", "a"), foreign("a", "x"), unique("c", "b"), foreign("b", "y"), unique("plain", "a"))
 	}
 	return scriptedReply{}
 }
 
-// 한 테이블에 이름이 같은 제약 행이 둘 이상이면(같은 이름의 UNIQUE와 FK) 예전 probe는 서버 조인 결과를 이름으로 한 제약에
-// 합쳤고, 그 제약의 종류(첫 행)와 컬럼 순서는 서버 조인의 순서를 따랐다. 제약 행과 키 컬럼 행을 따로 읽어 이으면 컬럼
-// 순서가 바뀌고, MariaDB 11.4에서는 FK가 UNIQUE가 되어 그래프의 참조 간선까지 사라졌다. 그런 테이블만 예전 조인으로 읽는다.
-func TestMySQLConstraintsWithSharedNamesKeepTheServerJoinOrder(t *testing.T) {
-	db, server := newScriptedDB(mariadbSharedConstraintName)
+// 이름이 같은 UNIQUE와 FK는 서로 다른 제약이다. 이름으로만 이으면 하나로 합쳐지고 컬럼이 [a a a a b b b b]처럼
+// 되풀이돼, FK 컬럼 수가 대상 컬럼 수와 어긋나고 UNIQUE는 사라졌다.
+func TestMySQLConstraintsWithSharedNamesStaySeparate(t *testing.T) {
+	db, _ := newScriptedDB(mariadbSharedConstraintName)
 	defer closeScriptedDB(t, db)
 	h := &harvester{db: db, dialect: "mysql", schemaFilter: map[string]bool{"app": true}}
-	objects := h.mysqlObjects("app")
-	h.mysqlRelationDetails("app", objects)
-	if len(h.limitations) != 0 {
-		t.Fatalf("limitations = %q", h.limitations)
-	}
+	doc := h.extract()
 	got := map[string][]ConstraintDoc{}
-	for _, object := range objects {
+	for _, object := range doc.Schemas[0].Objects {
 		got[object.Name] = object.Constraints
 	}
 	app := "app"
 	want := map[string][]ConstraintDoc{
-		"c": {{Name: "dup", Kind: "fk", Columns: []string{"a", "a", "a", "a", "b", "b", "b", "b"},
-			Referenced: &ReferencedDoc{Schema: &app, Table: "p", Columns: []string{"x", "y"}}}},
-		"plain": {{Name: "fk_plain", Kind: "fk", Columns: []string{"a", "b"},
-			Referenced: &ReferencedDoc{Schema: &app, Table: "p", Columns: []string{"x", "y"}}}},
+		"c": {
+			{Name: "dup", Kind: "fk", Columns: []string{"a", "b"},
+				Referenced: &ReferencedDoc{Schema: &app, Table: "p", Columns: []string{"x", "y"}}},
+			{Name: "dup", Kind: "unique", Columns: []string{"a", "b"}},
+		},
+		"plain": {{Name: "dup", Kind: "check", Columns: []string{}}, {Name: "dup", Kind: "unique", Columns: []string{"a"}}},
 	}
 	if !reflect.DeepEqual(got, want) {
 		encoded, err := json.Marshal(got)
 		if err != nil {
 			t.Fatalf("constraints differ and cannot be shown: %v", err)
 		}
-		t.Fatalf("constraints = %s, want c.dup kind fk with [a a a a b b b b] and plain.fk_plain [a b]", encoded)
-	}
-	joins := 0
-	for _, call := range server.recorded() {
-		if strings.Contains(call.query, "LEFT JOIN") {
-			joins++
-		}
-	}
-	if joins != 1 {
-		t.Fatalf("per-table constraint joins = %d, want one for c", joins)
+		t.Fatalf("constraints = %s", encoded)
 	}
 }

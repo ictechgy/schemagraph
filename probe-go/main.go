@@ -126,18 +126,24 @@ func boolValue(value bool) *bool { return &value }
 // 비었을 때(checkOracleObjects)만 쓴다. 스키마 하나가 빈 것은 정상일 수 있다(oracleSchema).
 const oracleNoObjectsLimitation = "the catalog returned no tables or views; check the account's metadata permissions"
 
+// catalogName은 스키마 안의 이름 하나를 가리키는 키다. "schema.name" 문자열로 이으면 이름에 점이 있는
+// [a].[b.c]와 [a.b].[c]가 같은 키가 되어 컬럼과 제약이 서로 섞인다.
+type catalogName struct{ schema, name string }
+
 // Oracle 카탈로그가 노출하는 시스템 스키마 — probe/Extractor.kt의 목록과 동일.
 // PUBLIC은 시노님이 수천 개라 커서를 고갈시킨다 — 항상 억제한다.
 // DVF/DVSYS(Database Vault)는 실검증에서 잡음으로 확인돼 추가됐다.
-var systemSchemas = map[string]bool{
+var oracleSystemSchemas = map[string]bool{
 	"SYS": true, "SYSTEM": true, "OUTLN": true, "DBSNMP": true, "XDB": true,
 	"WMSYS": true, "CTXSYS": true, "ORDSYS": true, "MDSYS": true, "OLAPSYS": true,
 	"APPQOSSYS": true, "AUDSYS": true, "GSMADMIN_INTERNAL": true, "LBACSYS": true,
 	"REMOTE_SCHEDULER_AGENT": true,
 	"DIP":                    true, "ORACLE_OCM": true, "PUBLIC": true, "DVF": true, "DVSYS": true,
-	// MSSQL의 시스템 스키마 — sys는 Oracle의 SYS와 같은 이름이라 이미 위에 있다.
-	"INFORMATION_SCHEMA": true,
 }
+
+// SQL Server의 시스템 스키마 — probe/Extractor.kt의 SQLSERVER_SYSTEM_SCHEMAS와 같다. Oracle 목록을 함께 쓰면
+// SYSTEM·PUBLIC처럼 SQL Server에서는 평범한 사용자 스키마가 말없이 빠진다.
+var sqlserverSystemSchemas = map[string]bool{"SYS": true, "INFORMATION_SCHEMA": true}
 
 type harvester struct {
 	db                  catalogSession
@@ -152,6 +158,8 @@ type harvester struct {
 	lowerCaseTableNames *int64
 	collation           *string
 	contextReady        bool
+	// failure는 수집을 계속할 수 없는 SQLite 오류다. 있으면 문서를 내지 않고 종료 코드 2로 끝낸다.
+	failure error
 }
 
 // bestEffort — 수확 실패를 limitation으로 변환한다. Kotlin Extractor의 규칙과
@@ -161,7 +169,13 @@ func (h *harvester) bestEffort(label, query string, row func(rows *sql.Rows) err
 }
 
 func (h *harvester) bestEffortArgs(label, query string, args []any, row func(rows *sql.Rows) error) {
+	if h.failure != nil {
+		return
+	}
 	rows, err := h.db.Query(query, args...)
+	if h.unreadableDatabase(label, err) {
+		return
+	}
 	if err != nil {
 		h.catalogIncomplete = true
 		h.limitations = append(h.limitations,
@@ -177,7 +191,9 @@ func (h *harvester) bestEffortArgs(label, query string, args []any, row func(row
 			return
 		}
 	}
-	if err := rows.Err(); err != nil {
+	if err := rows.Err(); h.unreadableDatabase(label, err) {
+		return
+	} else if err != nil {
 		h.catalogIncomplete = true
 		h.limitations = append(h.limitations,
 			fmt.Sprintf("%s source text was not collected (%s); edges may be missing", label, oneLine(err.Error())))
@@ -207,11 +223,11 @@ func (h *harvester) checkRequestedSchemas(discovered []string) {
 	}
 }
 
-// oneLine — 오류 문구를 한 줄로 만든다. 공백 문자(줄바꿈 포함)는 한 칸으로 접고, 남은 제어문자는
+// oneLine — 오류 문구를 자격 증명 없는 한 줄로 만든다. 접속 정보로 보이는 값은 redactCredentials로 가린다. 공백 문자(줄바꿈 포함)는 한 칸으로 접고, 남은 제어문자는
 // `printableText`로 이스케이프한다. DB가 정한 이름(`no such table: main.gone\x1b[31m`)이 오류에
 // 그대로 실리면 한계 목록과 터미널에 색 제어나 가짜 문구가 생긴다.
 func oneLine(s string) string {
-	return printableText(strings.Join(strings.Fields(s), " "))
+	return printableText(strings.Join(strings.Fields(redactCredentials(s)), " "))
 }
 
 // printableText — 제어문자(C0·DEL·C1)와 U+2028·U+2029만 엔진 문구와 같은 `\u{..}` 꼴로 바꾼다.
@@ -229,7 +245,11 @@ func printableText(text string) string {
 }
 
 func (h *harvester) keepSchema(s string) bool {
-	return !systemSchemas[strings.ToUpper(s)] &&
+	system := oracleSystemSchemas
+	if h.dialect == "sqlserver" {
+		system = sqlserverSystemSchemas
+	}
+	return !system[strings.ToUpper(s)] &&
 		(len(h.schemaFilter) == 0 || h.schemaFilter[s])
 }
 
@@ -328,6 +348,9 @@ func main() {
 		return
 	}
 	doc := h.extract()
+	if h.failure != nil {
+		fatal("catalog collection failed", h.failure)
+	}
 	doc.Limitations = sortedDistinct(doc.Limitations)
 	encoded, err := encodeDocument(doc, *wireVersion, *format)
 	if err != nil {
@@ -425,7 +448,7 @@ func (h *harvester) collectObjects() map[string][]ObjectDoc {
 
 	out := map[string][]ObjectDoc{}
 	for _, r := range rows {
-		key := r.schema + "." + r.name
+		key := catalogName{r.schema, r.name}
 		cols := columns[key]
 		for i := range cols {
 			cols[i].PkPosition = pkPos[key][cols[i].Name]
@@ -458,10 +481,10 @@ func oracleObjectIndexes(kind string, indexes []IndexDoc) []IndexDoc {
 	return indexes
 }
 
-func (h *harvester) collectColumns() map[string][]ColumnDoc {
+func (h *harvester) collectColumns() map[catalogName][]ColumnDoc {
 	// DATA_DEFAULT는 LONG이라 본문과 분리해 두 단계로 수확한다 — LONG을 못
 	// 읽는 드라이버에서도 컬럼 목록은 살아남는다.
-	out := map[string][]ColumnDoc{}
+	out := map[catalogName][]ColumnDoc{}
 	query, args := h.oracleScopedQuery(`SELECT OWNER, TABLE_NAME, COLUMN_NAME, DATA_TYPE, NULLABLE, COLUMN_ID
 		 FROM ALL_TAB_COLUMNS ORDER BY OWNER, TABLE_NAME, COLUMN_ID`, "OWNER = :schema")
 	h.bestEffortArgs("columns", query, args,
@@ -474,14 +497,18 @@ func (h *harvester) collectColumns() map[string][]ColumnDoc {
 			if !h.keepSchema(schema) {
 				return nil
 			}
-			key := schema + "." + table
+			key := catalogName{schema, table}
 			out[key] = append(out[key], ColumnDoc{
 				Name: name, DataType: dtype,
 				Nullable: nullable == "Y", Ordinal: ord,
 			})
 			return nil
 		})
-	defaults := map[string]*string{}
+	type columnName struct {
+		table  catalogName
+		column string
+	}
+	defaults := map[columnName]*string{}
 	query, args = h.oracleScopedQuery(`SELECT OWNER, TABLE_NAME, COLUMN_NAME, DATA_DEFAULT FROM ALL_TAB_COLUMNS`, "OWNER = :schema")
 	h.bestEffortArgs("column defaults", query, args,
 		func(rs *sql.Rows) error {
@@ -493,24 +520,20 @@ func (h *harvester) collectColumns() map[string][]ColumnDoc {
 			if !h.keepSchema(schema) {
 				return nil
 			}
-			defaults[schema+"."+table+"."+name] = ns(def)
+			defaults[columnName{catalogName{schema, table}, name}] = ns(def)
 			return nil
 		})
 	for key, cols := range out {
 		for i := range cols {
-			out[key][i].Default = defaults[key+"."+cols[i].Name]
+			out[key][i].Default = defaults[columnName{key, cols[i].Name}]
 		}
 	}
 	return out
 }
 
-func (h *harvester) collectPrimaryKeys() (map[string]map[string]int, map[string][]ConstraintDoc) {
-	pos := map[string]map[string]int{}
-	type pk struct {
-		name string
-		cols map[int]string
-	}
-	byTable := map[string]map[string]map[int]string{}
+func (h *harvester) collectPrimaryKeys() (map[catalogName]map[string]int, map[catalogName][]ConstraintDoc) {
+	pos := map[catalogName]map[string]int{}
+	byTable := map[catalogName]map[string]map[int]string{}
 	query, args := h.oracleScopedQuery(`SELECT c.OWNER, c.TABLE_NAME, c.CONSTRAINT_NAME, cc.COLUMN_NAME, cc.POSITION
 		 FROM ALL_CONSTRAINTS c
 		 JOIN ALL_CONS_COLUMNS cc ON cc.OWNER = c.OWNER
@@ -527,7 +550,7 @@ func (h *harvester) collectPrimaryKeys() (map[string]map[string]int, map[string]
 			if !h.keepSchema(schema) {
 				return nil
 			}
-			key := schema + "." + table
+			key := catalogName{schema, table}
 			if byTable[key] == nil {
 				byTable[key] = map[string]map[int]string{}
 			}
@@ -537,7 +560,7 @@ func (h *harvester) collectPrimaryKeys() (map[string]map[string]int, map[string]
 			byTable[key][cname][p] = col
 			return nil
 		})
-	cons := map[string][]ConstraintDoc{}
+	cons := map[catalogName][]ConstraintDoc{}
 	for key, byName := range byTable {
 		if pos[key] == nil {
 			pos[key] = map[string]int{}
@@ -562,14 +585,18 @@ func (h *harvester) collectPrimaryKeys() (map[string]map[string]int, map[string]
 // collectForeignKeys — ALL_CONSTRAINTS(R) + ALL_CONS_COLUMNS. 참조 컬럼은
 // R_CONSTRAINT_NAME의 컬럼을 POSITION으로 맞춘다 — JDBC getImportedKeys의
 // KEY_SEQ 대응이다. 이름 없는 FK는 Oracle에서 불가능(제약은 항상 이름이 있다).
-func (h *harvester) collectForeignKeys() map[string][]ConstraintDoc {
+func (h *harvester) collectForeignKeys() map[catalogName][]ConstraintDoc {
 	type row struct {
 		schema, table, name, col string
 		pos                      int
 		rSchema, rTable, rCol    sql.NullString
 	}
-	byName := map[string]map[int]row{}
-	order := map[string][]string{}
+	type constraintName struct {
+		table catalogName
+		name  string
+	}
+	byName := map[constraintName]map[int]row{}
+	order := map[catalogName][]constraintName{}
 	query, args := h.oracleScopedQuery(`SELECT c.OWNER, c.TABLE_NAME, c.CONSTRAINT_NAME, cc.COLUMN_NAME, cc.POSITION,
 		        rc.OWNER, rc.TABLE_NAME, rcc.COLUMN_NAME
 		 FROM ALL_CONSTRAINTS c
@@ -592,12 +619,8 @@ func (h *harvester) collectForeignKeys() map[string][]ConstraintDoc {
 			if !h.keepSchema(r.schema) {
 				return nil
 			}
-			key := r.schema + "." + r.table
-			if byName[key] == nil {
-				byName[key] = map[int]row{}
-			}
-			// 제약 이름은 테이블 안에서 유일 — key에 제약 이름을 섞는다.
-			fkey := key + "|" + r.name
+			key := catalogName{r.schema, r.table}
+			fkey := constraintName{key, r.name}
 			if byName[fkey] == nil {
 				byName[fkey] = map[int]row{}
 				order[key] = append(order[key], fkey)
@@ -605,7 +628,7 @@ func (h *harvester) collectForeignKeys() map[string][]ConstraintDoc {
 			byName[fkey][r.pos] = r
 			return nil
 		})
-	out := map[string][]ConstraintDoc{}
+	out := map[catalogName][]ConstraintDoc{}
 	for key, fkeys := range order {
 		for _, fkey := range fkeys {
 			rows := byName[fkey]
@@ -623,13 +646,12 @@ func (h *harvester) collectForeignKeys() map[string][]ConstraintDoc {
 				rTable = r.rTable.String
 				rcols = append(rcols, r.rCol.String)
 			}
-			name := fkey[strings.Index(fkey, "|")+1:]
 			var schemaPtr *string
 			if rSchema != "" {
 				schemaPtr = &rSchema
 			}
 			out[key] = append(out[key], ConstraintDoc{
-				Name: name, Kind: "fk", Columns: cols,
+				Name: fkey.name, Kind: "fk", Columns: cols,
 				Referenced: &ReferencedDoc{Schema: schemaPtr, Table: rTable, Columns: rcols},
 			})
 		}
@@ -637,12 +659,12 @@ func (h *harvester) collectForeignKeys() map[string][]ConstraintDoc {
 	return out
 }
 
-func (h *harvester) collectIndexes() map[string][]IndexDoc {
+func (h *harvester) collectIndexes() map[catalogName][]IndexDoc {
 	type idx struct {
 		unique bool
 		cols   map[int]string
 	}
-	byTable := map[string]map[string]*idx{}
+	byTable := map[catalogName]map[string]*idx{}
 	query, args := h.oracleScopedQuery(`SELECT i.OWNER, i.TABLE_NAME, i.INDEX_NAME, i.UNIQUENESS,
 		        ic.COLUMN_NAME, ic.COLUMN_POSITION
 		 FROM ALL_INDEXES i
@@ -659,7 +681,7 @@ func (h *harvester) collectIndexes() map[string][]IndexDoc {
 			if !h.keepSchema(schema) {
 				return nil
 			}
-			key := schema + "." + table
+			key := catalogName{schema, table}
 			if byTable[key] == nil {
 				byTable[key] = map[string]*idx{}
 			}
@@ -671,7 +693,7 @@ func (h *harvester) collectIndexes() map[string][]IndexDoc {
 			g.cols[pos] = col
 			return nil
 		})
-	out := map[string][]IndexDoc{}
+	out := map[catalogName][]IndexDoc{}
 	for key, byName := range byTable {
 		for name, g := range byName {
 			poss := make([]int, 0, len(g.cols))
@@ -690,8 +712,8 @@ func (h *harvester) collectIndexes() map[string][]IndexDoc {
 	return out
 }
 
-func (h *harvester) collectViews() map[string]string {
-	out := map[string]string{}
+func (h *harvester) collectViews() map[catalogName]string {
+	out := map[catalogName]string{}
 	query, args := h.oracleScopedQuery("SELECT OWNER, VIEW_NAME, TEXT FROM ALL_VIEWS", "OWNER = :schema")
 	h.bestEffortArgs("views", query, args,
 		func(rs *sql.Rows) error {
@@ -704,7 +726,7 @@ func (h *harvester) collectViews() map[string]string {
 				return nil
 			}
 			if text.Valid {
-				out[schema+"."+name] = text.String
+				out[catalogName{schema, name}] = text.String
 			}
 			return nil
 		})
@@ -720,30 +742,56 @@ func (h *harvester) collectViews() map[string]string {
 				return nil
 			}
 			if text.Valid {
-				out[schema+"."+name] = text.String
+				out[catalogName{schema, name}] = text.String
 			}
 			return nil
 		})
 	return out
 }
 
-func (h *harvester) collectTriggers() map[string][]TriggerDoc {
-	out := map[string][]TriggerDoc{}
-	query, args := h.oracleScopedQuery("SELECT OWNER, TABLE_NAME, TRIGGER_NAME, TRIGGER_BODY FROM ALL_TRIGGERS", "OWNER = :schema")
+// collectTriggers — 트리거를 대상 테이블의 소유자와 이름으로 모은다. 트리거 소유자(OWNER)는 테이블 소유자와 다를 수
+// 있어, OWNER로 묶으면 A가 B.ORDERS에 건 트리거가 A.ORDERS에 붙거나 말없이 사라진다. 문서에는 트리거 소유자를 실을
+// 자리가 없고 본문의 한정하지 않은 이름은 트리거 소유자 스키마에서 풀리므로, 소유자가 다르면 본문 없이 대상만 남긴다.
+// 스키마·DB 트리거는 TABLE_NAME이 NULL이고 붙일 테이블이 없다. 두 경우 모두 본문의 의존성이 빠지므로 스키마마다
+// 세어 미완전으로 표시한다. 다른 스키마의 테이블에 건 트리거는 그 스키마를 수집할 때 테이블에 붙는다.
+func (h *harvester) collectTriggers() map[catalogName][]TriggerDoc {
+	out := map[catalogName][]TriggerDoc{}
+	foreign, untargeted := map[string]int{}, map[string]int{}
+	query, args := h.oracleScopedQuery("SELECT OWNER, TABLE_OWNER, TABLE_NAME, TRIGGER_NAME, TRIGGER_BODY FROM ALL_TRIGGERS",
+		"(TABLE_OWNER = :schema OR (OWNER = :schema AND TABLE_NAME IS NULL))")
 	h.bestEffortArgs("triggers", query, args,
 		func(rs *sql.Rows) error {
-			var schema, table, name string
-			var body sql.NullString
-			if err := rs.Scan(&schema, &table, &name, &body); err != nil {
+			var owner, name string
+			var tableOwner, table, body sql.NullString
+			if err := rs.Scan(&owner, &tableOwner, &table, &name, &body); err != nil {
 				return err
 			}
-			if !h.keepSchema(schema) {
+			if !tableOwner.Valid || !table.Valid {
+				if h.keepSchema(owner) {
+					untargeted[owner]++
+				}
 				return nil
 			}
-			out[schema+"."+table] = append(out[schema+"."+table],
-				TriggerDoc{Name: name, Body: ns(body)})
+			if !h.keepSchema(tableOwner.String) {
+				return nil
+			}
+			trigger := TriggerDoc{Name: name, Body: ns(body)}
+			if owner != tableOwner.String {
+				foreign[tableOwner.String]++
+				trigger.Body = nil
+			}
+			key := catalogName{tableOwner.String, table.String}
+			out[key] = append(out[key], trigger)
 			return nil
 		})
+	for schema, count := range foreign {
+		h.markIncomplete(fmt.Sprintf(
+			"%s: %d triggers are owned by another schema; their bodies are omitted because unqualified names resolve in the trigger owner's schema", schema, count))
+	}
+	for schema, count := range untargeted {
+		h.markIncomplete(fmt.Sprintf(
+			"%s: %d schema or database triggers have no table and were not collected", schema, count))
+	}
 	for k := range out {
 		sort.Slice(out[k], func(i, j int) bool { return out[k][i].Name < out[k][j].Name })
 	}
@@ -781,7 +829,7 @@ func (h *harvester) collectRoutines() map[string][]RoutineDoc {
 			return nil
 		})
 
-	params := map[string]string{}
+	params := map[catalogName]string{}
 	query, args = h.oracleScopedQuery(`SELECT OWNER, OBJECT_NAME, DATA_TYPE FROM ALL_ARGUMENTS
 		 WHERE POSITION > 0 AND PACKAGE_NAME IS NULL
 		 ORDER BY OWNER, OBJECT_NAME, SEQUENCE`, "OWNER = :schema")
@@ -794,7 +842,7 @@ func (h *harvester) collectRoutines() map[string][]RoutineDoc {
 			if !h.keepSchema(schema) {
 				return nil
 			}
-			k := schema + "." + name
+			k := catalogName{schema, name}
 			if cur := params[k]; cur != "" {
 				params[k] = cur + ", " + strings.ToLower(dtype)
 			} else {
@@ -809,7 +857,7 @@ func (h *harvester) collectRoutines() map[string][]RoutineDoc {
 		name     string
 		overload string
 	}
-	pkgMembers := map[string][]member{}
+	pkgMembers := map[catalogName][]member{}
 	query, args = h.oracleScopedQuery(`SELECT OWNER, OBJECT_NAME, PROCEDURE_NAME, OVERLOAD
 		 FROM ALL_PROCEDURES WHERE PROCEDURE_NAME IS NOT NULL
 		 ORDER BY OWNER, OBJECT_NAME, SUBPROGRAM_ID`, "OWNER = :schema")
@@ -823,15 +871,19 @@ func (h *harvester) collectRoutines() map[string][]RoutineDoc {
 			if !h.keepSchema(schema) {
 				return nil
 			}
-			k := schema + "." + pkg
+			k := catalogName{schema, pkg}
 			pkgMembers[k] = append(pkgMembers[k], member{mname, ov.String})
 			return nil
 		})
 
 	// 멤버 시그니처와 kind — PACKAGE_NAME이 있는 인자 행. POSITION=0은
-	// 반환값이라 함수의 표시다. 키는 "owner.pkg.member[#overload]".
-	memberParams := map[string]string{}
-	memberFunctions := map[string]bool{}
+	// 반환값이라 함수의 표시다.
+	type memberName struct {
+		pkg            catalogName
+		name, overload string
+	}
+	memberParams := map[memberName]string{}
+	memberFunctions := map[memberName]bool{}
 	query, args = h.oracleScopedQuery(`SELECT OWNER, PACKAGE_NAME, OBJECT_NAME, DATA_TYPE, POSITION, OVERLOAD
 		 FROM ALL_ARGUMENTS WHERE PACKAGE_NAME IS NOT NULL
 		 ORDER BY OWNER, PACKAGE_NAME, OBJECT_NAME, OVERLOAD, SEQUENCE`, "OWNER = :schema")
@@ -846,10 +898,7 @@ func (h *harvester) collectRoutines() map[string][]RoutineDoc {
 			if !h.keepSchema(schema) {
 				return nil
 			}
-			k := schema + "." + pkg + "." + mname
-			if ov.Valid {
-				k += "#" + ov.String
-			}
+			k := memberName{catalogName{schema, pkg}, mname, ov.String}
 			if pos == 0 {
 				memberFunctions[k] = true
 			} else if cur := memberParams[k]; cur != "" {
@@ -860,12 +909,12 @@ func (h *harvester) collectRoutines() map[string][]RoutineDoc {
 			return nil
 		})
 
-	specBodies := map[string]string{}
-	implBodies := map[string]string{}
+	specBodies := map[catalogName]string{}
+	implBodies := map[catalogName]string{}
 	out := map[string][]RoutineDoc{}
 	plsql := "plsql"
 	for k, b := range bodies {
-		p := k.schema + "." + k.name
+		p := catalogName{k.schema, k.name}
 		switch k.typ {
 		case "PACKAGE":
 			specBodies[p] = b.String()
@@ -889,20 +938,25 @@ func (h *harvester) collectRoutines() map[string][]RoutineDoc {
 			})
 		}
 	}
-	pkgSet := map[string]bool{}
+	pkgSet := map[catalogName]bool{}
 	for p := range specBodies {
 		pkgSet[p] = true
 	}
 	for p := range implBodies {
 		pkgSet[p] = true
 	}
-	pkgs := make([]string, 0, len(pkgSet))
+	pkgs := make([]catalogName, 0, len(pkgSet))
 	for p := range pkgSet {
 		pkgs = append(pkgs, p)
 	}
-	sort.Strings(pkgs)
+	sort.Slice(pkgs, func(i, j int) bool {
+		if pkgs[i].schema != pkgs[j].schema {
+			return pkgs[i].schema < pkgs[j].schema
+		}
+		return pkgs[i].name < pkgs[j].name
+	})
 	for _, p := range pkgs {
-		schema := strings.SplitN(p, ".", 2)[0]
+		schema := p.schema
 		if !h.keepSchema(schema) {
 			continue
 		}
@@ -910,13 +964,10 @@ func (h *harvester) collectRoutines() map[string][]RoutineDoc {
 		impl, hasImpl := implBodies[p]
 		var memberDocs []RoutineDoc
 		if hasImpl && len(pkgMembers[p]) > 0 {
-			keys := make([]string, len(pkgMembers[p]))
+			keys := make([]memberName, len(pkgMembers[p]))
 			catalog := make([]packageMember, len(pkgMembers[p]))
 			for i, m := range pkgMembers[p] {
-				keys[i] = p + "." + m.name
-				if m.overload != "" {
-					keys[i] += "#" + m.overload
-				}
+				keys[i] = memberName{p, m.name, m.overload}
 				catalog[i] = packageMember{name: m.name, function: memberFunctions[keys[i]], signature: memberParams[keys[i]]}
 			}
 			// 정의 수·오버로드 형이 카탈로그와 맞지 않는 멤버는 추측하지 않고 limitation으로 남긴다.
@@ -932,13 +983,17 @@ func (h *harvester) collectRoutines() map[string][]RoutineDoc {
 					slice := attributed[i].body
 					body = &slice
 				} else {
-					h.limitations = append(h.limitations, mk+": "+attributed[i].reason)
+					label := p.schema + "." + p.name + "." + m.name
+					if m.overload != "" {
+						label += "#" + m.overload
+					}
+					h.limitations = append(h.limitations, label+": "+attributed[i].reason)
 				}
 				var sig *string
 				if s := memberParams[mk]; s != "" {
 					sig = &s
 				}
-				pname := strings.SplitN(p, ".", 2)[1]
+				pname := p.name
 				memberDocs = append(memberDocs, RoutineDoc{
 					Name: m.name, Kind: kind, Language: &plsql,
 					Body: body, Signature: sig, MemberOf: &pname,
@@ -959,7 +1014,7 @@ func (h *harvester) collectRoutines() map[string][]RoutineDoc {
 		} else {
 			body = spec
 		}
-		pname := strings.SplitN(p, ".", 2)[1]
+		pname := p.name
 		out[schema] = append(out[schema], RoutineDoc{
 			Name: pname, Kind: "package", Language: &plsql, Body: &body,
 		})

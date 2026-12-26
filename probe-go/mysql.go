@@ -229,32 +229,29 @@ func (h *harvester) mysqlSchemaColumns(schema string) map[string][]ColumnDoc {
 }
 
 // mysqlSchemaConstraints는 PK·FK·UNIQUE·CHECK 제약을 스키마마다 한 번 읽어 테이블 이름별로 나눈다. 테이블 안의
-// 순서는 테이블마다 읽던 때와 같은 (제약 이름, 키 순서)다.
+// 순서는 (제약 이름, 종류)이고 제약 안의 컬럼은 키 순서다.
 //
 // 제약 행(table_constraints)과 키 컬럼 행(key_column_usage)은 따로 읽어, 스키마·테이블·제약 이름이 정확히 같은 것끼리
 // 여기서 잇는다. 서버에서 LEFT JOIN으로 이으면 MariaDB 11.4는 두 information_schema 표를 인덱스 없이 블록 중첩
 // 반복(BNL)으로 이어, 4,000테이블 스키마에서 약 8,000행끼리 6,400만 번 비교하는 데 4초쯤 걸렸고 테이블 수의 제곱으로
-// 늘었다. 결과는 서버 조인에 키 컬럼 소유자 검사를 더하던 앞 방식과 같다. 정확히 같은 이름은 콜레이션 비교로도 같고,
-// 한 제약 안의 키 순서는 ordinal_position으로 정해진다. 서버 조인은 MariaDB에서 대소문자·악센트만 다른 테이블·스키마의
-// 같은 이름 제약(PRIMARY, 이름이 같은 UNIQUE)끼리도 짝지었지만, 그런 행은 소유자 검사에서 버리던 것이다. 네이티브
-// reader(engine/source/src/mysql.rs)도 제약마다 키 컬럼을 정확한 테이블·제약 이름으로 물어 같은 결과를 낸다.
+// 늘었다. 서버 조인은 MariaDB에서 대소문자·악센트만 다른 테이블·스키마의 같은 이름 제약끼리도 짝지었다.
+//
+// 제약 이름은 종류마다 따로 유일하다. MariaDB는 한 테이블에 이름이 같은 UNIQUE와 FK를 허용하고, 그 키 컬럼 행은 이름만
+// 보면 섞인다. 이름으로만 이으면 두 제약이 하나가 되고 컬럼이 제약 수만큼 되풀이된다. 참조 테이블이 있는 행은 FK의
+// 것이고 없는 행은 PK·UNIQUE의 것이라 그 구분을 키에 넣는다. 네이티브 reader(engine/source/src/mysql.rs)와 같은 규칙이다.
 // 키 컬럼이나 제약 행을 끝까지 읽지 못하면 일부 컬럼만 가진 제약이나 일부 제약만 내지 않도록 그 스키마의 제약을 모두
-// 비운다(limitation은 남는다). 이름이 같은 제약 행이 둘 이상인 테이블만 예외로, mysqlSharedNameConstraints가 예전
-// 서버 조인으로 다시 읽는다.
+// 비운다(limitation은 남는다).
 func (h *harvester) mysqlSchemaConstraints(schema string) map[string][]ConstraintDoc {
 	keys, complete := h.mysqlSchemaKeyColumns(schema)
 	if !complete {
 		return map[string][]ConstraintDoc{}
 	}
 	groups := newRelationGroups[ConstraintDoc]()
-	rowsPerName := map[string]int{}
-	sharedTables := map[string]bool{}
-	shared := []string{}
 	complete = h.mysqlRows("constraints", `
 		SELECT CAST(table_name AS CHAR), CAST(constraint_name AS CHAR), CAST(constraint_type AS CHAR)
 		FROM information_schema.table_constraints
 		WHERE table_schema = ? AND constraint_type IN ('PRIMARY KEY','FOREIGN KEY','UNIQUE','CHECK')
-		ORDER BY table_name, constraint_name`, []any{schema}, func(rows *sql.Rows) error {
+		ORDER BY table_name, constraint_name, constraint_type`, []any{schema}, func(rows *sql.Rows) error {
 		var table string
 		var name, kind sql.NullString
 		if err := rows.Scan(&table, &name, &kind); err != nil {
@@ -263,74 +260,22 @@ func (h *harvester) mysqlSchemaConstraints(schema string) map[string][]Constrain
 		if !name.Valid || !kind.Valid {
 			return nil
 		}
-		owner := mysqlKeyColumnOwner(table, name.String)
-		if rowsPerName[owner]++; rowsPerName[owner] > 1 && !sharedTables[table] {
-			sharedTables[table] = true
-			shared = append(shared, table)
-		}
-		constraint := groups.entry(table, name.String, func() ConstraintDoc {
+		constraint := groups.entry(table, name.String+"\x00"+kind.String, func() ConstraintDoc {
 			return ConstraintDoc{Name: name.String, Kind: mysqlConstraintKind(kind.String), Columns: []string{}}
 		})
-		for _, key := range keys[owner] {
-			addMySQLKeyColumn(constraint, kind.String, key)
+		// CHECK에는 키 컬럼 행이 없다. 이름이 같은 다른 제약의 행을 가져오지 않는다.
+		if kind.String == "CHECK" {
+			return nil
+		}
+		for _, key := range keys[mysqlConstraintKey{table, name.String, kind.String == "FOREIGN KEY"}] {
+			addMySQLKeyColumn(constraint, key)
 		}
 		return nil
 	})
 	if !complete {
 		return map[string][]ConstraintDoc{}
 	}
-	constraints := groups.lists()
-	for _, table := range shared {
-		constraints[table] = h.mysqlSharedNameConstraints(schema, table)
-	}
-	return constraints
-}
-
-// mysqlSharedNameConstraints는 이름이 같은 제약 행이 둘 이상인 테이블(같은 이름의 UNIQUE와 FK, MySQL은 UNIQUE와
-// CHECK도)의 제약을 예전처럼 테이블 하나의 서버 조인으로 읽는다. 예전 probe는 이런 제약을 이름으로 하나로 합쳤고,
-// 조인은 그 이름의 키 컬럼 행을 제약 행마다 짝지어 키 순서로 정렬했다. 그래서 합친 제약의 종류(첫 행)와 컬럼 순서는
-// 서버의 동점 순서를 따르고, 따로 읽어 잇는 방식으로는 같게 만들 수 없다(MariaDB 11.4에서는 FK가 UNIQUE가 되어
-// 참조 간선이 사라졌다). 이런 테이블은 드물어 테이블마다 질의를 하나 더 보낸다. 키 컬럼은 정확히 같은 이름의 행만
-// 쓰고(다른 테이블·스키마 행 제외, mysqlSchemaKeyColumns와 같다), 끝까지 읽지 못하면 이 테이블의 제약을 비운다.
-func (h *harvester) mysqlSharedNameConstraints(schema, table string) []ConstraintDoc {
-	groups := newRelationGroups[ConstraintDoc]()
-	complete := h.mysqlRows("constraints", `
-		SELECT CAST(tc.constraint_name AS CHAR), CAST(tc.constraint_type AS CHAR),
-		       CAST(kcu.table_schema AS CHAR), CAST(kcu.table_name AS CHAR), CAST(kcu.constraint_name AS CHAR),
-		       CAST(kcu.column_name AS CHAR), CAST(kcu.referenced_table_schema AS CHAR),
-		       CAST(kcu.referenced_table_name AS CHAR), CAST(kcu.referenced_column_name AS CHAR)
-		FROM information_schema.table_constraints tc
-		LEFT JOIN information_schema.key_column_usage kcu
-		  ON kcu.constraint_schema = tc.constraint_schema
-		 AND kcu.table_schema = tc.table_schema AND kcu.table_name = tc.table_name
-		 AND kcu.constraint_name = tc.constraint_name
-		WHERE tc.table_schema = ? AND tc.table_name = ?
-		  AND tc.constraint_type IN ('PRIMARY KEY','FOREIGN KEY','UNIQUE','CHECK')
-		ORDER BY tc.constraint_name, kcu.ordinal_position`, []any{schema, table}, func(rows *sql.Rows) error {
-		var name, kind, ownerSchema, ownerTable, ownerConstraint sql.NullString
-		var key mysqlKeyColumn
-		if err := rows.Scan(&name, &kind, &ownerSchema, &ownerTable, &ownerConstraint,
-			&key.column, &key.refSchema, &key.refTable, &key.refColumn); err != nil {
-			return err
-		}
-		if !name.Valid || !kind.Valid {
-			return nil
-		}
-		constraint := groups.entry(table, name.String, func() ConstraintDoc {
-			return ConstraintDoc{Name: name.String, Kind: mysqlConstraintKind(kind.String), Columns: []string{}}
-		})
-		// 짝이 없는 행(CHECK)은 키 컬럼 열이 모두 NULL이라 더할 것이 없다.
-		paired := ownerSchema.Valid || ownerTable.Valid || ownerConstraint.Valid
-		if paired && (ownerSchema.String != schema || ownerTable.String != table || ownerConstraint.String != name.String) {
-			return nil
-		}
-		addMySQLKeyColumn(constraint, kind.String, key)
-		return nil
-	})
-	if !complete {
-		return []ConstraintDoc{}
-	}
-	return groups.lists()[table]
+	return groups.lists()
 }
 
 // mysqlKeyColumn은 key_column_usage 행 하나의 키 컬럼과 FK 대상이다.
@@ -338,17 +283,17 @@ type mysqlKeyColumn struct {
 	column, refSchema, refTable, refColumn sql.NullString
 }
 
-// mysqlKeyColumnOwner는 키 컬럼 행을 제약에 잇는 키("테이블\x00제약")다. MySQL 식별자에는 NUL이 없어 두 이름의
-// 경계가 섞이지 않는다(indexPositions와 같은 규칙).
-func mysqlKeyColumnOwner(table, constraint string) string {
-	return table + "\x00" + constraint
+// mysqlConstraintKey는 키 컬럼 행을 제약에 잇는 키다. foreign은 참조 테이블이 있는 행(FK)인지다.
+type mysqlConstraintKey struct {
+	table, constraint string
+	foreign           bool
 }
 
-// mysqlSchemaKeyColumns는 스키마의 키 컬럼 행을 (테이블, 제약)마다 ordinal_position 순으로 모은다. 스키마 이름이
+// mysqlSchemaKeyColumns는 스키마의 키 컬럼 행을 (테이블, 제약, FK 여부)마다 ordinal_position 순으로 모은다. 스키마 이름이
 // 정확히 같은 행만 쓴다. MariaDB는 information_schema 이름을 대소문자 무시로 비교하므로 대소문자만 다른 스키마의 행이
 // 섞여 올 수 있다. 끝까지 읽었는지도 돌려준다.
-func (h *harvester) mysqlSchemaKeyColumns(schema string) (map[string][]mysqlKeyColumn, bool) {
-	keys := map[string][]mysqlKeyColumn{}
+func (h *harvester) mysqlSchemaKeyColumns(schema string) (map[mysqlConstraintKey][]mysqlKeyColumn, bool) {
+	keys := map[mysqlConstraintKey][]mysqlKeyColumn{}
 	complete := h.mysqlRows("constraints", `
 		SELECT CAST(table_schema AS CHAR), CAST(table_name AS CHAR), CAST(constraint_name AS CHAR),
 		       CAST(column_name AS CHAR), CAST(referenced_table_schema AS CHAR),
@@ -362,19 +307,20 @@ func (h *harvester) mysqlSchemaKeyColumns(schema string) (map[string][]mysqlKeyC
 			return err
 		}
 		if owner == schema {
-			keys[mysqlKeyColumnOwner(table, constraint)] = append(keys[mysqlKeyColumnOwner(table, constraint)], key)
+			id := mysqlConstraintKey{table, constraint, key.refTable.Valid}
+			keys[id] = append(keys[id], key)
 		}
 		return nil
 	})
 	return keys, complete
 }
 
-// addMySQLKeyColumn은 제약에 키 컬럼 하나와, FK면 대상 테이블·컬럼을 덧붙인다. CHECK 제약은 키 컬럼 행이 없다.
-func addMySQLKeyColumn(constraint *ConstraintDoc, kind string, key mysqlKeyColumn) {
+// addMySQLKeyColumn은 제약에 키 컬럼 하나와, FK면 대상 테이블·컬럼을 덧붙인다.
+func addMySQLKeyColumn(constraint *ConstraintDoc, key mysqlKeyColumn) {
 	if key.column.Valid {
 		constraint.Columns = append(constraint.Columns, key.column.String)
 	}
-	if kind != "FOREIGN KEY" || !key.refTable.Valid {
+	if !key.refTable.Valid {
 		return
 	}
 	if constraint.Referenced == nil {
@@ -461,7 +407,6 @@ func (h *harvester) mysqlSchemaTriggers(schema string) map[string][]TriggerDoc {
 
 func (h *harvester) mysqlRoutines(schema string) []RoutineDoc {
 	routines := []RoutineDoc{}
-	seen := map[string]bool{}
 	nullBodies := 0
 	type rawRoutine struct {
 		name string
@@ -480,13 +425,14 @@ func (h *harvester) mysqlRoutines(schema string) []RoutineDoc {
 		raw = append(raw, item)
 		return nil
 	})
-	names := []string{}
+	typed := false
 	for _, item := range raw {
-		if item.kind.Valid {
-			names = append(names, item.name)
-		}
+		typed = typed || item.kind.Valid
 	}
-	parameters := h.mysqlRoutineParameters(schema, names)
+	parameters := map[mysqlRoutineKey][]string{}
+	if typed {
+		parameters = h.mysqlRoutineParameters(schema)
+	}
 	for _, item := range raw {
 		if !item.kind.Valid {
 			h.limitations = append(h.limitations, fmt.Sprintf("%s.%s: ROUTINE_TYPE is NULL; routine kind cannot be determined", schema, item.name))
@@ -495,22 +441,13 @@ func (h *harvester) mysqlRoutines(schema string) []RoutineDoc {
 		if !item.body.Valid {
 			nullBodies++
 		}
-		signature := parameters.signature(h, schema, item.name)
-		name := item.name
-		id := name
-		if signature != nil && *signature != "" {
-			id += "(" + *signature + ")"
-		}
-		if seen[id] {
-			h.limitations = append(h.limitations, fmt.Sprintf("%s.%s: function and procedure share a vertex id and will be merged", schema, name))
-		}
-		seen[id] = true
+		signature := joinedSignature(parameters[mysqlRoutineKey{item.kind.String, item.name}])
 		kind := "function"
 		if item.kind.String == "PROCEDURE" {
 			kind = "procedure"
 		}
 		language := "sql"
-		routines = append(routines, RoutineDoc{Name: name, Kind: kind, Language: &language, Body: ns(item.body), Signature: signature})
+		routines = append(routines, RoutineDoc{Name: item.name, Kind: kind, Language: &language, Body: ns(item.body), Signature: signature})
 	}
 	if nullBodies > 0 {
 		h.limitations = append(h.limitations, fmt.Sprintf("%s: %d routine bodies were unavailable (ROUTINE_DEFINITION is NULL; check permissions)", schema, nullBodies))
@@ -518,124 +455,34 @@ func (h *harvester) mysqlRoutines(schema string) []RoutineDoc {
 	return routines
 }
 
-// mysqlParameterBatch는 스키마 routine의 파라미터 형을 한 번 읽은 결과다.
-//
-// routine마다 specific_name = ?로 물으면 서버가 routine 이름 콜레이션(대소문자·악센트 무시)으로 비교해, 이름이
-// 대소문자만 다른 function과 procedure가 서로의 파라미터를 함께 받았다. 이름이 같은 function과 procedure의 행은
-// ordinal_position이 같으면 순서가 정해지지 않는다. 정확한 이름으로 묶으면 이런 이름에서만 결과가 달라질 수 있으므로,
-// 그런 이름은 예전처럼 routine마다 따로 묻는다(mysqlRoutineSignature). 나머지 routine은 묶음에서 찾는다. 네이티브
-// reader도 routine마다 같은 질의를 보내므로, 이렇게 해야 두 생산자의 시그니처가 계속 같다.
-type mysqlParameterBatch struct {
-	// types는 정확한 specific_name마다 ordinal_position 순으로 모은 dtd_identifier다(NULL은 빼고, 예전과 같다).
-	types map[string][]string
-	// separate는 예전처럼 따로 물을 routine 이름이다. everyName이면 모든 routine을 따로 묻는다.
-	separate  map[string]bool
-	everyName bool
-	// failure는 묶음 조회가 실패했을 때 routine마다 남길 예전 limitation의 꼬리다("routine parameters unavailable — …").
-	failure string
-}
+// mysqlRoutineKey는 routine 하나의 이름표다. MySQL은 function과 procedure의 이름 공간이 따로라 이름이 같은 둘이
+// 함께 있을 수 있고, 파라미터 행의 specific_name만으로는 어느 쪽 것인지 알 수 없다. 한 종류 안에서는 이름이 서버
+// 콜레이션(대소문자·악센트 무시)으로도 유일하므로 정확한 철자로 찾으면 다른 routine의 행이 섞이지 않는다.
+type mysqlRoutineKey struct{ kind, name string }
 
-// mysqlRoutineParameters는 routine names의 파라미터 형을 스키마마다 한 번 읽는다. routine이 없으면 묻지 않는다 —
-// 예전에도 질의가 없었다.
-func (h *harvester) mysqlRoutineParameters(schema string, names []string) mysqlParameterBatch {
-	batch := mysqlParameterBatch{types: map[string][]string{}}
-	if len(names) == 0 {
-		return batch
-	}
-	rows, err := h.db.Query(`
-		SELECT CAST(specific_name AS CHAR), CAST(dtd_identifier AS CHAR)
+// mysqlRoutineParameters는 스키마 routine의 파라미터 형을 한 번 읽어 (종류, 이름)마다 ordinal_position 순으로 모은다
+// (NULL 형은 뺀다). 읽지 못하면 시그니처 없는 routine이 오버로드 없는 다른 routine으로 비교되지 않게 미완전으로 표시한다.
+func (h *harvester) mysqlRoutineParameters(schema string) map[mysqlRoutineKey][]string {
+	types := map[mysqlRoutineKey][]string{}
+	complete := h.mysqlRows(schema+": routine parameters", `
+		SELECT CAST(routine_type AS CHAR), CAST(specific_name AS CHAR), CAST(dtd_identifier AS CHAR)
 		FROM information_schema.parameters
 		WHERE specific_schema = ? AND ordinal_position > 0
-		ORDER BY specific_name, ordinal_position`, schema)
-	if err != nil {
-		batch.failure = "routine parameters unavailable — " + oneLine(err.Error())
-		return batch
-	}
-	defer rows.Close()
-	specificNames := map[string]bool{}
-	for rows.Next() {
-		var name string
+		ORDER BY routine_type, specific_name, ordinal_position`, []any{schema}, func(rows *sql.Rows) error {
+		var routine mysqlRoutineKey
 		var typ sql.NullString
-		if err := rows.Scan(&name, &typ); err != nil {
-			batch.failure = "routine parameter row read failed — " + oneLine(err.Error())
-			return batch
+		if err := rows.Scan(&routine.kind, &routine.name, &typ); err != nil {
+			return err
 		}
-		specificNames[name] = true
 		if typ.Valid {
-			batch.types[name] = append(batch.types[name], typ.String)
+			types[routine] = append(types[routine], typ.String)
 		}
-	}
-	if err := rows.Err(); err != nil {
-		batch.failure = "routine parameters unavailable — " + oneLine(err.Error())
-		return batch
-	}
-	batch.separate, batch.everyName = mysqlCollationSensitiveNames(names, specificNames)
-	return batch
-}
-
-// signature는 routine name의 파라미터 형을 쉼표로 이은 시그니처다. 파라미터가 없으면 nil이다. 묶음 조회가 실패했으면
-// 예전에 routine마다 실패했을 때와 같은 limitation을 남긴다.
-func (b mysqlParameterBatch) signature(h *harvester, schema, name string) *string {
-	if b.failure != "" {
-		h.limitations = append(h.limitations, fmt.Sprintf("%s.%s: %s", schema, name, b.failure))
 		return nil
+	})
+	if !complete {
+		return map[mysqlRoutineKey][]string{}
 	}
-	if b.everyName || b.separate[name] {
-		return h.mysqlRoutineSignature(schema, name)
-	}
-	return joinedSignature(b.types[name])
-}
-
-// mysqlCollationSensitiveNames는 정확한 이름으로 묶으면 예전 콜레이션 비교와 결과가 달라질 수 있는 routine 이름을 고른다.
-// 출력 가능한 ASCII 이름끼리의 콜레이션 비교는 대소문자 무시 비교와 같다. 그래서 대소문자 무시로 겹치는 이름이 routine
-// 둘 이상이거나 철자가 둘 이상이면 따로 묻는다. 그 밖의 이름(ASCII가 아니거나 공백으로 끝나는 이름)이 하나라도 있으면
-// 악센트 무시·끝 공백 무시 규칙을 옮길 수 없으므로 모든 routine을 따로 묻는다.
-func mysqlCollationSensitiveNames(routines []string, specificNames map[string]bool) (map[string]bool, bool) {
-	routineCount := map[string]int{}
-	spellings := map[string]map[string]bool{}
-	add := func(name string) bool {
-		if !plainASCIIName(name) {
-			return false
-		}
-		folded := strings.ToLower(name)
-		if spellings[folded] == nil {
-			spellings[folded] = map[string]bool{}
-		}
-		spellings[folded][name] = true
-		return true
-	}
-	for _, name := range routines {
-		if !add(name) {
-			return nil, true
-		}
-		routineCount[strings.ToLower(name)]++
-	}
-	for name := range specificNames {
-		if !add(name) {
-			return nil, true
-		}
-	}
-	separate := map[string]bool{}
-	for _, name := range routines {
-		folded := strings.ToLower(name)
-		if routineCount[folded] > 1 || len(spellings[folded]) > 1 {
-			separate[name] = true
-		}
-	}
-	return separate, false
-}
-
-// plainASCIIName은 이름이 출력 가능한 ASCII(공백~물결표)로만 되어 있고 공백으로 끝나지 않는지 본다.
-func plainASCIIName(name string) bool {
-	if name == "" || name[len(name)-1] == ' ' {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		if name[i] < ' ' || name[i] > '~' {
-			return false
-		}
-	}
-	return true
+	return types
 }
 
 // joinedSignature는 파라미터 형을 쉼표로 잇는다. 형이 하나도 없으면 시그니처가 없다(nil).
@@ -645,36 +492,6 @@ func joinedSignature(types []string) *string {
 	}
 	signature := strings.Join(types, ",")
 	return &signature
-}
-
-// mysqlRoutineSignature는 routine 하나의 파라미터 형을 따로 묻는다. 비교는 서버 콜레이션을 따른다.
-func (h *harvester) mysqlRoutineSignature(schema, name string) *string {
-	rows, err := h.db.Query(`
-		SELECT CAST(dtd_identifier AS CHAR)
-		FROM information_schema.parameters
-		WHERE specific_schema = ? AND specific_name = ? AND ordinal_position > 0
-		ORDER BY ordinal_position`, schema, name)
-	if err != nil {
-		h.limitations = append(h.limitations, fmt.Sprintf("%s.%s: routine parameters unavailable — %s", schema, name, oneLine(err.Error())))
-		return nil
-	}
-	defer rows.Close()
-	var types []string
-	for rows.Next() {
-		var typ sql.NullString
-		if err := rows.Scan(&typ); err != nil {
-			h.limitations = append(h.limitations, fmt.Sprintf("%s.%s: routine parameter row read failed — %s", schema, name, oneLine(err.Error())))
-			return nil
-		}
-		if typ.Valid {
-			types = append(types, typ.String)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		h.limitations = append(h.limitations, fmt.Sprintf("%s.%s: routine parameters unavailable — %s", schema, name, oneLine(err.Error())))
-		return nil
-	}
-	return joinedSignature(types)
 }
 
 func (h *harvester) mysqlObjectUsage(schema string, objects []ObjectDoc) {

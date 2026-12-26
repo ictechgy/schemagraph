@@ -715,7 +715,13 @@ func normalizeSchema(schema *SchemaDoc) {
 	for i := range schema.Objects {
 		obj := &schema.Objects[i]
 		sort.Slice(obj.Columns, func(a, b int) bool { return obj.Columns[a].Ordinal < obj.Columns[b].Ordinal })
-		sort.Slice(obj.Constraints, func(a, b int) bool { return obj.Constraints[a].Name < obj.Constraints[b].Name })
+		// MariaDB는 한 테이블에 이름이 같은 UNIQUE와 FK를 허용한다. 종류까지 비교해야 출력 순서가 정해진다.
+		sort.Slice(obj.Constraints, func(a, b int) bool {
+			if obj.Constraints[a].Name != obj.Constraints[b].Name {
+				return obj.Constraints[a].Name < obj.Constraints[b].Name
+			}
+			return obj.Constraints[a].Kind < obj.Constraints[b].Kind
+		})
 		sort.Slice(obj.Indexes, func(a, b int) bool { return obj.Indexes[a].Name < obj.Indexes[b].Name })
 		sort.Slice(obj.Triggers, func(a, b int) bool { return obj.Triggers[a].Name < obj.Triggers[b].Name })
 		if obj.Columns == nil {

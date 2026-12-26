@@ -2,7 +2,7 @@ package main
 
 // 프로브 출력 파일 보호. 엔진 #35의 산출물 계약(DESIGN.md "파일 산출물은 준비 후 교체한다")은
 // 엔진 명령에 한정돼 있어, 프로브는 데이터 손실을 막는 두 가지만 따른다: SQLite 원본을 가리키는
-// -o는 연결 전에 거절하고, 파일은 끝까지 쓴 뒤 교체한다. 새 파일 권한(0644&^umask)과 symlink를
+// -o는 연결 전에 거절하고, 파일은 끝까지 쓴 뒤 교체한다. 쓰는 동안의 임시 파일은 소유자만 읽는다. 새 파일 권한(0644&^umask)과 symlink를
 // 따라 대상 파일을 갱신하는 동작은 바꾸지 않는다. probe/OutputFile.kt와 같은 규칙이다.
 
 import (
@@ -55,12 +55,25 @@ func checkStaging(target outputTarget) error {
 	if target.inPlace {
 		return nil
 	}
-	file, err := createStagingFile(target.path)
-	if err != nil {
+	if _, err := newFileMode(target.path); err != nil {
 		return fmt.Errorf("cannot create a temporary file next to the output (%w); "+
 			"the output directory must be writable because the document is renamed into place", err)
 	}
-	return errors.Join(file.Close(), os.Remove(file.Name()))
+	return nil
+}
+
+// newFileMode — 대상 옆에 새로 만드는 파일이 받을 권한(0644&^umask)이다. umask는 읽으려면 바꿔야 해서, 빈 파일을
+// 만들어 보고 지운다. 문서 내용은 이 파일에 쓰지 않는다.
+func newFileMode(target string) (fs.FileMode, error) {
+	file, err := createStagingFile(target, 0o644)
+	if err != nil {
+		return 0, err
+	}
+	info, err := file.Stat()
+	if err := errors.Join(err, file.Close(), os.Remove(file.Name())); err != nil {
+		return 0, err
+	}
+	return info.Mode().Perm(), nil
 }
 
 // prepareOutput — 출력 경로의 쓰기 방식을 정한다. 기존 파일이 쓰기 불가면 제자리 쓰기가
@@ -131,6 +144,10 @@ func resolvedPath(path string) (string, error) {
 // resolvedName — 디렉터리만 실제 경로로 풀고 마지막 이름은 그대로 둔다. filepath.Dir은 ".."를
 // 글자로 지우므로 마지막 이름만 떼어 OS처럼 symlink를 먼저 푼 뒤 ".."를 적용한다.
 func resolvedName(path string) (string, error) {
+	// 끝 구분자를 두면 Base는 "out"인데 path는 "out/"로 끝나, 이름이 떨어지지 않고 path 전체가 디렉터리가 된다.
+	for len(path) > 1 && os.IsPathSeparator(path[len(path)-1]) {
+		path = path[:len(path)-1]
+	}
 	name := filepath.Base(path)
 	directory := strings.TrimSuffix(path, name)
 	if directory == "" {
@@ -258,10 +275,12 @@ type stagedOutput struct {
 	file      *os.File
 	temporary string
 	target    string
+	// perm은 rename 직전에 임시 파일에 줄 권한이다. 그 전까지 임시 파일은 0600이다.
+	perm fs.FileMode
 }
 
-// openOutput — 교체할 출력은 같은 디렉터리에 임시 파일을 만든다. os.CreateTemp는 0600이라 새
-// 파일 권한이 지금(0644&^umask)과 달라지므로 O_EXCL로 직접 만든다.
+// openOutput — 교체할 출력은 같은 디렉터리에 임시 파일을 만든다. 카탈로그 본문이 다 쓰이기 전의 파일을 다른 사용자가
+// 읽지 못하게 0600으로 만들고, 최종 권한(기존 파일의 권한, 새 파일이면 0644&^umask)은 commit이 준다.
 func openOutput(target outputTarget) (*stagedOutput, error) {
 	if target.inPlace {
 		file, err := os.OpenFile(target.path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
@@ -270,17 +289,19 @@ func openOutput(target outputTarget) (*stagedOutput, error) {
 		}
 		return &stagedOutput{file: file, target: target.path}, nil
 	}
-	file, err := createStagingFile(target.path)
+	perm := target.perm
+	if !target.existing {
+		mode, err := newFileMode(target.path)
+		if err != nil {
+			return nil, err
+		}
+		perm = mode
+	}
+	file, err := createStagingFile(target.path, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	output := &stagedOutput{file: file, temporary: file.Name(), target: target.path}
-	if target.existing {
-		if err := file.Chmod(target.perm); err != nil {
-			return nil, errors.Join(err, output.discard())
-		}
-	}
-	return output, nil
+	return &stagedOutput{file: file, temporary: file.Name(), target: target.path, perm: perm}, nil
 }
 
 // stagingNameLimit — 임시 파일 이름에 싣는 대상 이름의 최대 바이트 수다. 임시 이름은 대상 이름에
@@ -304,10 +325,10 @@ func stagingPrefix(target string) string {
 }
 
 // createStagingFile — 대상 옆에 숨은 임시 파일을 만든다. 같은 디렉터리라 rename이 원자적이다.
-func createStagingFile(target string) (*os.File, error) {
+func createStagingFile(target string, perm fs.FileMode) (*os.File, error) {
 	prefix := stagingPrefix(target)
 	for range 100 {
-		file, err := os.OpenFile(prefix+strconv.FormatUint(rand.Uint64(), 36), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+		file, err := os.OpenFile(prefix+strconv.FormatUint(rand.Uint64(), 36), os.O_RDWR|os.O_CREATE|os.O_EXCL, perm)
 		if !errors.Is(err, fs.ErrExist) {
 			return file, err
 		}
@@ -319,11 +340,14 @@ func (o *stagedOutput) Write(data []byte) (int, error) {
 	return o.file.Write(data)
 }
 
-// commit — 끝까지 쓴 임시 파일을 동기화하고 닫은 뒤 target으로 rename한다. 실패하면 임시 파일을
+// commit — 끝까지 쓴 임시 파일에 최종 권한을 주고 동기화한 뒤 닫은 뒤 target으로 rename한다. 실패하면 임시 파일을
 // 지워 이전 파일을 그대로 둔다. 제자리 쓰기는 닫기만 한다.
 func (o *stagedOutput) commit() error {
 	if o.temporary == "" {
 		return o.file.Close()
+	}
+	if err := o.file.Chmod(o.perm); err != nil {
+		return errors.Join(err, o.discard())
 	}
 	if err := o.file.Sync(); err != nil {
 		return errors.Join(err, o.discard())
