@@ -48,3 +48,17 @@ CREATE TABLE pair_uses (
     FOREIGN KEY (s, t) REFERENCES "pairs"(z, a),
     FOREIGN KEY (q, w) REFERENCES "pairs"(a, z)
 );
+
+-- 선언한 이름이 이름 없는 FK의 자동 이름과 같다. 두 FK의 이름이 겹치면 한쪽의 변경이 비교에서 사라진다.
+CREATE TABLE reserved_uses (
+    x INTEGER, y INTEGER, u INTEGER, v INTEGER,
+    CONSTRAINT reserved_uses_fk_0 FOREIGN KEY (x, y) REFERENCES "Regions"("Code", "Zone"),
+    FOREIGN KEY (u, v) REFERENCES "pairs"
+);
+
+-- 같은 컬럼의 FK 둘. 이름은 자식 컬럼이 아니라 대상까지 같은 선언의 것이다.
+CREATE TABLE shared_uses (
+    x INTEGER,
+    FOREIGN KEY (x) REFERENCES accounts(id),
+    CONSTRAINT shared_uses_invoice FOREIGN KEY (x) REFERENCES invoices(id)
+);

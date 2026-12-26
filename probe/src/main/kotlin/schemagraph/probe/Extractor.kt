@@ -529,11 +529,13 @@ class Extractor(
     private fun readImportedKeyRows(rs: ResultSet): List<ImportedKeyRow> =
         buildList { while (rs.next()) add(readImportedKeyRow(rs)) }
 
-    /** SQLite FK. 이름이 없으면 네이티브 reader·Go 프로브와 같은 `{table}_fk_{id}`다. */
+    /** SQLite FK. 이름이 없으면 네이티브 reader·Go 프로브와 같은 `{table}_fk_{id}`다([syntheticForeignKeyNames]). */
     private fun addSqliteForeignKeys(obj: RawObject, keys: List<SQLiteForeignKey>, out: MutableList<ConstraintDoc>) {
+        val declared = (out.map { it.name } + keys.mapNotNull { it.name }).toSet()
+        val synthetic = syntheticForeignKeyNames(obj.name, keys.filter { it.name == null }.map { it.id }, declared)
         for (key in keys) {
             out += ConstraintDoc(
-                name = key.name ?: "${obj.name}_fk_${key.id}",
+                name = key.name ?: synthetic.getValue(key.id),
                 kind = "fk",
                 columns = key.columns,
                 referenced = ReferencedDoc(schema = null, table = key.table, columns = key.referenced),
@@ -548,7 +550,7 @@ class Extractor(
             val identity = if (row.name != null) row.name to "" else null to "${row.referencedSchema}@${row.referencedTable}"
             groups.getOrPut(identity) { mutableListOf() } += row
         }
-        var unnamed = 0
+        val collected = mutableListOf<List<ImportedKeyRow>>()
         for ((identity, group) in groups) {
             val keys = if (identity.first != null) listOf(group) else splitUnnamedKeys(group)
             if (keys == null) {
@@ -556,19 +558,23 @@ class Extractor(
                     "the driver gives no constraint name and interleaves ${group.size} rows of several keys"
                 continue
             }
-            for (key in keys) {
-                val ordered = key.sortedBy { it.keySeq }
-                out += ConstraintDoc(
-                    name = ordered.first().name ?: "${obj.name}_fk_${unnamed++}",
-                    kind = "fk",
-                    columns = ordered.map { it.column },
-                    referenced = ReferencedDoc(
-                        schema = ordered.first().referencedSchema,
-                        table = ordered.first().referencedTable,
-                        columns = ordered.map { it.referencedColumn },
-                    ),
-                )
-            }
+            keys.mapTo(collected) { key -> key.sortedBy { it.keySeq } }
+        }
+        val declared = (out.map { it.name } + collected.mapNotNull { it.first().name }).toSet()
+        val synthetic = syntheticForeignKeyNames(
+            obj.name, collected.filter { it.first().name == null }.indices.toList(), declared)
+        var unnamed = 0
+        for (key in collected) {
+            out += ConstraintDoc(
+                name = key.first().name ?: synthetic.getValue(unnamed++),
+                kind = "fk",
+                columns = key.map { it.column },
+                referenced = ReferencedDoc(
+                    schema = key.first().referencedSchema,
+                    table = key.first().referencedTable,
+                    columns = key.map { it.referencedColumn },
+                ),
+            )
         }
     }
 

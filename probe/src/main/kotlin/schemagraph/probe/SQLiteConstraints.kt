@@ -31,9 +31,13 @@ private val PK_UNNAMED = Pattern.compile(
 private val PK_NAMED = Pattern.compile(
     ".*CONSTRAINT\\s*(.*?)\\s*PRIMARY\\s+KEY\\s*\\((.*?)\\).*", Pattern.CASE_INSENSITIVE or Pattern.DOTALL)
 
-/** 이름 있는 테이블 수준 FK. sqlite-jdbc가 이름을 붙이는 범위와 같다(ImportedKeyFinder.FK_NAMED_PATTERN). */
-private val FK_NAMED = Pattern.compile(
-    "CONSTRAINT\\s*\"?([A-Za-z_][A-Za-z\\d_]*)?\"?\\s*FOREIGN\\s+KEY\\s*\\((.*?)\\)",
+/**
+ * 테이블 수준 FK 선언. 이름을 읽는 범위는 sqlite-jdbc와 같고(ImportedKeyFinder.FK_NAMED_PATTERN), 이름이 없거나
+ * 그 범위 밖인 선언도 순서를 맞추기 위해 찾는다. 대상 컬럼 목록은 생략할 수 있다.
+ */
+private val FK_DECLARATION = Pattern.compile(
+    "(?:CONSTRAINT\\s*\"?([A-Za-z_][A-Za-z\\d_]*)?\"?\\s*)?FOREIGN\\s+KEY\\s*\\((.*?)\\)" +
+        "\\s*REFERENCES\\s*(\"[^\"]*\"|`[^`]*`|\\[[^\\]]*\\]|[^\\s(),;]+)(?:\\s*\\((.*?)\\))?",
     Pattern.CASE_INSENSITIVE or Pattern.DOTALL)
 
 /** Java String.split(",")와 같은 분할(끝의 빈 조각은 버린다). Kotlin split은 빈 조각을 남긴다. */
@@ -64,8 +68,18 @@ internal class SQLiteForeignKey(
 /** foreign_key_list 한 행. to가 null이면 대상 컬럼을 생략한 참조다. */
 private class ForeignKeyPart(val id: Int, val seq: Int, val table: String, val from: String, val to: String?)
 
-/** DDL이 이름 붙인 FK 하나 — 이름과 자식 컬럼. */
-private class NamedForeignKey(val name: String, val columns: List<String>)
+/** DDL에 적힌 테이블 수준 FK 하나. [referenced]가 비면 대상 컬럼을 생략한 선언이다. */
+private class DeclaredForeignKey(
+    val name: String?, val columns: List<String>, val table: String, val referenced: List<String>,
+) {
+    fun hasColumnsOf(parts: List<ForeignKeyPart>): Boolean =
+        parts.map { asciiLower(it.from) } == columns.map(::asciiLower)
+
+    /** 자식 컬럼, 대상 테이블, 대상 컬럼이 모두 같은가. */
+    fun describes(parts: List<ForeignKeyPart>): Boolean =
+        hasColumnsOf(parts) && asciiLower(parts.first().table) == asciiLower(table) &&
+            parts.mapNotNull { it.to }.map(::asciiLower) == referenced.map(::asciiLower)
+}
 
 /** PrimaryKeyFinder(table)의 결과. columns가 null이면 드라이버가 PK를 찾지 못한 것이다. */
 private class FoundPrimaryKey(val name: String?, val columns: List<String>?)
@@ -180,27 +194,75 @@ private fun declaredPrimaryKey(sql: String): FoundPrimaryKey? {
 /**
  * DDL의 FK 이름을 foreign_key_list의 id에 붙인다. id는 마지막 선언이 0이라 선언 순서는 id의 역순이다.
  *
- * 이름 없는 FK는 DDL 정규식에 걸리지 않으므로 순번만 맞추면 이름이 옆 FK로 밀린다. 자식 컬럼이 같은
- * FK에만 붙여, 주석에 적힌 선언이나 읽지 못한 이름이 다른 FK의 이름이 되지 않게 한다.
+ * 순번만 맞추면 읽지 못한 선언 하나로 이름이 옆 FK로 밀리고, 자식 컬럼만 맞추면 같은 컬럼을 쓰는 다른 FK가
+ * 이름을 가져간다. 자식 컬럼·대상 테이블·대상 컬럼이 같은 FK에 붙이고, 셋이 모두 같은 FK끼리는 이름 없는
+ * 선언도 제 순서의 id를 차지하게 한다.
  */
 private fun foreignKeyNames(sql: String, keys: Map<Int, List<ForeignKeyPart>>): Map<Int, String> {
-    val unnamed = keys.entries.sortedByDescending { it.key }.toMutableList()
+    val open = keys.entries.sortedByDescending { it.key }.toMutableList()
     val names = HashMap<Int, String>()
+    val unplaced = mutableListOf<DeclaredForeignKey>()
     for (declared in declaredForeignKeys(sql)) {
+        val owner = open.firstOrNull { (_, parts) -> declared.describes(parts) }
+        if (owner == null) {
+            unplaced += declared
+            continue
+        }
+        open.remove(owner)
         // 같은 이름을 두 번 쓴 스키마도 있다. 이름이 겹친 제약은 서로를 덮으므로 처음 하나만 이름을 갖는다.
-        if (declared.name in names.values) continue
-        val owner = unnamed.firstOrNull { (_, parts) ->
-            parts.map { asciiLower(it.from) } == declared.columns.map(::asciiLower)
-        } ?: continue
-        names[owner.key] = declared.name
-        unnamed.remove(owner)
+        if (declared.name != null && declared.name !in names.values) names[owner.key] = declared.name
+    }
+    // 대상 이름을 다르게 읽은 선언(겹따옴표가 든 이름 등)은 자식 컬럼이 같은 FK가 하나뿐일 때만 잇는다.
+    for (declared in unplaced) {
+        val name = declared.name?.takeIf { it !in names.values } ?: continue
+        val owner = open.singleOrNull { (_, parts) -> declared.hasColumnsOf(parts) } ?: continue
+        open.remove(owner)
+        names[owner.key] = name
     }
     return names
 }
 
-private fun declaredForeignKeys(sql: String): List<NamedForeignKey> = buildList {
-    val matcher = FK_NAMED.matcher(sql)
-    while (matcher.find()) add(NamedForeignKey(matcher.group(1) ?: continue, splitColumns(matcher.group(2))))
+private fun declaredForeignKeys(sql: String): List<DeclaredForeignKey> = buildList {
+    val matcher = FK_DECLARATION.matcher(withoutComments(sql))
+    while (matcher.find()) {
+        val referenced = matcher.group(4)?.let(::splitColumns).orEmpty()
+        add(DeclaredForeignKey(
+            matcher.group(1), splitColumns(matcher.group(2)), unquoteIdentifier(matcher.group(3)), referenced))
+    }
+}
+
+/** 주석을 빈칸으로 바꾼다. 주석 속 선언은 FK가 아니고, 토큰 사이의 주석은 선언을 끊지 않는다. */
+private fun withoutComments(sql: String): String = buildString(sql.length) {
+    var index = 0
+    while (index < sql.length) {
+        val char = sql[index]
+        val end = when {
+            sql.startsWith("--", index) -> sql.indexOf('\n', index)
+            sql.startsWith("/*", index) -> sql.indexOf("*/", index + 2).let { if (it < 0) it else it + 2 }
+            char in "'\"`" -> sql.indexOf(char, index + 1).let { if (it < 0) it else it + 1 }
+            char == '[' -> sql.indexOf(']', index).let { if (it < 0) it else it + 1 }
+            else -> index + 1
+        }.let { if (it < 0) sql.length else it }
+        if (end - index > 1 && char in "-/") append(' ') else append(sql, index, end)
+        index = end
+    }
+}
+
+/**
+ * 이름 없는 FK의 이름을 정한다. [preferred]는 수집기 셋이 함께 쓰는 `{table}_fk_{n}`이다.
+ *
+ * DDL이 이미 그 이름을 다른 제약에 붙였으면 두 제약의 식별자가 같아져 한쪽의 변경이 비교에서 사라진다. 그때만
+ * 어느 이름과도 겹치지 않는 번호로 옮긴다. 겹치지 않는 FK가 먼저 제 이름을 가지므로 옮긴 이름도 안정적이다.
+ */
+internal fun syntheticForeignKeyNames(table: String, preferred: List<Int>, declared: Set<String>): Map<Int, String> {
+    val names = preferred.associateWith { "${table}_fk_$it" }
+    val taken = (declared + names.values).toMutableSet()
+    var next = (preferred.maxOrNull() ?: -1) + 1
+    return names.mapValues { (_, name) ->
+        if (name !in declared) return@mapValues name
+        while (!taken.add("${table}_fk_$next")) next++
+        "${table}_fk_$next"
+    }
 }
 
 /** 드라이버의 `group.split(",")` 뒤 컬럼마다 인용 해제. COLLATE·DESC 같은 꼬리도 이름에 남는다. */

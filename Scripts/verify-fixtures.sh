@@ -659,11 +659,38 @@ expected = {"main.accounts.pk_accounts", "main.Regions.pk_Regions", "main.invoic
             "main.invoices.fk_invoices_account", "main.invoices.fk_invoices_approver",
             "main.invoices.fk_invoices_Region", "main.invoice_lines.invoice_lines_pk",
             *(f"main.invoice_lines.invoice_lines_fk_{number}" for number in range(3)),
-            "main.pairs.pairs_pk", *(f"main.pair_uses.pair_uses_fk_{number}" for number in range(4))}
+            "main.pairs.pairs_pk", *(f"main.pair_uses.pair_uses_fk_{number}" for number in range(4)),
+            # 선언한 이름과 겹치는 자동 이름은 비켜난다.
+            "main.reserved_uses.reserved_uses_fk_0", "main.reserved_uses.reserved_uses_fk_1",
+            "main.shared_uses.shared_uses_invoice", "main.shared_uses.shared_uses_fk_1"}
 if jdbc[0] != expected:
     sys.exit(f"probe(SQLite named constraints) JDBC 제약 이름이 바뀌었다 — only-actual: "
              f"{sorted(jdbc[0] - expected)} only-expected: {sorted(expected - jdbc[0])}")
 EOF
+
+    # JDBC 이름이 다른 FK에 붙거나 겹치면 대상 교체가 변경 0건으로 지나간다. FK 하나의 대상만 바꾼 두
+    # DB를 비교해 그 변경이 드러나는지 본다.
+    for change in 's/FOREIGN KEY (u, v) REFERENCES "pairs"$/FOREIGN KEY (u, v) REFERENCES "Regions"/' \
+        's/shared_uses_invoice FOREIGN KEY (x) REFERENCES invoices/shared_uses_invoice FOREIGN KEY (x) REFERENCES accounts/'; do
+        rm -f "$tmp/retarget.db"
+        sed "$change" "$FIX/named-constraints.sql" > "$tmp/retarget.sql"
+        if cmp -s "$tmp/retarget.sql" "$FIX/named-constraints.sql"; then
+            echo "named constraints: 대상 교체를 적용하지 못했다: $change" >&2
+            exit 1
+        fi
+        sqlite3 "$tmp/retarget.db" < "$tmp/retarget.sql"
+        for name in named retarget; do
+            "$JAVABIN" -jar "$JAR" --url "jdbc:sqlite:$tmp/$name.db" --source-id fixture -o "$tmp/$name-review.json"
+        done
+        status=0
+        "$BIN" review "$tmp/named-review.json" "$tmp/retarget-review.json" --strict --require-complete \
+            > "$tmp/retarget-report.json" || status=$?
+        if [ "$status" -ne 1 ]; then
+            echo "named constraints: FK 대상 교체 review 종료 $status (기대 1): $change" >&2
+            cat "$tmp/retarget-report.json" >&2
+            exit 1
+        fi
+    done
 
     # PG parity — pgjdbc가 번들이라 PG가 떠 있으면 같은 DB를 JDBC로도 읽어
     # 네이티브와 같은 판정 간선이 나오는지 확인한다.

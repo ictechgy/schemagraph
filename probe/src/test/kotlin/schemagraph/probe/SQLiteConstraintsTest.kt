@@ -292,6 +292,51 @@ class SQLiteConstraintsTest {
     }
 
     @Test
+    fun namesFollowTheParentAndDeclarationOrderWhenKeysShareColumns() {
+        val parents = "CREATE TABLE p (a INTEGER PRIMARY KEY, b UNIQUE); CREATE TABLE q (a INTEGER PRIMARY KEY); "
+        val declarations = listOf(
+            "FOREIGN KEY(x) REFERENCES p(a), CONSTRAINT c_q_fk FOREIGN KEY(x) REFERENCES q(a)" to
+                listOf("c_fk_1[x]->p[a]", "c_q_fk[x]->q[a]"),
+            "CONSTRAINT c_p_fk FOREIGN KEY(x) REFERENCES p(a), FOREIGN KEY(x) REFERENCES q(a)" to
+                listOf("c_fk_0[x]->q[a]", "c_p_fk[x]->p[a]"),
+            // 대상 컬럼만 다르거나 생략한 참조도 다른 FK다.
+            "FOREIGN KEY(x) REFERENCES p, CONSTRAINT by_b FOREIGN KEY(X) REFERENCES \"P\" (B)" to
+                listOf("by_b[x]->P[B]", "c_fk_1[x]->p[]"),
+            // 셋이 모두 같으면 선언 순서로 가른다.
+            "FOREIGN KEY(x) REFERENCES p(a), CONSTRAINT twin FOREIGN KEY(x) REFERENCES p(a)" to
+                listOf("c_fk_1[x]->p[a]", "twin[x]->p[a]"),
+            // 주석 속 선언은 이름을 가져가지 않고, 토큰 사이의 주석은 이름을 끊지 않는다.
+            "/* CONSTRAINT ghost FOREIGN KEY(x) REFERENCES p(a) */ FOREIGN KEY(x) REFERENCES p(a), -- it's\n" +
+                "CONSTRAINT kept FOREIGN KEY(x) /* to */ REFERENCES q(a)" to
+                listOf("c_fk_1[x]->p[a]", "kept[x]->q[a]"),
+        )
+        for ((keys, expected) in declarations) {
+            assertEquals(expected, foreignKeys("${parents}CREATE TABLE c (x INTEGER, $keys);", "c"), keys)
+        }
+    }
+
+    @Test
+    fun syntheticNamesNeverReuseADeclaredName() {
+        fun script(parent: String) = """
+            CREATE TABLE p (z INTEGER, a INTEGER, PRIMARY KEY (a, z));
+            CREATE TABLE q (z INTEGER, a INTEGER, PRIMARY KEY (a, z));
+            CREATE TABLE r (z INTEGER, a INTEGER, PRIMARY KEY (a, z));
+            CREATE TABLE c (x INTEGER, y INTEGER, u INTEGER, v INTEGER,
+              CONSTRAINT c_fk_0 FOREIGN KEY(x, y) REFERENCES q, FOREIGN KEY(u, v) REFERENCES $parent);
+        """
+        // 대상을 바꿔도 두 키의 이름은 서로 다르고 그대로다. 그래야 비교가 바뀐 키를 찾는다.
+        for (parent in listOf("p", "r")) {
+            assertEquals(listOf("c_fk_0[x, y]->q[, ]", "c_fk_1[u, v]->$parent[, ]"), foreignKeys(script(parent), "c"))
+        }
+        // 다른 이름 없는 키가 쓰는 번호와 PK 이름도 피한다.
+        assertEquals(
+            mapOf(0 to "t_fk_4", 1 to "t_fk_1", 2 to "t_fk_5"),
+            syntheticForeignKeyNames("t", listOf(0, 1, 2), setOf("t_fk_0", "t_fk_2", "t_fk_3")),
+        )
+        assertEquals(mapOf(0 to "t_fk_0", 1 to "t_fk_1"), syntheticForeignKeyNames("t", listOf(0, 1), setOf("t_pk")))
+    }
+
+    @Test
     fun unnamedDriverRowsAreSplitOnlyWhenKeySeqProvesTheBoundary() {
         fun row(seq: Int, column: String) = ImportedKeyRow(null, seq, column, null, "p", "id")
         fun split(vararg rows: Pair<Int, String>): List<List<String>>? =
