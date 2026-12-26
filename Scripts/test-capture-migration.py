@@ -6,6 +6,8 @@ import importlib.util
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -116,6 +118,21 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(calls, [False])
             with closing(original_connect(database)) as connection:
                 self.assertEqual(connection.execute('SELECT name FROM sqlite_schema WHERE type = ?;', ('table',)).fetchall(), [('normal_replay',)])
+
+    def test_engine_does_not_inherit_stdin(self):
+        # 부모 stdin은 열린 채 비어 있다. 자식이 물려받으면 read()가 끝나지 않는다.
+        script = ('import importlib.util, sys\n'
+                  'spec = importlib.util.spec_from_file_location("capture", sys.argv[1])\n'
+                  'module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)\n'
+                  'print(module.run_engine(sys.executable, ["-c", "import sys; print(repr(sys.stdin.read()))"]).stdout, end="")\n')
+        with subprocess.Popen([sys.executable, '-c', script, CAPTURE.__file__], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as process:
+            try:
+                self.assertEqual(process.wait(timeout=20), 0)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
+            self.assertEqual(process.stdout.read(), "''\n")
 
     def test_real_engine_catalog_before_after_and_contract_export(self):
         if ENGINE is None:

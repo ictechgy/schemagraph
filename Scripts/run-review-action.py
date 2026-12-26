@@ -62,7 +62,7 @@ def input_file(value, workspace, label):
 def execute(command, stdout, stderr, timeout, cwd=None):
     """명령은 인자 배열로 실행하고 시간 초과 시 소유한 프로세스만 종료한다."""
     with stdout.open('wb') as out, stderr.open('wb') as err:
-        process = subprocess.Popen(command, stdout=out, stderr=err, cwd=cwd,
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err, cwd=cwd,
                                    start_new_session=os.name == 'posix')
         try:
             code = process.wait(timeout=timeout)
@@ -93,7 +93,8 @@ def engine_path(workspace, directory):
     # 못하도록 세 명령 모두 action checkout의 engine 디렉터리에서 실행한다.
     repository = Path(__file__).resolve().parents[1]
     source = repository/'engine'
-    version = subprocess.run([cargo, '--version'], capture_output=True, text=True, timeout=30, cwd=source)
+    version = subprocess.run([cargo, '--version'], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                             timeout=30, cwd=source)
     prefix = [cargo]
     if version.returncode or not re.match(r'cargo 1\.96\.0\b', version.stdout):
         rustup = shutil.which('rustup')
