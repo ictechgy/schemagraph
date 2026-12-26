@@ -1430,7 +1430,12 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 fn load_document(path: &std::path::Path) -> Result<source::CatalogDocument> {
     let mut reader = open_reader(path)?;
     let probe = SnapshotProbe::deserialize(&mut serde_json::Deserializer::from_reader(&mut reader));
-    reader.rewind().context("cannot rewind catalog input")?;
+    reader.rewind().with_context(|| {
+        format!(
+            "cannot read catalog document {} twice; save it as a regular file instead of a pipe",
+            path.display()
+        )
+    })?;
     // 잘못된 입력은 아래 실제 리더가 상세 오류를 내므로 형식 탐색 실패를 여기서 확정하지 않는다.
     if probe.is_ok_and(|probe| probe.kind.as_deref() == Some("document")) {
         return source::ndjson::document_from_reader(reader)
@@ -2052,13 +2057,15 @@ struct SnapshotProbe {
 /// 메모리를 다 쓰기 전에 멈추는 역할만 한다.
 const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
+/// 명령행에 직접 준 스냅샷을 연다. 셸의 `<(…)`나 FIFO로 넘긴 그래프도 받고, 크기 상한은 똑같이 지킨다.
 fn open_reader(path: &std::path::Path) -> Result<BufReader<source::imports::BoundedFile>> {
-    let file = source::imports::open_regular_file(path, MAX_SNAPSHOT_BYTES).with_context(|| {
-        format!(
-            "cannot open input {}; pass a readable regular file",
-            path.display()
-        )
-    })?;
+    let file =
+        source::imports::open_bounded_stream(path, MAX_SNAPSHOT_BYTES).with_context(|| {
+            format!(
+                "cannot open input {}; check the path and permissions",
+                path.display()
+            )
+        })?;
     Ok(BufReader::new(file))
 }
 

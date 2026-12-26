@@ -726,10 +726,9 @@ pub fn read_bounded_regular_file(path: &Path, limit: u64) -> io::Result<(Vec<u8>
     read_regular(fs::File::from(file), limit).map_err(|failure| failure.into_io_error(limit))
 }
 
-/// 큰 스냅샷을 스트리밍으로 읽을 정규 파일을 연다. 링크는 따라간다.
+/// 도구가 찾아낸 파일을 상한과 함께 정규 파일로만 연다. 링크는 따라간다.
 ///
-/// 사용자가 명령행에 직접 준 입력이라 링크는 허용하지만, FIFO·장치는 끝없이 기다리거나 끝나지 않는
-/// 입력이 되므로 거절한다. 상한은 여는 시점의 크기와 실제로 읽은 바이트 양쪽에 건다 — 읽는 동안
+/// 사용자가 경로를 하나씩 준 것이 아니므로 FIFO·장치에서 끝없이 기다리지 않게 거절한다. 상한은 여는 시점의 크기와 실제로 읽은 바이트 양쪽에 건다 — 읽는 동안
 /// 자라는 파일이 조용히 잘린 정상 입력으로 보이지 않게 넘으면 오류다.
 pub fn open_regular_file(path: &Path, limit: u64) -> io::Result<BoundedFile> {
     #[cfg(unix)]
@@ -757,6 +756,23 @@ pub fn open_regular_file(path: &Path, limit: u64) -> io::Result<BoundedFile> {
     })
 }
 
+/// 한 번만 읽는 입력을 상한과 함께 연다. 셸의 `<(…)`나 FIFO로 넘긴 그래프도 받는다.
+///
+/// 쓰는 쪽을 기다리는 것은 사용자가 그 경로를 직접 준 결과라 막지 않는다. 길이를 미리 알 수 없는 입력도
+/// 읽은 바이트가 상한을 넘으면 오류다.
+pub fn open_bounded_stream(path: &Path, limit: u64) -> io::Result<BoundedFile> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.is_file() && metadata.len() > limit {
+        return Err(too_large(limit));
+    }
+    Ok(BoundedFile {
+        file,
+        limit,
+        position: 0,
+    })
+}
+
 fn too_large(limit: u64) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -764,7 +780,7 @@ fn too_large(limit: u64) -> io::Error {
     )
 }
 
-/// [`open_regular_file`]이 연 파일. 상한을 넘겨 읽으면 오류를 낸다.
+/// [`open_regular_file`]과 [`open_bounded_stream`]이 연 입력. 상한을 넘겨 읽으면 오류를 낸다.
 #[derive(Debug)]
 pub struct BoundedFile {
     file: fs::File,
@@ -1754,6 +1770,28 @@ mod tests {
         assert!(error.contains("not a regular file"), "{error}");
         let error = open_regular_file(&fifo, 1024).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// 그래프는 한 번만 읽으므로 파이프로 받을 수 있지만, 파이프도 상한을 넘기지는 못한다.
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_stream_reads_a_fifo_up_to_the_limit() {
+        use std::io::Read;
+
+        let directory = tempdir().unwrap();
+        let fifo = directory.path().join("graph.json");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        for (limit, accepted) in [(4, true), (3, false)] {
+            let target = fifo.clone();
+            let writer = std::thread::spawn(move || fs::write(target, "1234"));
+            let mut text = String::new();
+            let read = open_bounded_stream(&fifo, limit)
+                .unwrap()
+                .read_to_string(&mut text);
+            writer.join().unwrap().unwrap();
+            assert_eq!(read.is_ok(), accepted, "{limit}: {read:?}");
+        }
     }
 
     #[test]
