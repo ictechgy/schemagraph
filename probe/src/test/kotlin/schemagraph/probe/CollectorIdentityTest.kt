@@ -66,7 +66,10 @@ class CollectorIdentityTest {
         assertEquals(listOf("x", "y"), foreignKey("c").columns)
         assertEquals(listOf("", ""), foreignKey("c").referenced?.columns)
         assertEquals(listOf("b", "a"), foreignKey("named").referenced?.columns)
-        assertEquals(listOf("id", "id"), foreignKey("twice").referenced?.columns)
+        // 같은 테이블을 가리키는 단일 컬럼 FK 둘은 복합 FK 하나가 아니다.
+        val twice = document.objectNamed("main", "twice").constraints.filter { it.kind == "fk" }
+        assertEquals(listOf(listOf("r"), listOf("l")), twice.map { it.columns })
+        assertEquals(listOf(listOf(""), listOf("")), twice.map { it.referenced?.columns })
     }
 
     // 드라이버는 PK 컬럼을 DDL에서 잘라 `id DESC`라는 이름을 준다. 위치와 이름은 table_xinfo의 것이다.

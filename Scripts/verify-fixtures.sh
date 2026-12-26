@@ -619,8 +619,7 @@ if nv != pv or ne != pe:
 EOF
 
     # 이름 있는 제약 — 세 수집기의 참조 관계가 같아야 한다. 제약 이름은 수집기마다 규칙이
-    # 달라(JDBC는 sqlite-jdbc가 DDL에서 읽은 이름) 제약 정점은 빼고 비교하고, JDBC 이름은
-    # 드라이버 메타데이터 규칙 그대로인지 따로 본다(프로브는 드라이버 대신 같은 행을 만든다).
+    # 달라(JDBC는 DDL에 선언한 이름을 쓴다) 제약 정점은 빼고 비교하고, JDBC 이름은 따로 본다.
     sqlite3 "$tmp/named.db" < "$FIX/named-constraints.sql"
     "$BIN" scan "sqlite:$tmp/named.db" -o "$tmp/named-native-graph.json"
     "$JAVABIN" -jar "$JAR" --url "jdbc:sqlite:$tmp/named.db" -o "$tmp/named-jdbc-doc.json"
@@ -648,12 +647,19 @@ for label, (_, vertices, edges) in zip(["jdbc", "go"], [jdbc, *rest]):
 want = {("references", "main.invoices.region_code", "main.Regions.Code"),
         ("references", "main.invoices.region_zone", "main.Regions.Zone"),
         ("references", "main.invoice_lines.second_reviewer_id", "main.accounts.id")}
+# 같은 부모로 가는 복합 FK 넷이 섞이면 이 짝이 아닌 간선이 생긴다.
+pairs = {("references", f"main.pair_uses.{child}", f"main.pairs.{parent}")
+         for child, parent in zip("xyuvstqw", "azazzaaz")}
+found = {edge for edge in native[2] if edge[1].startswith("main.pair_uses.") and edge[0] == "references"}
+if found != pairs:
+    sys.exit(f"named constraints: 복합 FK 짝 불일치 {sorted(found ^ pairs)}")
 if not want <= native[2]:
     sys.exit(f"named constraints: 참조 간선 미검출 {sorted(want - native[2])}")
 expected = {"main.accounts.pk_accounts", "main.Regions.pk_Regions", "main.invoices.invoices_pk",
             "main.invoices.fk_invoices_account", "main.invoices.fk_invoices_approver",
             "main.invoices.fk_invoices_Region", "main.invoice_lines.invoice_lines_pk",
-            "main.invoice_lines.invoice_lines_fk_0", "main.invoice_lines.invoice_lines_fk_1"}
+            *(f"main.invoice_lines.invoice_lines_fk_{number}" for number in range(3)),
+            "main.pairs.pairs_pk", *(f"main.pair_uses.pair_uses_fk_{number}" for number in range(4))}
 if jdbc[0] != expected:
     sys.exit(f"probe(SQLite named constraints) JDBC 제약 이름이 바뀌었다 — only-actual: "
              f"{sorted(jdbc[0] - expected)} only-expected: {sorted(expected - jdbc[0])}")

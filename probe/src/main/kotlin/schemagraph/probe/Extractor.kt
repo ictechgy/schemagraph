@@ -130,6 +130,22 @@ internal fun readImportedKeyRow(rs: ResultSet): ImportedKeyRow {
     )
 }
 
+/**
+ * 같은 테이블을 가리키는 이름 없는 FK 행을 KEY_SEQ로 FK마다 나눈다. 나눌 근거가 없으면 null이다.
+ *
+ * KEY_SEQ가 처음 값으로 되돌아가면 드라이버가 FK 단위로 행을 준 것이라 그 자리에서 끊는다. JDBC 규약대로
+ * KEY_SEQ로 정렬해 주면(1, 1, 2, 2) 어느 2가 어느 1의 짝인지 알 수 없다. 짐작해 잇지 않는다.
+ */
+internal fun splitUnnamedKeys(rows: List<ImportedKeyRow>): List<List<ImportedKeyRow>>? {
+    val first = rows.minOf { it.keySeq }
+    if (rows.count { it.keySeq == first } == 1) return listOf(rows)
+    val listedByKey = rows.zipWithNext().any { (left, right) -> right.keySeq < left.keySeq }
+    if (!listedByKey && rows.any { it.keySeq != first }) return null
+    return buildList<MutableList<ImportedKeyRow>> {
+        for (row in rows) if (isEmpty() || row.keySeq == first) add(mutableListOf(row)) else last() += row
+    }
+}
+
 /** MySQL·MariaDB의 테이블 이름 대소문자 규칙 원값 조회다. */
 internal const val LOWER_CASE_TABLE_NAMES_SQL = "SELECT CAST(@@lower_case_table_names AS SIGNED)"
 
@@ -450,31 +466,37 @@ class Extractor(
         if (searchEscape.isEmpty()) name
         else name.replace(searchEscape, searchEscape + searchEscape).replace("_", searchEscape + "_").replace("%", "$searchEscape%")
 
-    /** SQLite PK·FK를 드라이버 메타데이터 없이 같은 행으로 만드는 경로(SQLiteConstraints.kt).
+    /** SQLite PK·FK를 드라이버 메타데이터 없이 읽는 경로(SQLiteConstraints.kt).
      *  sqlite-jdbc는 호출마다 sqlite_schema 전체를 훑어, 테이블마다 부르면 수집이 O(N²)이다. */
     private val sqliteKeys: SQLiteKeyReader? by lazy {
-        if (dialect == "sqlite" && replicatesSqliteDriver(meta)) SQLiteKeyReader(conn) else null
+        if (dialect == "sqlite") SQLiteKeyReader(conn) else null
     }
 
-    /** 드라이버는 catalog·schema 인자를 PKTABLE_CAT·SCHEM으로 그대로 돌려준다 — 둘 다 없을 때만 옮긴 행이 같다. */
-    private fun sqliteKeysFor(obj: RawObject): SQLiteKeyReader? =
-        sqliteKeys?.takeIf { obj.catalog == null && obj.schemaName == null }
+    private val replicatesSqliteKeys: Boolean by lazy { replicatesSqliteDriver(meta) }
+
+    /** PK 규칙은 옮긴 드라이버 버전이고 catalog·schema 인자가 없을 때만 드라이버와 같다. */
+    private fun sqlitePrimaryKeysFor(obj: RawObject): SQLiteKeyReader? =
+        sqliteKeys?.takeIf { replicatesSqliteKeys && obj.catalog == null && obj.schemaName == null }
 
     private fun constraintsOf(obj: RawObject, columns: List<ColumnDoc>, batch: PostgresSchemaMetadata?): Pair<List<ConstraintDoc>, Map<String, Int>> {
         val out = mutableListOf<ConstraintDoc>()
         val pkPos = mutableMapOf<String, Int>()
         runCatching {
-            val rows = sqliteKeysFor(obj)?.primaryKeyRows(obj.name)
+            val rows = sqlitePrimaryKeysFor(obj)?.primaryKeyRows(obj.name)
                 ?: batch?.primaryKeysOf(obj.name)
                 ?: meta.getPrimaryKeys(obj.catalog, obj.schemaName, obj.name).use { rs -> readPrimaryKeyRows(rs) }
             addPrimaryKey(obj, if (dialect == "sqlite") catalogKeyOrder(rows, columns) else rows, out, pkPos)
         }.onFailure { limitations += "${obj.schema}.${obj.name}: getPrimaryKeys failed: ${it.message}" }
 
         runCatching {
-            val rows = sqliteKeysFor(obj)?.importedKeyRows(obj.name)
-                ?: batch?.importedKeysOf(obj.name)
-                ?: meta.getImportedKeys(obj.catalog, obj.schemaName, obj.name).use { rs -> readImportedKeyRows(rs) }
-            addForeignKeys(obj, rows, out)
+            val sqlite = sqliteKeys
+            if (sqlite != null) {
+                addSqliteForeignKeys(obj, sqlite.foreignKeys(obj.schema, obj.name), out)
+            } else {
+                val rows = batch?.importedKeysOf(obj.name)
+                    ?: meta.getImportedKeys(obj.catalog, obj.schemaName, obj.name).use { rs -> readImportedKeyRows(rs) }
+                addForeignKeys(obj, rows, out)
+            }
         }.onFailure { limitations += "${obj.schema}.${obj.name}: getImportedKeys failed: ${it.message}" }
 
         return out.sortedBy { it.name } to pkPos
@@ -507,41 +529,47 @@ class Extractor(
     private fun readImportedKeyRows(rs: ResultSet): List<ImportedKeyRow> =
         buildList { while (rs.next()) add(readImportedKeyRow(rs)) }
 
-    /** FK 행을 이름(없으면 대상 테이블)으로 묶어 제약을 만든다. 이름 없는 묶음은 행 순서대로 `{table}_fk_{n}`이다. */
-    private fun addForeignKeys(obj: RawObject, rows: List<ImportedKeyRow>, out: MutableList<ConstraintDoc>) {
-        // sqlite-jdbc 등은 FK_NAME이 빈 문자열이고, 같은 대상으로 가는 단일 컬럼 FK들은 KEY_SEQ도
-        // 같아 행만으로는 FK를 구분할 수 없다 — 같은 대상 테이블로 가는 컬럼들을 한 FK로 묶는 게
-        // 다중 컬럼 FK 복원에도 최선이다.
-        val groups = linkedMapOf<String, MutableList<ImportedKeyRow>>()
-        for (row in rows) groups.getOrPut(row.name ?: "${obj.name}@${row.referencedTable}") { mutableListOf() } += row
-        var unnamed = 0
-        for ((_, group) in groups) {
-            val ordered = group.sortedBy { it.keySeq }
+    /** SQLite FK. 이름이 없으면 네이티브 reader·Go 프로브와 같은 `{table}_fk_{id}`다. */
+    private fun addSqliteForeignKeys(obj: RawObject, keys: List<SQLiteForeignKey>, out: MutableList<ConstraintDoc>) {
+        for (key in keys) {
             out += ConstraintDoc(
-                name = ordered.first().name ?: "${obj.name}_fk_${unnamed++}",
+                name = key.name ?: "${obj.name}_fk_${key.id}",
                 kind = "fk",
-                columns = ordered.map { it.column },
-                referenced = ReferencedDoc(
-                    schema = ordered.first().referencedSchema,
-                    table = ordered.first().referencedTable,
-                    columns = if (dialect == "sqlite" && !namesReferencedColumns(ordered)) ordered.map { "" }
-                    else ordered.map { it.referencedColumn },
-                ),
+                columns = key.columns,
+                referenced = ReferencedDoc(schema = null, table = key.table, columns = key.referenced),
             )
         }
     }
 
-    /**
-     * sqlite-jdbc는 대상 컬럼을 생략한 FK에 대상 PK의 첫 컬럼을 채운다. 복합 FK면 모든 컬럼이 그 하나를 가리키고, PK가
-     * `id DESC`로 선언됐으면 없는 컬럼 이름이 온다. 그런 이름은 카탈로그가 준 사실이 아니므로 네이티브 reader·Go 프로브처럼
-     * 비워 두어 엔진이 대상 PK의 키 순서로 풀게 한다. KEY_SEQ가 1뿐인 묶음은 같은 테이블을 가리키는 단일 컬럼 FK들이다.
-     */
-    private fun namesReferencedColumns(rows: List<ImportedKeyRow>): Boolean {
-        val names = rows.map { it.referencedColumn }.distinct()
-        if (rows.any { it.keySeq > 1 } && names.size == 1) return false
-        if (names.none { name -> name.any(Char::isWhitespace) }) return true
-        val target = runCatching { sqliteCatalogColumns(conn, "main", rows.first().referencedTable) }.getOrNull() ?: return true
-        return names.all { name -> target.any { it.name.equals(name, ignoreCase = true) } }
+    /** FK 행을 이름(없으면 대상 테이블과 KEY_SEQ)으로 묶어 제약을 만든다. 이름 없는 묶음은 행 순서대로 `{table}_fk_{n}`이다. */
+    private fun addForeignKeys(obj: RawObject, rows: List<ImportedKeyRow>, out: MutableList<ConstraintDoc>) {
+        val groups = linkedMapOf<Pair<String?, String>, MutableList<ImportedKeyRow>>()
+        for (row in rows) {
+            val identity = if (row.name != null) row.name to "" else null to "${row.referencedSchema}@${row.referencedTable}"
+            groups.getOrPut(identity) { mutableListOf() } += row
+        }
+        var unnamed = 0
+        for ((identity, group) in groups) {
+            val keys = if (identity.first != null) listOf(group) else splitUnnamedKeys(group)
+            if (keys == null) {
+                limitations += "${obj.schema}.${obj.name}: foreign keys to ${group.first().referencedTable} were not collected; " +
+                    "the driver gives no constraint name and interleaves ${group.size} rows of several keys"
+                continue
+            }
+            for (key in keys) {
+                val ordered = key.sortedBy { it.keySeq }
+                out += ConstraintDoc(
+                    name = ordered.first().name ?: "${obj.name}_fk_${unnamed++}",
+                    kind = "fk",
+                    columns = ordered.map { it.column },
+                    referenced = ReferencedDoc(
+                        schema = ordered.first().referencedSchema,
+                        table = ordered.first().referencedTable,
+                        columns = ordered.map { it.referencedColumn },
+                    ),
+                )
+            }
+        }
     }
 
     private fun indexesOf(obj: RawObject, batch: PostgresSchemaMetadata?): List<IndexDoc> {
