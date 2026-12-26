@@ -13,6 +13,7 @@ use std::ops::ControlFlow;
 
 use schemagraph_core::{Edge, EdgeKind, Evidence, EvidenceLayer, Graph, VertexId, VertexKind};
 use schemagraph_source::document::{CatalogDocument, ObjectDoc, RoutineDoc};
+use schemagraph_source::names::NameCase;
 use sqlparser::ast::{
     visit_expressions, visit_statements, CopySource, Expr, ObjectName, Statement, TableFactor,
     TableObject, TableWithJoins, UpdateTableFromKind,
@@ -25,12 +26,16 @@ mod body_relations;
 mod cache;
 mod constant_sql;
 mod cte_target;
+mod ddl;
 mod defaults;
+mod identifiers;
+mod mysql_text;
 mod parse_limits;
 pub use cache::{BodyCache, BodyResult, CacheContext};
 mod scope;
 #[cfg(test)]
 mod scope_tests;
+mod sequences;
 mod sqlite;
 
 /// document의 몸체들을 파싱해 그래프에 간선을 보강한다.
@@ -59,7 +64,10 @@ pub fn enrich_with_cache(
     let ci = relation_names_fold_case(doc);
     // 다중 테이블 DELETE의 대상이 별칭과 대소문자만 다를 때의 비교 규칙. MySQL 별칭은 CTE 이름과
     // 같은 `lower_case_table_names` 경계로 비교하고, 다른 방언은 문서로 알 수 없다(`aliased_relation`).
-    let alias_case = cte_target::name_case(doc);
+    let names = NameRules {
+        alias_case: cte_target::name_case(doc),
+        folding: identifiers::Folding::for_dialect(&doc.dialect),
+    };
     let format_shadowed = matches!(doc.dialect.as_str(), "postgres" | "postgresql")
         && doc
             .schemas
@@ -183,6 +191,7 @@ pub fn enrich_with_cache(
                 let enriched_start = enriched;
                 let mut state = schemagraph_core::AnalysisState::Complete;
                 let mut record_body_diagnostics = Vec::new();
+                let search_path = SearchPath::undeclared(doc, &schema.name);
                 let parsed_body = match doc.dialect.as_str() {
                     "db2" => parse_db2_trigger_body(dialect.as_ref(), body),
                     "informix" => parse_informix_trigger_body(dialect.as_ref(), body),
@@ -191,7 +200,7 @@ pub fn enrich_with_cache(
                         body,
                         doc.dialect == "sqlserver" || doc.dialect == "mssql",
                         doc.dialect == "sqlite",
-                        alias_case,
+                        names,
                     ),
                 };
                 match parsed_body {
@@ -205,7 +214,7 @@ pub fn enrich_with_cache(
                                 body_hash: scope::body_hash(body),
                                 sqlserver_trigger: doc.dialect == "sqlserver"
                                     || doc.dialect == "mssql",
-                                search_path: None,
+                                search_path: search_path.as_ref(),
                             },
                             &obj.name,
                             &trigger_id,
@@ -224,6 +233,20 @@ pub fn enrich_with_cache(
                         notes.push(format!("trigger {trigger_id} body parse failed: {msg}"));
                     }
                 }
+                if let Some(path) = &search_path {
+                    let undecided = path.undecided(g, &trigger_id, catalog_index.lookup(false));
+                    notes.extend(
+                        undecided
+                            .iter()
+                            .map(|diagnostic| diagnostic.message.clone()),
+                    );
+                    record_body_diagnostics.extend(undecided);
+                }
+                notes.extend(
+                    mysql_limitations(dialect.as_ref(), body)
+                        .into_iter()
+                        .map(|message| format!("trigger {trigger_id}: {message}")),
+                );
                 record_body(
                     g,
                     &trigger_id,
@@ -341,6 +364,12 @@ pub fn enrich_with_cache(
             // 실제로 기댄 이름은 해석을 마친 뒤 note로 남긴다.
             let search_path = routine_search_path(&doc.dialect, body, |name| {
                 doc.schemas.iter().any(|schema| schema.name == name)
+            })
+            // 가져온 쿼리 파일의 스키마는 저장된 routine의 소유 스키마가 아니라 이 규칙이 없다.
+            .or_else(|| {
+                (routine.kind != "query")
+                    .then(|| SearchPath::undeclared(doc, &schema.name))
+                    .flatten()
             });
             let mut state = schemagraph_core::AnalysisState::Complete;
             let mut record_body_diagnostics = Vec::new();
@@ -388,7 +417,7 @@ pub fn enrich_with_cache(
                     // SQL 언어 함수는 몸체가 그대로 SQL이라 파싱 가능 — 나머지
                     // 언어는 몸체 문법이 SQL이 아니라 미지원으로 보고한다.
                     Some("sql") | None => {
-                        match parse_routine_body(dialect.as_ref(), body, alias_case) {
+                        match parse_routine_body(dialect.as_ref(), body, names) {
                             Ok(mut parsed) => {
                                 let partial = apply_routine(
                                     g,
@@ -420,7 +449,7 @@ pub fn enrich_with_cache(
                                     body,
                                     constant_sql::dialect(&doc.dialect),
                                     format_shadowed,
-                                    alias_case,
+                                    names,
                                 );
                                 // 간선이 없어도 부분 분석으로 표시한 진단(MySQL이 거절하는 DELETE 등)은
                                 // 파싱 실패가 아니라 분석 결과다.
@@ -471,7 +500,7 @@ pub fn enrich_with_cache(
                             body,
                             constant_sql::dialect(&doc.dialect),
                             format_shadowed,
-                            alias_case,
+                            names,
                         );
                         let partial = apply_routine(
                             g,
@@ -516,7 +545,19 @@ pub fn enrich_with_cache(
             })();
             if let Some(path) = &search_path {
                 notes.extend(path.notes(&owner));
+                let undecided = path.undecided(g, &owner, catalog_index.lookup(false));
+                notes.extend(
+                    undecided
+                        .iter()
+                        .map(|diagnostic| diagnostic.message.clone()),
+                );
+                record_body_diagnostics.extend(undecided);
             }
+            notes.extend(
+                mysql_limitations(dialect.as_ref(), body)
+                    .into_iter()
+                    .map(|message| format!("routine {owner}: {message}")),
+            );
             record_body(
                 g,
                 &owner,
@@ -565,6 +606,43 @@ pub fn enrich_with_cache(
         g.add_limitation(format!("{unavailable} routine/trigger definitions were not collected; see structured analysis diagnostics"));
     }
     (enriched, notes)
+}
+
+/// MySQL 원문에서 문서만으로 확정할 수 없는 어휘 해석. 다른 방언에는 없다.
+fn mysql_limitations(dialect: &dyn Dialect, body: &str) -> Vec<String> {
+    if dialect.is::<MySqlDialect>() {
+        mysql_text::normalize(body).limitations()
+    } else {
+        Vec::new()
+    }
+}
+
+/// 추출기의 공통 스캐너가 읽을 몸체. MySQL은 주석과 이스케이프를 먼저 정규화한다.
+fn scannable_body<'a>(dialect: &dyn Dialect, body: &'a str) -> std::borrow::Cow<'a, str> {
+    if dialect.is::<MySqlDialect>() {
+        mysql_text::normalize(body).text
+    } else {
+        std::borrow::Cow::Borrowed(body)
+    }
+}
+
+/// 문서 방언이 정하는 몸체 이름의 비교·접기 규칙이다.
+#[derive(Clone, Copy, Debug, Default)]
+struct NameRules {
+    /// CTE 이름과 다중 테이블 DELETE 별칭의 대소문자 규칙.
+    alias_case: cte_target::NameCase,
+    /// 인용하지 않은 이름의 접기.
+    folding: identifiers::Folding,
+}
+
+impl NameRules {
+    /// 별칭 규칙을 문서로 알 수 없는 전용 정의문 경로(Db2·Informix)의 규칙이다.
+    fn folding_only(dialect: &str) -> Self {
+        Self {
+            alias_case: cte_target::NameCase::Unknown,
+            folding: identifiers::Folding::for_dialect(dialect),
+        }
+    }
 }
 
 /// 절차형 추출기의 범위를 명시하고, 재작성 전 원문 해시만 근거로 보존한다.
@@ -739,36 +817,8 @@ fn dialect_for(dialect: &str) -> Box<dyn Dialect> {
 /// ASCII 대소문자를 구분하지 않는다. 대소문자를 구분할 수 있는 방언(PG, 설정에 따른
 /// MySQL·SQL Server)에 켜면 다른 객체를 가리킬 수 있어 근거가 있을 때만 켠다.
 pub(crate) fn relation_names_fold_case(doc: &CatalogDocument) -> bool {
-    let context = doc.context.as_ref();
-    match doc.dialect.as_str() {
-        "oracle" | "db2" | "sqlite" => true,
-        // 1은 소문자로 저장·비교, 2는 저장 철자를 두고 소문자로 비교한다. 0(리눅스
-        // 기본)은 대소문자를 구분한다. 값이 없으면 규칙을 모르므로 정확히 비교한다.
-        "mysql" | "mariadb" => context
-            .and_then(|context| context.lower_case_table_names)
-            .is_some_and(|value| value != 0),
-        "sqlserver" | "mssql" => context
-            .and_then(|context| context.collation.as_deref())
-            .is_some_and(collation_is_case_insensitive),
-        _ => false,
-    }
-}
-
-/// SQL Server collation 이름이 ASCII 대소문자 접기로 비교해도 되는 대소문자 무시(`_CI`)인가.
-///
-/// 이름은 `_`로 나뉜 속성 목록(`SQL_Latin1_General_CP1_CI_AS`,
-/// `Latin1_General_100_CI_AS_SC_UTF8`)이다. `CS`·`BIN`·`BIN2` collation에는 `CI` 속성이
-/// 없으므로 `CI` 속성의 유무만 본다. 터키어·아제르바이잔어(와 코드 페이지 1254 SQL
-/// collation)의 CI는 `i`와 `I`를 같은 글자로 보지 않아(ı·İ가 따로 있다) ASCII 접기가
-/// 거짓 매치를 만든다. 그 규칙은 내지 못하므로 접지 않는다. 형식을 모르면 구분하는 쪽으로 본다.
-fn collation_is_case_insensitive(collation: &str) -> bool {
-    let parts: Vec<&str> = collation.split('_').collect();
-    let dotted_i_rules = parts.iter().any(|part| {
-        ["Turkish", "Azeri", "CP1254"]
-            .iter()
-            .any(|name| part.eq_ignore_ascii_case(name))
-    });
-    !dotted_i_rules && parts.iter().any(|part| part.eq_ignore_ascii_case("CI"))
+    matches!(doc.dialect.as_str(), "oracle" | "db2")
+        || NameCase::of_relations(doc) != NameCase::Exact
 }
 
 /// routine 이름을 대소문자 무시로 비교하는 방언인가. MySQL·MariaDB의 stored
@@ -904,9 +954,21 @@ struct ParsedTrigger {
     dml_statements: Vec<Statement>,
     /// 문장 해시 → dml_statements 위치. 같은 문장인지 해시가 같은 후보와만 비교한다.
     dml_buckets: BTreeMap<u64, Vec<usize>>,
-    /// 직선 구간에서 만든 임시 relation 이름. graph 정점으로 만들지 않고
-    /// source column으로 접어야 하므로 객체 수준 missing note에서도 제외한다.
+    /// 지금까지 모은 문장이 만든 임시 relation 이름. 뒤 문장의 같은 이름만 가린다.
     local_relations: BTreeSet<(Option<String>, String)>,
+    /// 임시 relation 선언 뒤에 나온 같은 이름의 참조. 선언이 실행됐다고 확정하지 못하면 실제
+    /// 테이블일 수 있어 적용 단계에서 되살린다(`apply_shadowed_relations`).
+    shadowed: Vec<(EdgeKind, (Option<String>, String))>,
+    /// 임시 relation 선언이 조건·반복 안에 있을 수 있는가.
+    conditional_locals: bool,
+    /// 몸체가 `search_path`를 바꿨는가. 그 뒤의 한 부분 이름은 어느 스키마인지 모른다.
+    path_changed: bool,
+    /// `search_path`를 바꾼 뒤에 나온 한 부분 관계·routine·시퀀스 이름.
+    unsettled_names: BTreeSet<String>,
+    /// 이름이 확정된 시퀀스 사용 (스키마?, 이름).
+    sequences: Vec<(Option<String>, String)>,
+    /// 이름이 실행 때 정해지는 시퀀스 사용 수.
+    dynamic_sequences: usize,
     /// DML 컬럼 계보가 보수적으로 부분 결과임을 알리는 구조화 진단.
     diagnostics: Vec<schemagraph_core::Diagnostic>,
     /// routine header나 선언부에서 실제로 선언된 scalar symbol만 보관한다.
@@ -930,7 +992,73 @@ impl ParsedTrigger {
             && self.ignored_relations.is_empty()
             && self.qualified_reads.is_empty()
             && self.qualified_writes.is_empty()
-            && self.dml_statements.is_empty())
+            && self.dml_statements.is_empty()
+            && self.shadowed.is_empty()
+            && self.unsettled_names.is_empty()
+            && self.sequences.is_empty()
+            && self.dynamic_sequences == 0)
+    }
+
+    /// 관계 참조 하나를 지금까지의 문장이 정한 문맥에 맞게 모은다.
+    fn record_relation(&mut self, kind: EdgeKind, target: (Option<String>, String)) {
+        if self.unsettles(&target) {
+            return;
+        }
+        if self.local_relations.contains(&target) {
+            let reference = (kind, target);
+            if !self.shadowed.contains(&reference) {
+                self.shadowed.push(reference);
+            }
+            return;
+        }
+        let targets = if kind == EdgeKind::Writes {
+            &mut self.writes
+        } else {
+            &mut self.reads
+        };
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+
+    /// routine 호출 하나를 모은다.
+    fn record_call(&mut self, target: (Option<String>, String)) {
+        if !target.1.is_empty() && !self.unsettles(&target) && !self.calls.contains(&target) {
+            self.calls.push(target);
+        }
+    }
+
+    /// 시퀀스 사용 하나를 모은다.
+    fn record_sequence(&mut self, used: sequences::SequenceUse) {
+        match used {
+            sequences::SequenceUse::Named(schema, name) => {
+                let target = (schema, name);
+                if !self.unsettles(&target) && !self.sequences.contains(&target) {
+                    self.sequences.push(target);
+                }
+            }
+            sequences::SequenceUse::Dynamic => self.dynamic_sequences += 1,
+            sequences::SequenceUse::Session => {}
+        }
+    }
+
+    /// `search_path`를 바꾼 뒤의 한 부분 이름이면 따로 모으고 참이다.
+    fn unsettles(&mut self, target: &(Option<String>, String)) -> bool {
+        let unsettled = self.path_changed && target.0.is_none() && !target.1.is_empty();
+        if unsettled {
+            self.unsettled_names.insert(target.1.clone());
+        }
+        unsettled
+    }
+
+    /// 임시 relation이 선언된 순서를 모두 관찰해, 뒤 참조를 임시 relation이라고 확정할 수 있는가.
+    fn locals_are_certain(&self) -> bool {
+        self.temp_state_safe
+            && !self.conditional_locals
+            && !self
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "SG_DML_CONTROL_FLOW")
     }
 
     /// 컬럼 효과를 해석할 DML 문장을 처음 나온 순서대로 한 번씩만 보관한다.
@@ -973,9 +1101,11 @@ fn parse_trigger_body(
     body: &str,
     sqlserver_trigger: bool,
     sqlite_trigger: bool,
-    alias_case: cte_target::NameCase,
+    names: NameRules,
 ) -> Result<ParsedTrigger, String> {
-    let calls = extract_execute_targets(body);
+    let body = scannable_body(dialect, body);
+    let body = body.as_ref();
+    let calls = extract_execute_targets(body, names.folding);
     let inner = extract_trigger_inner(body).unwrap_or(body);
     let locations_trusted =
         std::ptr::eq(inner.as_ptr(), body.as_ptr()) && inner.len() == body.len();
@@ -992,6 +1122,12 @@ fn parse_trigger_body(
         dml_statements: Vec::new(),
         dml_buckets: BTreeMap::new(),
         local_relations: BTreeSet::new(),
+        shadowed: Vec::new(),
+        conditional_locals: false,
+        path_changed: false,
+        unsettled_names: BTreeSet::new(),
+        sequences: Vec::new(),
+        dynamic_sequences: 0,
         diagnostics: Vec::new(),
         scalar_symbols: BTreeSet::new(),
         partial: false,
@@ -1015,14 +1151,13 @@ fn parse_trigger_body(
             let rules = CollectRules {
                 sqlserver_trigger,
                 sqlite_trigger,
-                sqlite: dialect.is::<SQLiteDialect>(),
-                mysql: dialect.is::<MySqlDialect>(),
-                alias_case,
+                ..CollectRules::new(dialect, names)
             };
+            if sqlite_trigger {
+                collect_trigger_condition(dialect, body, &mut parsed, rules);
+            }
             for mut stmt in stmts {
-                if dialect.is::<PostgreSqlDialect>() {
-                    body_relations::normalize_postgres(&mut stmt);
-                }
+                body_relations::normalize_identifiers(&mut stmt, names.folding);
                 collect_trigger_stmt(stmt, &mut parsed, rules);
             }
             if let Some(unparsed) = unparsed {
@@ -1040,6 +1175,44 @@ fn parse_trigger_body(
         })
         | Err(e) => Err(e.to_string()),
         Ok(_) => Err("no statement found in the body".to_owned()),
+    }
+}
+
+/// SQLite trigger의 `WHEN <식>`이 읽는 관계·발사 컬럼·호출을 모은다.
+///
+/// 조건은 `BEGIN` 앞에 있어 몸체 문장만 읽으면 trigger가 실행될지를 정하는 테이블이 소리 없이
+/// 빠진다. 식 하나이므로 `SELECT <식>`으로 감싸 문장과 같은 수집을 쓴다. 읽지 못하면 몸체 간선은
+/// 그대로 두고 부분 분석으로 표시한다.
+fn collect_trigger_condition(
+    dialect: &dyn Dialect,
+    body: &str,
+    parsed: &mut ParsedTrigger,
+    rules: CollectRules,
+) {
+    let Some(begin) = find_all_keywords(body, "BEGIN").first().copied() else {
+        return;
+    };
+    let header = &body[..begin];
+    let Some(when) = find_top_level(header, "WHEN", true) else {
+        return;
+    };
+    let condition = &header[when + "WHEN".len()..];
+    match parse_limits::parse_sql(dialect, &format!("SELECT {condition}")) {
+        Ok(statements) => {
+            for statement in statements {
+                collect_trigger_stmt(statement, parsed, rules);
+            }
+        }
+        Err(error) => {
+            parsed.partial = true;
+            parsed.diagnostics.push(schemagraph_core::Diagnostic::new(
+                "SG_BODY_PARTIAL",
+                format!(
+                    "trigger WHEN condition was not parsed; its dependencies are missing ({error})"
+                ),
+                None,
+            ));
+        }
     }
 }
 
@@ -1077,12 +1250,12 @@ fn needs_procedural_recovery(body: &str) -> bool {
 fn parse_routine_body(
     dialect: &dyn Dialect,
     body: &str,
-    alias_case: cte_target::NameCase,
+    names: NameRules,
 ) -> Result<ParsedTrigger, String> {
     let inner = quoted_routine_body(dialect, body).unwrap_or(std::borrow::Cow::Borrowed(body));
     let transformed =
         inner.as_ref().len() != body.len() || !std::ptr::eq(inner.as_ref().as_ptr(), body.as_ptr());
-    let mut parsed = parse_trigger_body(dialect, &inner, false, false, alias_case)?;
+    let mut parsed = parse_trigger_body(dialect, &inner, false, false, names)?;
     if dialect.is::<MsSqlDialect>() && tsql_text_outside_block(&inner) {
         note_text_outside_block(&mut parsed);
     }
@@ -1108,7 +1281,7 @@ fn parse_catalog_routine_body(dialect_name: &str, body: &str) -> (ParsedTrigger,
         inner,
         constant_sql::dialect(dialect_name),
         false,
-        cte_target::NameCase::Unknown,
+        NameRules::folding_only(dialect_name),
     )
 }
 
@@ -1136,6 +1309,12 @@ fn empty_parsed_trigger() -> ParsedTrigger {
         dml_statements: Vec::new(),
         dml_buckets: BTreeMap::new(),
         local_relations: BTreeSet::new(),
+        shadowed: Vec::new(),
+        conditional_locals: false,
+        path_changed: false,
+        unsettled_names: BTreeSet::new(),
+        sequences: Vec::new(),
+        dynamic_sequences: 0,
         diagnostics: Vec::new(),
         scalar_symbols: BTreeSet::new(),
         partial: false,
@@ -1266,10 +1445,16 @@ fn parse_informix_trigger_body(dialect: &dyn Dialect, body: &str) -> Result<Pars
             &normalized,
             false,
             false,
-            cte_target::NameCase::Unknown,
+            NameRules::folding_only("informix"),
         );
     }
-    parse_trigger_body(dialect, inner, false, false, cte_target::NameCase::Unknown)
+    parse_trigger_body(
+        dialect,
+        inner,
+        false,
+        false,
+        NameRules::folding_only("informix"),
+    )
 }
 
 fn informix_new_alias(body: &str) -> Option<String> {
@@ -1324,7 +1509,7 @@ fn is_identifier_byte(byte: u8) -> bool {
 
 fn parse_db2_trigger_body(dialect: &dyn Dialect, body: &str) -> Result<ParsedTrigger, String> {
     let inner = strip_catalog_trigger_header("db2", body).unwrap_or(body);
-    parse_trigger_body(dialect, inner, false, false, cte_target::NameCase::Unknown)
+    parse_trigger_body(dialect, inner, false, false, NameRules::folding_only("db2"))
 }
 
 fn strip_catalog_trigger_header<'a>(dialect: &str, body: &'a str) -> Option<&'a str> {
@@ -1441,6 +1626,11 @@ pub(crate) struct SearchPath {
     uncertain: RefCell<BTreeSet<String>>,
     /// 경로에 수집한 스키마가 없어 해석하지 않은 한 부분 이름.
     unresolved: RefCell<BTreeSet<String>>,
+    /// 정의문이 순서를 선언했는가. 아니면 항목은 수집한 모든 스키마(소유 스키마가 처음)이고
+    /// 순서에 뜻이 없다.
+    declared: bool,
+    /// 선언이 없는데 둘 이상의 스키마가 담아 고르지 않은 관계 이름.
+    ambiguous: RefCell<BTreeSet<String>>,
 }
 
 /// search_path 항목 하나.
@@ -1453,6 +1643,59 @@ enum PathEntry {
 }
 
 impl SearchPath {
+    /// 경로를 선언하지 않은 PostgreSQL 몸체의 이름 해석. 다른 방언에는 이 규칙이 없다.
+    ///
+    /// PostgreSQL은 호출 세션의 `search_path`로 한 부분 이름을 찾고 소유 스키마를 먼저 보지 않는다.
+    /// 세션 경로는 문서에 없으므로 이름을 담은 스키마가 하나뿐일 때만 잇고, 둘 이상이면 후보로 남긴다.
+    fn undeclared(doc: &CatalogDocument, owner_schema: &str) -> Option<Self> {
+        if !matches!(doc.dialect.as_str(), "postgres" | "postgresql") {
+            return None;
+        }
+        let others = doc
+            .schemas
+            .iter()
+            .map(|schema| schema.name.as_str())
+            .filter(|name| *name != owner_schema);
+        Some(Self {
+            entries: std::iter::once(owner_schema)
+                .chain(others)
+                .map(|name| PathEntry::Collected(name.to_owned()))
+                .collect(),
+            uncertain: RefCell::default(),
+            unresolved: RefCell::default(),
+            declared: false,
+            ambiguous: RefCell::default(),
+        })
+    }
+
+    /// 선언이 없어 고르지 않은 관계 이름마다 후보 정점을 실은 진단이다.
+    fn undecided(
+        &self,
+        g: &Graph,
+        owner: &VertexId,
+        lookup: Lookup<'_>,
+    ) -> Vec<schemagraph_core::Diagnostic> {
+        self.ambiguous
+            .borrow()
+            .iter()
+            .map(|name| {
+                let candidates: Vec<VertexId> = self
+                    .collected()
+                    .filter_map(|schema| relation_hit(g, &VertexId::object(schema, name), lookup))
+                    .collect();
+                schemagraph_core::Diagnostic::new(
+                    "SG_SEARCH_PATH_UNDECLARED",
+                    format!(
+                        "{owner} references {name}, which {} collected schemas hold; the caller's search_path decides and was not declared, so no edge was recorded",
+                        candidates.len()
+                    ),
+                    None,
+                )
+                .with_candidates(candidates)
+            })
+            .collect()
+    }
+
     /// 수집한 스키마를 경로 순서로 돌려준다.
     fn collected(&self) -> impl Iterator<Item = &str> {
         self.entries.iter().filter_map(|entry| match entry {
@@ -1465,6 +1708,15 @@ impl SearchPath {
     /// 없으면 첫 수집 스키마의 누락이다 — PostgreSQL도 경로 밖 스키마를 보지 않는다. 경로에
     /// 수집한 스키마가 없으면 None이다(routine 스키마로 대신 잇지 않는다).
     pub(crate) fn relation_schema(&self, name: &str, holds: impl Fn(&str) -> bool) -> Option<&str> {
+        if !self.declared {
+            let mut holders = self.collected().filter(|schema| holds(schema));
+            let first = holders.next();
+            if first.is_some() && holders.next().is_some() {
+                self.ambiguous.borrow_mut().insert(name.to_owned());
+                return None;
+            }
+            return first.or_else(|| self.collected().next());
+        }
         let mut passed_outside = false;
         for entry in &self.entries {
             match entry {
@@ -1512,7 +1764,8 @@ impl SearchPath {
                 .flatten()
             {
                 let signature = id.as_str().strip_prefix(&prefix).unwrap_or(id.as_str());
-                if signatures.insert(signature.to_owned()) {
+                // 순서를 모르면 앞 스키마가 뒤 스키마를 가린다고 볼 수 없어 모두 후보다.
+                if signatures.insert(signature.to_owned()) || !self.declared {
                     candidates.push(id.clone());
                 }
             }
@@ -1530,9 +1783,18 @@ impl SearchPath {
         Some(routine_hit(Some(&candidates)))
     }
 
-    /// 메시지에 쓰는 수집 스키마 목록.
-    fn label(&self) -> String {
-        self.collected().collect::<Vec<_>>().join(", ")
+    /// 해석하지 못한 routine 이름을 메시지에 적는 방식.
+    fn routine_label(&self, name: &str) -> String {
+        let mut schemas = self.collected();
+        if self.declared {
+            let schemas = schemas.collect::<Vec<_>>().join(", ");
+            format!("{name} in search_path {schemas}")
+        } else {
+            // 선언이 없으면 첫 항목이 소유 스키마다.
+            schemas
+                .next()
+                .map_or_else(|| name.to_owned(), |schema| format!("{schema}.{name}"))
+        }
     }
 
     /// 해석이 실제로 경로의 불확실한 항목에 기댄 이름만 note로 만든다.
@@ -1681,6 +1943,8 @@ fn parse_search_path_value(value: &str, collected: &impl Fn(&str) -> bool) -> Op
                     entries,
                     uncertain: RefCell::default(),
                     unresolved: RefCell::default(),
+                    declared: true,
+                    ambiguous: RefCell::default(),
                 })
             }
         }
@@ -1713,7 +1977,10 @@ fn search_path_entry(rest: &str) -> Option<(String, &str)> {
     let end = rest
         .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
         .unwrap_or(rest.len());
-    (end > 0).then(|| (rest[..end].to_lowercase(), &rest[end..]))
+    (end > 0).then(|| {
+        let folded = identifiers::Folding::AsciiLower.fold(&rest[..end]);
+        (folded, &rest[end..])
+    })
 }
 
 /// '...' 리터럴의 내용 — '' 이스케이프는 따옴표 하나로 되돌린다.
@@ -1750,7 +2017,10 @@ fn undollar_quote(rest: &str) -> Option<std::borrow::Cow<'_, str>> {
 /// `EXECUTE FUNCTION f(...)`·`EXECUTE PROCEDURE p(...)` 꼴의 호출 대상을
 /// 껍질에서 직접 채취한다 — PG·Oracle 계열은 trigger가 내부 문장 대신
 /// routine을 호출하고, 그 이름은 파서가 못 읽는 CREATE TRIGGER 안에 있다.
-fn extract_execute_targets(body: &str) -> Vec<(Option<String>, String)> {
+fn extract_execute_targets(
+    body: &str,
+    folding: identifiers::Folding,
+) -> Vec<(Option<String>, String)> {
     let mut out = Vec::new();
     for i in find_all_keywords(body, "EXECUTE") {
         let rest = body[i + "EXECUTE".len()..].trim_start();
@@ -1761,33 +2031,15 @@ fn extract_execute_targets(body: &str) -> Vec<(Option<String>, String)> {
         } else {
             continue;
         };
-        let name: String = name_part
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '"' | '$'))
-            .collect();
-        let name = name.trim_matches('"').replace("\".\"", ".");
-        if !name.is_empty() {
-            let (schema, table) = split_qualified(&name);
-            if !table.is_empty() {
-                out.push((schema, table));
-            }
-        }
+        // 인용 이름은 공백과 점도 이름의 일부다(`"foo.bar"()`). 글자 종류로 자르지 않고 부분마다 읽는다.
+        let Some((mut parts, _)) = identifiers::split_name(name_part, folding) else {
+            continue;
+        };
+        // split_name은 부분이 하나 이상일 때만 돌려준다.
+        let name = parts.pop().unwrap_or_default();
+        out.push((parts.pop(), name));
     }
     out
-}
-
-/// "a.b.c" 꼴 이름을 (스키마?, 말단)으로 나눈다 — object_name_parts와 같은
-/// 규칙: 셋 이상이면 마지막 둘. 따옴표는 이미 벗겨졌다고 가정한다.
-fn split_qualified(name: &str) -> (Option<String>, String) {
-    let parts: Vec<&str> = name.split('.').filter(|p| !p.is_empty()).collect();
-    match parts.as_slice() {
-        [] => (None, String::new()),
-        [t] => (None, (*t).to_owned()),
-        rest => (
-            Some(rest[rest.len() - 2].to_string()),
-            rest[rest.len() - 1].to_string(),
-        ),
-    }
 }
 
 /// 대소문자 무관 접두 + 단어 경계 검사.
@@ -1935,6 +2187,10 @@ struct ExtractionState {
     evaluation_enabled: bool,
     outer_block_seen: bool,
     declared_symbols: BTreeSet<String>,
+    /// T-SQL 변수 키 → 선언된 철자. 대소문자를 구분하는 collation에서는 `@s`와 `@S`가 다른 변수다.
+    spellings: BTreeMap<String, String>,
+    /// 철자가 다른 선언이 함께 있어 어느 변수의 값인지 모르는 키.
+    collided: BTreeSet<String>,
     /// 지금 몸체를 꺼내 내려간 중첩 DO 블록 수.
     do_depth: usize,
     /// 추적 중인 변수 이름과 값의 바이트 합.
@@ -1957,6 +2213,8 @@ impl ExtractionState {
             evaluation_enabled: true,
             outer_block_seen: false,
             declared_symbols: BTreeSet::new(),
+            spellings: BTreeMap::new(),
+            collided: BTreeSet::new(),
             do_depth: 0,
             tracked_bytes: 0,
             tracking_overflow: None,
@@ -2067,6 +2325,10 @@ impl ExtractionState {
         self.remove_variable(&key);
         self.capacities.remove(&key);
         self.unicode_capable.remove(&key);
+        self.observe_spelling(name, &key);
+        if self.collided.contains(&key) {
+            return;
+        }
         let Some(capacity) = constant_sql::declared_text_capacity(type_text) else {
             return;
         };
@@ -2076,6 +2338,22 @@ impl ExtractionState {
         }
         if let Some(expression) = expression {
             self.assign(name, expression);
+        }
+    }
+
+    /// T-SQL 변수 선언의 철자를 기억하고, 대소문자만 다른 선언이 이미 있으면 그 키의 값을 더는
+    /// 추적하지 않는다. 문서로는 서버 collation을 증명할 수 없어 둘을 한 변수로 접지 않는다.
+    fn observe_spelling(&mut self, name: &str, key: &str) {
+        if self.dialect != constant_sql::TextDialect::MsSql {
+            return;
+        }
+        let spelling = name.trim().trim_start_matches('@');
+        let known = self
+            .spellings
+            .entry(key.to_owned())
+            .or_insert_with(|| spelling.to_owned());
+        if known != spelling {
+            self.collided.insert(key.to_owned());
         }
     }
 
@@ -2118,8 +2396,10 @@ fn parse_procedural_body(
     body: &str,
     text_dialect: constant_sql::TextDialect,
     format_shadowed: bool,
-    alias_case: cte_target::NameCase,
+    names: NameRules,
 ) -> (ParsedTrigger, usize) {
+    let body = scannable_body(dialect, body);
+    let body = body.as_ref();
     let extracted = quoted_routine_body(dialect, body);
     let starts_in_declare = extracted
         .as_ref()
@@ -2143,6 +2423,12 @@ fn parse_procedural_body(
         dml_statements: Vec::new(),
         dml_buckets: BTreeMap::new(),
         local_relations: BTreeSet::new(),
+        shadowed: Vec::new(),
+        conditional_locals: false,
+        path_changed: false,
+        unsettled_names: BTreeSet::new(),
+        sequences: Vec::new(),
+        dynamic_sequences: 0,
         diagnostics: Vec::new(),
         scalar_symbols: state.declared_symbols.clone(),
         partial: false,
@@ -2152,23 +2438,19 @@ fn parse_procedural_body(
     note_tracking_limit(&mut parsed, &mut state);
     let body_rules = ExtractedBody {
         dialect,
-        rules: CollectRules {
-            sqlite: dialect.is::<SQLiteDialect>(),
-            mysql: dialect.is::<MySqlDialect>(),
-            alias_case,
-            ..CollectRules::default()
-        },
+        rules: CollectRules::new(dialect, names),
         text_dialect,
         format_shadowed,
     };
     for stmt in &stmts {
         collect_extracted(stmt, &mut parsed, &mut unextracted, body_rules);
     }
-    if ["IF", "ELSIF", "ELSEIF", "WHILE", "FOR", "CASE", "LOOP"]
+    let control_flow = ["IF", "ELSIF", "ELSEIF", "WHILE", "FOR", "CASE", "LOOP"]
         .iter()
-        .any(|keyword| !find_all_keywords(body, keyword).is_empty())
-        && parsed.dml_statements.iter().any(is_column_dml_statement)
-    {
+        .any(|keyword| !find_all_keywords(body, keyword).is_empty());
+    // 추출한 조각에는 블록 구조가 없어 임시 relation 선언이 어느 갈래 안인지 모른다.
+    parsed.conditional_locals = control_flow && !parsed.local_relations.is_empty();
+    if control_flow && parsed.dml_statements.iter().any(is_column_dml_statement) {
         parsed.partial = true;
         parsed.diagnostics.push(schemagraph_core::Diagnostic {
             code: "SG_DML_CONTROL_FLOW".into(),
@@ -2261,13 +2543,15 @@ fn collect_extracted_piece(
         // 실패가 전체를 쓰러뜨리지 않게 수만 센다.
         Err(_) => {
             *unextracted += 1;
+            // 값을 읽지 못한 경로 변경(`SET search_path FROM CURRENT`)도 뒤 이름의 스키마를 바꾼다.
+            parsed.path_changed |= body.dialect.is::<PostgreSqlDialect>()
+                && starts_with_keyword(piece.trim_start(), "SET")
+                && !find_all_keywords(piece, "search_path").is_empty();
             return Vec::new();
         }
     };
     for mut s in prefix.statements {
-        if body.dialect.is::<PostgreSqlDialect>() {
-            body_relations::normalize_postgres(&mut s);
-        }
+        body_relations::normalize_identifiers(&mut s, body.rules.folding);
         collect_trigger_stmt(s, parsed, body.rules);
     }
     let Some(unparsed) = prefix.unparsed else {
@@ -2383,7 +2667,7 @@ fn extract_procedural_statements(
                         .then(|| tsql_declaration_end(rest, state))
                         .flatten()
                     {
-                        extract_decl_default(&rest[..end], &mut stmts, state);
+                        extract_decl_default(&rest[..end], &mut stmts, &mut unextracted, state);
                         rest = &rest[end..];
                         // 끊은 뒤는 다음 문장이다 — 선언으로 읽지 않는다(`has_no_declaration_section`).
                         in_declare = false;
@@ -2494,7 +2778,7 @@ fn extract_procedural_statements(
                             if let Some(name) = name {
                                 assign_tsql_variable(name, &tail[..eq], rhs, state);
                             }
-                            if rhs.contains('(') && !is_constant_text(rhs, state) {
+                            if may_depend(rhs) && !is_constant_text(rhs, state) {
                                 stmts.push(format!("SELECT {rhs}"));
                             }
                         }
@@ -2629,14 +2913,14 @@ fn extract_procedural_statements(
                             state.invalidate_control_flow();
                         }
                         if in_declare {
-                            extract_decl_default(rest, &mut stmts, state);
+                            extract_decl_default(rest, &mut stmts, &mut unextracted, state);
                         } else if let Some(p) = find_top_level(rest, ":=", false) {
                             // 대입문 — 우변의 서브쿼리·함수 호출만 SELECT로 살린다.
                             let rhs = rest[p + 2..].trim();
                             if let Some(name) = variable_name(&rest[..p]) {
                                 state.assign(name, rhs);
                             }
-                            if rhs.contains('(') && !is_constant_text(rhs, state) {
+                            if may_depend(rhs) && !is_constant_text(rhs, state) {
                                 stmts.push(format!("SELECT {rhs}"));
                             }
                         } else {
@@ -3613,7 +3897,7 @@ fn strip_condition<'a>(
     match hit {
         Some((p, tlen)) => {
             let cond = tail[..p].trim();
-            if cond.contains('(') {
+            if may_depend(cond) {
                 stmts.push(format!("SELECT {cond}"));
             }
             &tail[p + tlen..]
@@ -3716,7 +4000,7 @@ fn strip_return<'a>(
     if starts_with_keyword(tail, "NEXT") {
         tail = tail["NEXT".len()..].trim_start();
     }
-    if tail.contains('(') {
+    if may_depend(tail) {
         stmts.push(format!("SELECT {tail}"));
     }
     ""
@@ -3811,17 +4095,21 @@ fn push_dynamic_sql(
         *unextracted += 1;
         return;
     };
-    let Some(sql) = state.evaluate(expression) else {
-        state.record_unfolded_dynamic_sql();
-        *unextracted += 1;
-        return;
-    };
-    if !(remaining.is_empty() || allow_bindings && dynamic_binding_head(remaining).is_some()) {
-        *unextracted += 1;
-        return;
+    // 실행할 SQL은 출력 바인딩이 변수를 덮기 전 값으로 정해진다. 그 SQL을 접지 못해도 출력 대상의
+    // 옛 값은 더 이상 맞지 않으므로 바인딩은 어느 경로에서나 읽는다.
+    let evaluated = state.evaluate(expression);
+    let bound = allow_bindings && dynamic_binding_head(remaining).is_some();
+    match evaluated {
+        Some(sql) if remaining.is_empty() || bound => stmts.push(sql),
+        Some(_) => *unextracted += 1,
+        None => {
+            state.record_unfolded_dynamic_sql();
+            *unextracted += 1;
+        }
     }
-    stmts.push(sql);
-    collect_dynamic_bindings(remaining, stmts, unextracted);
+    if bound {
+        collect_dynamic_bindings(remaining, stmts, unextracted, state);
+    }
 }
 
 /// 동적 SQL 식과 `INTO`·`USING` 바인딩 꼬리를 나눈다. 인용·괄호 안의
@@ -3841,7 +4129,7 @@ fn split_dynamic_expression(rest: &str) -> Option<(&str, &str)> {
 
 /// INTO 대상·USING 인자는 SQL 문자열 밖의 식이다. 함수 호출이 있으면
 /// 의존성이 생기므로 버리지 않고 별도 SELECT로 파싱한다.
-fn dynamic_binding_head(mut rest: &str) -> Option<&str> {
+fn dynamic_binding_head(mut rest: &str) -> Option<DynamicBinding<'_>> {
     if starts_with_keyword(rest, "RETURNING") {
         rest = skip_ws_comments(&rest["RETURNING".len()..]);
     }
@@ -3858,17 +4146,38 @@ fn dynamic_binding_head(mut rest: &str) -> Option<&str> {
             if keyword == "INTO" && starts_with_keyword(tail, "STRICT") {
                 tail = skip_ws_comments(&tail["STRICT".len()..]);
             }
-            return Some(tail);
+            return Some(DynamicBinding {
+                into: keyword == "INTO",
+                expressions: tail,
+            });
         }
     }
     None
 }
 
-/// 바인딩 절의 복잡한 식을 SQL 파서로 넘겨, 해석 실패도 기존 미추출 집계에 싣는다.
-fn collect_dynamic_bindings(mut rest: &str, stmts: &mut Vec<String>, unextracted: &mut usize) {
+/// 동적 SQL의 바인딩 절 하나.
+struct DynamicBinding<'a> {
+    /// 결과를 받는 `INTO`인가. 아니면 인자를 넘기는 `USING`이다.
+    into: bool,
+    /// 절 키워드 뒤의 텍스트. 다음 절까지 이어진다.
+    expressions: &'a str,
+}
+
+/// 바인딩 절의 식을 SQL 파서로 넘기고, 실행이 덮어쓰는 변수의 추적 값을 버린다.
+///
+/// `EXECUTE … INTO v`와 `USING OUT v`는 `v`에 데이터베이스에서 온 값을 넣는다. 옛 리터럴을 남기면
+/// 뒤 `EXECUTE v`가 실행되지 않는 문장의 쓰기 간선이 된다. 이름을 알 수 없는 대상(`rec.f`는 `rec`로
+/// 읽는다)은 어느 변수인지 모르므로 추적 값을 모두 버린다.
+fn collect_dynamic_bindings(
+    mut rest: &str,
+    stmts: &mut Vec<String>,
+    unextracted: &mut usize,
+    state: &mut ExtractionState,
+) {
     while !rest.is_empty() {
-        let Some(expressions) = dynamic_binding_head(rest) else {
+        let Some(DynamicBinding { into, expressions }) = dynamic_binding_head(rest) else {
             *unextracted += 1;
+            state.invalidate_all_variables();
             return;
         };
         let end = ["INTO", "USING", "RETURNING", "BULK"]
@@ -3876,7 +4185,18 @@ fn collect_dynamic_bindings(mut rest: &str, stmts: &mut Vec<String>, unextracted
             .filter_map(|keyword| find_top_level(expressions, keyword, true))
             .min()
             .unwrap_or(expressions.len());
-        stmts.push(format!("SELECT {}", expressions[..end].trim()));
+        let mut arguments = Vec::new();
+        for argument in split_top_level_commas(&expressions[..end]) {
+            let (mode, value) = split_call_mode(argument.trim());
+            if into || mode.is_some_and(CallMode::writes) {
+                match variable_name(value) {
+                    Some(name) => state.invalidate_variable(name),
+                    None => state.invalidate_all_variables(),
+                }
+            }
+            arguments.push(value.trim());
+        }
+        stmts.push(format!("SELECT {}", arguments.join(", ")));
         rest = skip_ws_comments(&expressions[end..]);
     }
 }
@@ -3889,7 +4209,7 @@ fn strip_tail_condition(rest: &str, kwlen: usize, stmts: &mut Vec<String>) {
         Some(p) => tail[p + "WHEN".len()..].trim(),
         None => tail.trim(),
     };
-    if cond.contains('(') {
+    if may_depend(cond) {
         stmts.push(format!("SELECT {cond}"));
     }
 }
@@ -4170,7 +4490,7 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
 fn invalidate_call_arguments(rest: &str, state: &mut ExtractionState) {
     let arguments = parenthesized_arguments(rest).unwrap_or(rest);
     for argument in split_top_level_commas(arguments) {
-        let argument = strip_call_mode(argument.trim());
+        let (_, argument) = split_call_mode(argument.trim());
         if let Some(name) = variable_name(argument) {
             state.invalidate_variable(name);
         }
@@ -4208,18 +4528,47 @@ fn parenthesized_arguments(rest: &str) -> Option<&str> {
     None
 }
 
-fn strip_call_mode(mut argument: &str) -> &str {
-    for mode in ["IN OUT", "INOUT", "OUTPUT", "OUT", "IN"] {
-        if argument.len() >= mode.len()
-            && argument.as_bytes()[..mode.len()].eq_ignore_ascii_case(mode.as_bytes())
-            && (argument.len() == mode.len()
-                || argument.as_bytes()[mode.len()].is_ascii_whitespace())
-        {
-            argument = skip_ws_comments(&argument[mode.len()..]);
-            break;
-        }
+/// 호출·바인딩 인자 앞의 전달 방향.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallMode {
+    In,
+    Out,
+    InOut,
+}
+
+impl CallMode {
+    /// 호출이 끝나면 인자 변수의 값이 바뀔 수 있는가.
+    fn writes(self) -> bool {
+        self != Self::In
     }
-    argument
+}
+
+/// `IN`·`OUT`·`IN OUT`·`INOUT`·`OUTPUT` 접두를 식에서 떼어 낸다.
+///
+/// 방향 단어 뒤에 식이 없으면(`p(out)`) 이름이 그 단어인 변수이므로 떼지 않는다.
+fn split_call_mode(argument: &str) -> (Option<CallMode>, &str) {
+    let (word, length) = head_word(argument);
+    let rest = skip_ws_comments(&argument[length..]);
+    let mode = match word.to_ascii_uppercase().as_str() {
+        "OUT" | "OUTPUT" => CallMode::Out,
+        "INOUT" => CallMode::InOut,
+        "IN" if starts_with_keyword(rest, "OUT") => {
+            let value = skip_ws_comments(&rest["OUT".len()..]);
+            if value.is_empty() {
+                return (Some(CallMode::In), rest);
+            }
+            return (Some(CallMode::InOut), value);
+        }
+        "IN" => CallMode::In,
+        _ => return (None, argument),
+    };
+    // `OUT.x`·`OUT(1)`처럼 단어가 식의 일부이거나 뒤에 식이 없으면 방향이 아니다.
+    let continues = argument[length..].starts_with(['.', '(']);
+    if rest.is_empty() || continues {
+        (None, argument)
+    } else {
+        (Some(mode), rest)
+    }
 }
 
 /// `SELECT .. [BULK COLLECT] INTO <변수> [FROM ..]` — plpgsql/plsql의 변수
@@ -4339,6 +4688,11 @@ fn variable_name(fragment: &str) -> Option<&str> {
     }
 }
 
+/// 스칼라 식이 호출·하위 질의·시퀀스를 담을 수 있는가. 아니면 의존이 생기지 않아 꺼내지 않는다.
+fn may_depend(expression: &str) -> bool {
+    expression.contains('(') || sequences::mentions_sequence(expression)
+}
+
 fn is_constant_text(expression: &str, state: &ExtractionState) -> bool {
     state.evaluate(expression).is_some()
 }
@@ -4356,7 +4710,21 @@ fn declaration_type<'a>(chunk: &'a str, name: &str) -> &'a str {
 /// 선언 조각에서 의존이 될 수 있는 질의만 꺼낸다 — `:=`·`DEFAULT`의
 /// 서브쿼리와 `CURSOR FOR <질의>`(plpgsql·T-SQL 공통). 선언 그 자체는
 /// 미추출로 세지 않는다 — 의존이 아니라 변수 선언일 뿐이다.
-fn extract_decl_default(chunk: &str, stmts: &mut Vec<String>, state: &mut ExtractionState) {
+fn extract_decl_default(
+    chunk: &str,
+    stmts: &mut Vec<String>,
+    unextracted: &mut usize,
+    state: &mut ExtractionState,
+) {
+    if let Some(cursor) = cursor_declaration(chunk) {
+        state.declared_symbols.extend(cursor.parameters);
+        match cursor.query {
+            CursorQuery::Text(query) => stmts.push(query.to_owned()),
+            CursorQuery::Unreadable => *unextracted += 1,
+            CursorQuery::Absent => {}
+        }
+        return;
+    }
     let rhs = find_top_level(chunk, ":=", false)
         .map(|p| &chunk[p + 2..])
         .or_else(|| find_top_level(chunk, "DEFAULT", true).map(|p| &chunk[p + "DEFAULT".len()..]))
@@ -4365,7 +4733,7 @@ fn extract_decl_default(chunk: &str, stmts: &mut Vec<String>, state: &mut Extrac
         let type_text = declaration_type(chunk, name);
         if let Some(rhs) = rhs.map(str::trim).filter(|rhs| !rhs.is_empty()) {
             state.declare(name, type_text, Some(rhs));
-            if rhs.contains('(') && !is_constant_text(rhs, state) {
+            if may_depend(rhs) && !is_constant_text(rhs, state) {
                 stmts.push(format!("SELECT {rhs}"));
                 return;
             }
@@ -4373,7 +4741,7 @@ fn extract_decl_default(chunk: &str, stmts: &mut Vec<String>, state: &mut Extrac
             state.declare(name, type_text, None);
         }
     }
-    if let Some(rhs) = rhs.map(str::trim).filter(|r| r.contains('(')) {
+    if let Some(rhs) = rhs.map(str::trim).filter(|r| may_depend(r)) {
         if !is_constant_text(rhs, state) {
             stmts.push(format!("SELECT {rhs}"));
         }
@@ -4385,6 +4753,87 @@ fn extract_decl_default(chunk: &str, stmts: &mut Vec<String>, state: &mut Extrac
             stmts.push(tail.to_owned());
         }
     }
+}
+
+/// 명시적 커서 선언 하나.
+struct CursorDeclaration<'a> {
+    /// 커서 매개변수 이름. 질의 안에서 컬럼이 아니라 스칼라다.
+    parameters: Vec<String>,
+    query: CursorQuery<'a>,
+}
+
+/// 커서 선언이 여는 질의.
+enum CursorQuery<'a> {
+    Text(&'a str),
+    /// 선언은 질의를 요구하지만 정적 질의로 읽을 수 없다(준비된 문장 이름, 잘린 텍스트).
+    Unreadable,
+    /// 질의가 없는 선언이다 — 패키지 스펙의 `CURSOR c RETURN t%ROWTYPE`, `FOR`에서 끊은 T-SQL 조각.
+    Absent,
+}
+
+/// `CURSOR c [(p)] [RETURN t] IS <질의>`(PL/SQL)와 `c [NO SCROLL] CURSOR [(p)] FOR|IS <질의>`
+/// (PL/pgSQL·T-SQL·MySQL·Db2)를 읽는다. 커서 선언이 아니면 `None`이다.
+///
+/// 커서 질의가 읽는 테이블은 `FOR r IN c LOOP`에 다시 나오지 않는다. 선언에서 꺼내지 않으면 그 읽기가
+/// 소리 없이 빠진 채 완전 분석이 된다. 질의의 `=`가 기본값으로 오인되지 않게 기본값보다 먼저 본다.
+fn cursor_declaration(chunk: &str) -> Option<CursorDeclaration<'_>> {
+    let text = skip_ws_comments(chunk);
+    let (first, length) = head_word(text);
+    let after_first = skip_ws_comments(&text[length..]);
+    let plsql = first.eq_ignore_ascii_case("CURSOR");
+    let tail = if plsql {
+        // 이름 뒤로 옮긴다. `cursor CURSOR FOR …`처럼 이름이 cursor인 선언은 아래 갈래와 같다.
+        let (name, name_length) = head_word(after_first);
+        if name_length == 0 {
+            return None;
+        }
+        if name.eq_ignore_ascii_case("CURSOR") {
+            after_first
+        } else {
+            &after_first[name_length..]
+        }
+    } else {
+        if length == 0 {
+            return None;
+        }
+        let mut words = after_first;
+        for option in ["INSENSITIVE", "ASENSITIVE", "NO", "SCROLL"] {
+            if starts_with_keyword(words, option) {
+                words = skip_ws_comments(&words[option.len()..]);
+            }
+        }
+        if !starts_with_keyword(words, "CURSOR") {
+            return None;
+        }
+        &words["CURSOR".len()..]
+    };
+    let mut tail = skip_ws_comments(tail);
+    let mut parameters = Vec::new();
+    if tail.starts_with('(') {
+        if let Some(end) = find_parameter_list_end(tail) {
+            parameters = split_top_level_commas(&tail[1..end - 1])
+                .into_iter()
+                .filter_map(variable_name)
+                .map(normalize_variable_name)
+                .collect();
+            tail = &tail[end..];
+        }
+    }
+    let query = match find_first_top_level(tail, &["IS", "FOR"], true) {
+        Some((position, keyword)) => {
+            let query = skip_ws_comments(&tail[position + keyword.len()..]).trim_end();
+            if is_query_text(query) {
+                CursorQuery::Text(query)
+            } else if query.is_empty() && keyword == "FOR" {
+                CursorQuery::Absent
+            } else {
+                CursorQuery::Unreadable
+            }
+        }
+        None if plsql => CursorQuery::Absent,
+        None => CursorQuery::Unreadable,
+    };
+    Some(CursorDeclaration { parameters, query })
 }
 
 /// `f(a)`·`pkg.f(a)` 꼴의 bare 호출을 `CALL f(a)`로 재작성한다 —
@@ -4479,6 +4928,25 @@ struct CollectRules {
     /// 문서가 증명하는 별칭의 대소문자 규칙 — 다중 테이블 DELETE의 대상이 별칭과 대소문자만 다를 때
     /// 그 별칭으로 풀어도 되는가(`delete_target_names`).
     alias_case: cte_target::NameCase,
+    /// SQL Server 몸체 — `FROM t (NOLOCK)`은 함수 호출이 아니라 테이블 힌트다.
+    mssql: bool,
+    /// 인용하지 않은 이름의 접기. PostgreSQL 전용 구문(`search_path` 변경)도 이 규칙으로 가른다.
+    folding: identifiers::Folding,
+}
+
+impl CollectRules {
+    /// 방언만으로 정해지는 판정이다. trigger 전용 판정은 호출자가 켠다.
+    fn new(dialect: &dyn Dialect, names: NameRules) -> Self {
+        Self {
+            sqlserver_trigger: false,
+            sqlite_trigger: false,
+            sqlite: dialect.is::<SQLiteDialect>(),
+            mysql: dialect.is::<MySqlDialect>(),
+            alias_case: names.alias_case,
+            mssql: dialect.is::<MsSqlDialect>(),
+            folding: names.folding,
+        }
+    }
 }
 
 /// 앞에 WITH가 붙은 DML에서 그 WITH의 CTE와 이름이 같은 한정자 없는 쓰기 대상이다.
@@ -4572,9 +5040,13 @@ fn settle_cte_writes(parsed: &mut ParsedTrigger, context: cte_target::Context<'_
 /// 꺼내 같은 규칙으로 모은다. 컬럼 DML에는 안쪽 문장이 없으므로 처음 나온 순서가
 /// 참조로 훑던 때와 같다.
 fn collect_trigger_stmt(stmt: Statement, parsed: &mut ParsedTrigger, rules: CollectRules) {
+    // 이 문장 앞에서 search_path가 바뀌었으면 한 부분 이름의 컬럼도 확정하지 않는다.
+    let settled = !parsed.path_changed || !names_unqualified_relation(&stmt);
     collect_trigger_facts(&stmt, parsed, rules);
     if retains_for_column_analysis(&stmt) {
-        parsed.retain_dml_statement(stmt);
+        if settled {
+            parsed.retain_dml_statement(stmt);
+        }
         return;
     }
     for nested in into_nested_statements(stmt) {
@@ -4584,33 +5056,31 @@ fn collect_trigger_stmt(stmt: Statement, parsed: &mut ParsedTrigger, rules: Coll
 
 /// 문장 하나의 관계·식·호출 참조를 모은다. 안쪽 문장은 호출자가 따로 넘긴다.
 fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: CollectRules) {
-    if let Statement::CreateTable(create) = stmt {
-        let local = create.temporary
-            || create
-                .name
-                .0
-                .last()
-                .and_then(|part| part.as_ident())
-                .is_some_and(|ident| ident.value.starts_with('#'));
-        if local {
-            if let Some(target) = relation_name_parts(&create.name) {
+    // 임시 relation은 만든 문장 뒤에서만 같은 이름의 실제 테이블을 가린다. 만드는 문장의 원천
+    // (`CREATE TEMP TABLE t AS SELECT … FROM t`)은 아직 실제 테이블이므로 끝에서 등록한다.
+    let declared = local_declaration(stmt);
+    let own_target = declared.and_then(relation_name_parts);
+    if matches!(
+        stmt,
+        Statement::If(_) | Statement::While(_) | Statement::Case(_)
+    ) {
+        // 블록의 참조는 부모 문장에서 한꺼번에 모이므로 안쪽 선언을 먼저 등록하고, 순서와 실행 여부를
+        // 모른다고 표시한다.
+        let _ = visit_statements(stmt, |nested| {
+            if let Some(target) = local_declaration(nested).and_then(relation_name_parts) {
                 parsed.local_relations.insert(target);
+                parsed.conditional_locals = true;
             }
-        }
+            ControlFlow::<()>::Continue(())
+        });
     }
-    if let Some(into) = select_into(stmt) {
-        let local = into.temporary
-            || into
-                .name
-                .0
-                .last()
-                .and_then(|part| part.as_ident())
-                .is_some_and(|ident| ident.value.starts_with('#'));
-        if local {
-            if let Some(target) = relation_name_parts(&into.name) {
-                parsed.local_relations.insert(target);
-            }
-        }
+    if let Some(kind) = ddl::unmodeled(stmt) {
+        parsed.partial = true;
+        parsed.diagnostics.push(schemagraph_core::Diagnostic::new(
+            "SG_DDL_UNMODELED",
+            format!("{kind} changes the schema but its target is not recorded as a dependency"),
+            None,
+        ));
     }
     if matches!(
         stmt,
@@ -4648,7 +5118,7 @@ fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: Co
         parsed.partial = true;
     }
     for write in cte_writes {
-        if !parsed.cte_writes.contains(&write) {
+        if !parsed.unsettles(&write.target) && !parsed.cte_writes.contains(&write) {
             parsed.cte_writes.push(write);
         }
     }
@@ -4658,16 +5128,19 @@ fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: Co
             parsed.qualified_writes.push(target.clone());
         }
     }
-    for t in &write_targets {
-        if parsed.local_relations.contains(t) {
-            continue;
-        }
-        if !parsed.writes.contains(t) {
-            parsed.writes.push(t.clone());
+    for target in write_targets {
+        if own_target.as_ref() != Some(&target) {
+            parsed.record_relation(EdgeKind::Writes, target);
         }
     }
-    body_relations::collect_reads(stmt, parsed, rules);
+    body_relations::collect_reads(stmt, parsed, rules, declared);
+    let mut changes_path = sets_search_path(stmt, rules);
     let _ = visit_expressions(stmt, |e| {
+        if let Some(used) = sequences::sequence_use(rules.folding, e) {
+            parsed.record_sequence(used);
+            return ControlFlow::<()>::Continue(());
+        }
+        changes_path |= sets_search_path_by_function(e, rules);
         match e {
             Expr::CompoundIdentifier(parts) => {
                 if parts.len() == 2 {
@@ -4703,18 +5176,8 @@ fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: Co
                 if rules.sqlite_trigger && sqlite::raise_action(f).is_some() {
                     return ControlFlow::<()>::Continue(());
                 }
-                let t = object_name_parts(&f.name);
-                let quoted_name = f
-                    .name
-                    .0
-                    .last()
-                    .and_then(|part| part.as_ident())
-                    .is_some_and(|ident| ident.quote_style.is_some());
-                if !t.1.is_empty()
-                    && (quoted_name || !is_builtin_function(&t.1))
-                    && !parsed.calls.contains(&t)
-                {
-                    parsed.calls.push(t);
+                if let Some(target) = user_routine_call(&f.name) {
+                    parsed.record_call(target);
                 }
             }
             _ => {}
@@ -4723,11 +5186,106 @@ fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: Co
     });
     // CALL proc(...) 문장 — sqlparser가 파싱하는 방언이면 여기 잡힌다.
     if let Statement::Call(call) = stmt {
-        let t = object_name_parts(&call.name);
-        if !t.1.is_empty() && !parsed.calls.contains(&t) {
-            parsed.calls.push(t);
-        }
+        parsed.record_call(object_name_parts(&call.name));
     }
+    parsed.local_relations.extend(own_target);
+    parsed.path_changed |= changes_path;
+}
+
+/// 문장이 만드는 임시 relation의 이름 — `CREATE TEMP TABLE`·`CREATE TABLE #t`·`SELECT … INTO #t`.
+fn local_declaration(stmt: &Statement) -> Option<&ObjectName> {
+    let (name, temporary) = match stmt {
+        Statement::CreateTable(create) => (&create.name, create.temporary),
+        _ => {
+            let into = select_into(stmt)?;
+            (&into.name, into.temporary)
+        }
+    };
+    (temporary || ddl::is_hash_temporary(name)).then_some(name)
+}
+
+/// 내장 함수가 아닌 함수 이름이면 호출 대상이다. 인용 이름은 내장 함수 목록으로 거르지 않는다.
+fn user_routine_call(name: &ObjectName) -> Option<(Option<String>, String)> {
+    let target = object_name_parts(name);
+    let quoted = name
+        .0
+        .last()
+        .and_then(|part| part.as_ident())
+        .is_some_and(|ident| ident.quote_style.is_some());
+    (!target.1.is_empty() && (quoted || !is_builtin_function(&target.1))).then_some(target)
+}
+
+/// FROM 절의 테이블 함수 호출이면 그 이름이다.
+///
+/// `FROM f(1)`·`LATERAL f(x)`·`CROSS APPLY dbo.fn(x)`는 관계가 아니라 routine을 부른다. T-SQL의 옛
+/// 테이블 힌트 `FROM t (NOLOCK)`도 같은 AST라 인자가 모두 힌트 이름이면 테이블로 본다.
+fn table_function_name(factor: &TableFactor, mssql: bool) -> Option<&ObjectName> {
+    match factor {
+        TableFactor::Table {
+            name,
+            args: Some(arguments),
+            ..
+        } if !(mssql && is_table_hint_list(&arguments.args)) => Some(name),
+        TableFactor::Function { name, .. } => Some(name),
+        _ => None,
+    }
+}
+
+/// T-SQL 테이블 힌트만 담은 인자 목록인가.
+fn is_table_hint_list(arguments: &[sqlparser::ast::FunctionArg]) -> bool {
+    use sqlparser::ast::{FunctionArg, FunctionArgExpr};
+    !arguments.is_empty()
+        && arguments.iter().all(|argument| {
+            matches!(argument, FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(hint)))
+            if matches!(
+                hint.value.to_ascii_uppercase().as_str(),
+                "NOLOCK" | "READUNCOMMITTED" | "READCOMMITTED" | "READCOMMITTEDLOCK"
+                    | "REPEATABLEREAD" | "SERIALIZABLE" | "HOLDLOCK" | "ROWLOCK" | "PAGLOCK"
+                    | "TABLOCK" | "TABLOCKX" | "UPDLOCK" | "XLOCK" | "READPAST" | "NOWAIT"
+                    | "NOEXPAND" | "SNAPSHOT"
+            ))
+        })
+}
+
+/// 한 부분 이름의 관계를 하나라도 가리키는 문장인가.
+fn names_unqualified_relation(stmt: &Statement) -> bool {
+    let copied = [copy_from_table(stmt), copy_to_table(stmt)];
+    copied.into_iter().flatten().any(|name| name.0.len() == 1)
+        || sqlparser::ast::visit_relations(stmt, |name| {
+            if name.0.len() == 1 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+}
+
+/// PostgreSQL `SET [LOCAL|SESSION] search_path …` 문장인가.
+fn sets_search_path(stmt: &Statement, rules: CollectRules) -> bool {
+    use sqlparser::ast::Set;
+    let is_path = |variable: &ObjectName| {
+        single_ident(variable).is_some_and(|name| name.eq_ignore_ascii_case("search_path"))
+    };
+    rules.folding == identifiers::Folding::AsciiLower
+        && match stmt {
+            Statement::Set(Set::SingleAssignment { variable, .. }) => is_path(variable),
+            Statement::Set(Set::MultipleAssignments { assignments }) => assignments
+                .iter()
+                .any(|assignment| is_path(&assignment.name)),
+            _ => false,
+        }
+}
+
+/// `set_config('search_path', …)` 호출인가. 설정 이름이 리터럴이 아니면 경로일 수 있다고 본다.
+fn sets_search_path_by_function(expr: &Expr, rules: CollectRules) -> bool {
+    let Expr::Function(function) = expr else {
+        return false;
+    };
+    rules.folding == identifiers::Folding::AsciiLower
+        && object_name_parts(&function.name).1 == "set_config"
+        && sequences::literal_argument(&function.args)
+            .is_none_or(|setting| setting.trim().eq_ignore_ascii_case("search_path"))
 }
 
 /// 절차형 블록(IF/WHILE/CASE) 안의 문장을 nested_statements와 같은 순서로 옮겨 꺼낸다.
@@ -4783,6 +5341,9 @@ fn retains_for_column_analysis(stmt: &Statement) -> bool {
     is_column_dml_statement(stmt)
         || matches!(stmt, Statement::Query(query)
             if query.with.is_some() && query_dml_statement(query).is_some())
+        // 질의 없는 임시 테이블도 같은 이름의 실제 테이블을 가리므로 컬럼 분석이 순서를 알아야 한다.
+        || matches!(stmt, Statement::CreateTable(create) if create.query.is_none())
+            && local_declaration(stmt).is_some()
 }
 
 /// `WITH … INSERT|UPDATE|DELETE …`의 DML 문장이다.
@@ -4950,7 +5511,10 @@ fn write_targets_shallow(stmt: &Statement, rules: CollectRules) -> Vec<(Option<S
             .into_iter()
             .filter_map(relation_name_parts)
             .collect(),
-        _ => vec![],
+        _ => ddl::written_relations(stmt)
+            .into_iter()
+            .filter_map(relation_name_parts)
+            .collect(),
     }
 }
 
@@ -5288,7 +5852,7 @@ fn qualified_write_targets(stmt: &Statement, rules: CollectRules) -> Vec<ObjectN
         Statement::Truncate { table_names, .. } => {
             names.extend(table_names.iter().map(|target| target.name.clone()))
         }
-        _ => {}
+        _ => names.extend(ddl::written_relations(stmt).into_iter().cloned()),
     }
     names
         .into_iter()
@@ -5655,6 +6219,59 @@ fn vertex_hit(g: &Graph, id: &VertexId, lookup: Lookup<'_>) -> Option<VertexId> 
     }
 }
 
+/// 몸체가 적은 이름 하나를 카탈로그에서 찾는 방식이다.
+///
+/// Oracle·Db2 이름은 AST에서 이미 대문자로 접혔다. 접은 뒤에도 소문자가 남은 이름은 인용한 이름이라
+/// 철자가 같은 객체만 가리킨다 — 대소문자를 다시 무시하면 `"orders"`가 다른 테이블 `ORDERS`에 붙는다.
+fn reference_lookup<'a>(
+    catalog: &'a scope::CatalogIndex<'_>,
+    ci: bool,
+    schema: Option<&str>,
+    name: &str,
+) -> Lookup<'a> {
+    let folding = identifiers::Folding::for_dialect(catalog.dialect());
+    let folded = |value: &str| folding.fold(value) == value;
+    let exact_only =
+        folding == identifiers::Folding::Upper && !(folded(name) && schema.is_none_or(folded));
+    catalog.lookup(ci && !exact_only)
+}
+
+/// 관계로 읽거나 쓸 수 있는 정점만 찾는다.
+///
+/// 인자 없는 함수 `s.t()`와 타입의 정점 id도 `s.t`다. 종류를 보지 않으면 함수가 뒤 스키마의 테이블을
+/// 가리고, 함수 정점에 `writes`가 걸린다.
+fn relation_hit(g: &Graph, id: &VertexId, lookup: Lookup<'_>) -> Option<VertexId> {
+    let relation = |id: &VertexId| g.vertex(id).is_some_and(|vertex| is_relation(vertex.kind));
+    if relation(id) {
+        return Some(id.clone());
+    }
+    if !lookup.ci {
+        return None;
+    }
+    let mut hits = lookup
+        .index
+        .folded_ids(g)
+        .get(&fold_case(id.as_str()))?
+        .iter()
+        .filter(|candidate| relation(candidate));
+    match (hits.next(), hits.next()) {
+        (Some(only), None) => Some(only.clone()),
+        _ => None,
+    }
+}
+
+/// FROM·DML 대상이 될 수 있는 정점 종류인가. 시퀀스도 `SELECT last_value FROM q`로 읽는다.
+fn is_relation(kind: VertexKind) -> bool {
+    matches!(
+        kind,
+        VertexKind::Table
+            | VertexKind::View
+            | VertexKind::MaterializedView
+            | VertexKind::Synonym
+            | VertexKind::Sequence
+    )
+}
+
 /// 대소문자 구분이 collation에 달린 방언(SQL Server)에서 정확히 일치하는 관계가 없을 때,
 /// 대소문자만 다른 카탈로그 관계를 찾아 누락 이유로 덧붙일 문구를 만든다.
 ///
@@ -5748,7 +6365,7 @@ fn apply_trigger(
         ci,
         body_hash,
         sqlserver_trigger,
-        ..
+        search_path,
     } = context;
     if g.vertex(trigger_id).is_none() {
         notes.push(format!(
@@ -5759,7 +6376,7 @@ fn apply_trigger(
     note_ignored_relations(trigger_id, &parsed.ignored_relations, notes);
     let namespace = Namespace {
         schema,
-        search_path: None,
+        search_path,
     };
     apply_dml_edges(g, catalog, namespace, trigger_id, parsed, notes, ci);
     let transition = if sqlserver_trigger {
@@ -5778,14 +6395,10 @@ fn apply_trigger(
         scope::DmlApplyOptions {
             body_hash: &body_hash,
             transition,
-            allow_local_temps: !parsed
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == "SG_DML_CONTROL_FLOW")
-                && parsed.temp_state_safe,
+            allow_local_temps: parsed.locals_are_certain(),
             locations_trusted: parsed.locations_trusted,
             scalar_symbols: &parsed.scalar_symbols,
-            search_path: None,
+            search_path,
         },
         &mut parsed.diagnostics,
     );
@@ -5798,7 +6411,7 @@ fn apply_trigger(
             notes,
             diagnostics: &mut parsed.diagnostics,
         },
-        catalog.lookup(ci),
+        (catalog, ci),
     );
     // NEW.x / OLD.x는 발사 테이블의 컬럼을 읽는다는 뜻이다. 컬럼이 id 충돌로
     // `@column`으로 분리됐을 수 있어 kind-aware 해석자를 쓴다.
@@ -5876,11 +6489,7 @@ fn apply_routine(
         scope::DmlApplyOptions {
             body_hash: &body_hash,
             transition: None,
-            allow_local_temps: !parsed
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == "SG_DML_CONTROL_FLOW")
-                && parsed.temp_state_safe,
+            allow_local_temps: parsed.locals_are_certain(),
             locations_trusted: parsed.locations_trusted,
             scalar_symbols: &parsed.scalar_symbols,
             search_path,
@@ -5899,7 +6508,7 @@ fn apply_routine(
             notes,
             diagnostics: &mut parsed.diagnostics,
         },
-        catalog.lookup(ci),
+        (catalog, ci),
     );
     parsed.partial
 }
@@ -5944,29 +6553,27 @@ fn apply_dml_edges(
     ci: bool,
 ) {
     settle_cte_writes(parsed, catalog.cte_context());
+    apply_shadowed_relations(g, catalog, namespace, from, parsed, ci);
+    note_unsettled_names(g, catalog, from, parsed, notes);
+    apply_sequence_edges(g, catalog, namespace, from, parsed, notes, ci);
     for (kind, targets) in [
         (EdgeKind::Writes, &parsed.writes),
         (EdgeKind::Reads, &parsed.reads),
     ] {
         for (ref_schema, table) in targets {
-            if parsed
-                .local_relations
-                .contains(&(ref_schema.clone(), table.clone()))
-            {
-                continue;
-            }
+            let lookup = reference_lookup(catalog, ci, ref_schema.as_deref(), table);
             let target_schema = match ref_schema {
                 Some(schema) => schema.clone(),
                 // 경로에 수집한 스키마가 없으면 SearchPath::notes가 한 번에 알린다.
                 None => match namespace.relation_schema(table, |schema| {
-                    vertex_hit(g, &VertexId::object(schema, table), catalog.lookup(ci)).is_some()
+                    relation_hit(g, &VertexId::object(schema, table), lookup).is_some()
                 }) {
                     Some(schema) => schema,
                     None => continue,
                 },
             };
             let target_id = VertexId::object(&target_schema, table);
-            let Some(target) = vertex_hit(g, &target_id, catalog.lookup(ci)) else {
+            let Some(target) = relation_hit(g, &target_id, lookup) else {
                 let hint = case_only_hint(g, catalog.dialect(), &target_id, catalog.lookup(ci))
                     .map(|hint| format!("; {hint}"))
                     .unwrap_or_default();
@@ -6006,7 +6613,8 @@ fn apply_dml_edges(
                 }
             };
             let target_id = VertexId::object(&target_schema, &table);
-            let Some(target) = vertex_hit(g, &target_id, catalog.lookup(ci)) else {
+            let lookup = reference_lookup(catalog, ci, Some(&target_schema), &table);
+            let Some(target) = relation_hit(g, &target_id, lookup) else {
                 notes.push(format!(
                     "{from} references {target_schema}.{table}, which is missing from the catalog"
                 ));
@@ -6022,6 +6630,131 @@ fn apply_dml_edges(
                 }],
             });
         }
+    }
+}
+
+/// 임시 relation이 가린 참조를 다룬다. 선언이 앞서 실행됐다고 확정하면 실제 테이블과 무관하다.
+///
+/// 선언이 갈래 안이거나 임시 relation이 지워졌을 수 있으면 같은 이름의 실제 테이블도 대상일 수 있다.
+/// 그 간선을 빼면 실제 쓰기를 잃으므로, 남기고 부분 분석으로 표시한다.
+fn apply_shadowed_relations(
+    g: &mut Graph,
+    catalog: &scope::CatalogIndex<'_>,
+    namespace: Namespace<'_>,
+    from: &VertexId,
+    parsed: &mut ParsedTrigger,
+    ci: bool,
+) {
+    if parsed.locals_are_certain() {
+        return;
+    }
+    let mut kept = BTreeSet::new();
+    for (kind, (ref_schema, table)) in &parsed.shadowed {
+        let lookup = reference_lookup(catalog, ci, ref_schema.as_deref(), table);
+        let holds =
+            |schema: &str| relation_hit(g, &VertexId::object(schema, table), lookup).is_some();
+        let Some(schema) = ref_schema
+            .clone()
+            .or_else(|| namespace.relation_schema(table, holds))
+        else {
+            continue;
+        };
+        let Some(target) = relation_hit(g, &VertexId::object(&schema, table), lookup) else {
+            continue;
+        };
+        kept.insert(target.clone());
+        g.add_edge(body_edge(from, target, *kind));
+    }
+    for target in kept {
+        parsed.partial = true;
+        parsed.diagnostics.push(schemagraph_core::Diagnostic::new(
+            "SG_DML_TEMP_STATE",
+            format!("a temporary relation may hide {target} here, but its creation is conditional or its state is unknown; the edge to the catalog relation is kept"),
+            None,
+        ));
+    }
+}
+
+/// 몸체가 `search_path`를 바꾼 뒤의 이름은 잇지 않고, 가리킬 수 있는 정점을 후보로 알린다.
+fn note_unsettled_names(
+    g: &Graph,
+    catalog: &scope::CatalogIndex<'_>,
+    from: &VertexId,
+    parsed: &mut ParsedTrigger,
+    notes: &mut Vec<String>,
+) {
+    for name in &parsed.unsettled_names {
+        let mut candidates = Vec::new();
+        for schema in catalog.schema_names() {
+            let id = VertexId::object(schema, name);
+            candidates.extend(relation_hit(g, &id, catalog.lookup(false)));
+            match resolve_routine(g, schema, name, catalog.lookup(false)) {
+                RoutineHit::One(routine) => candidates.push(routine),
+                RoutineHit::Ambiguous(routines) => candidates.extend(routines),
+                RoutineHit::None => {}
+            }
+        }
+        let message = format!(
+            "{from} references {name} after the body changes search_path; its schema is unknown and no edge was recorded"
+        );
+        parsed.partial = true;
+        parsed.diagnostics.push(
+            schemagraph_core::Diagnostic::new("SG_SEARCH_PATH_CHANGED", message.clone(), None)
+                .with_candidates(candidates),
+        );
+        notes.push(message);
+    }
+}
+
+/// 이름이 확정된 시퀀스 사용을 `uses-sequence` 간선으로 만든다.
+fn apply_sequence_edges(
+    g: &mut Graph,
+    catalog: &scope::CatalogIndex<'_>,
+    namespace: Namespace<'_>,
+    from: &VertexId,
+    parsed: &ParsedTrigger,
+    notes: &mut Vec<String>,
+    ci: bool,
+) {
+    for (ref_schema, name) in &parsed.sequences {
+        let lookup = reference_lookup(catalog, ci, ref_schema.as_deref(), name);
+        let hit = |schema: &str| resolve_sequence(g, schema, name, lookup);
+        let Some(schema) = ref_schema
+            .clone()
+            .or_else(|| namespace.relation_schema(name, |schema| hit(schema).is_some()))
+        else {
+            continue;
+        };
+        match hit(&schema) {
+            Some(target) => g.add_edge(body_edge(from, target, EdgeKind::UsesSequence)),
+            None => notes.push(format!(
+                "{from} uses sequence {schema}.{name}, which is missing from the catalog"
+            )),
+        }
+    }
+    if parsed.dynamic_sequences > 0 {
+        notes.push(format!(
+            "{from} uses {} sequence reference(s) whose name is decided at run time",
+            parsed.dynamic_sequences
+        ));
+    }
+}
+
+/// 스키마 안의 시퀀스 정점. 같은 이름의 테이블이 있으면 `@sequence`로 갈라진 id를 찾는다.
+fn resolve_sequence(g: &Graph, schema: &str, name: &str, lookup: Lookup<'_>) -> Option<VertexId> {
+    resolve_object(g, schema, name, VertexKind::Sequence, "sequence", lookup)
+}
+
+/// 몸체 해석이 근거인 간선 하나.
+fn body_edge(from: &VertexId, to: VertexId, kind: EdgeKind) -> Edge {
+    Edge {
+        from: from.clone(),
+        kind,
+        evidence: vec![Evidence {
+            layer: EvidenceLayer::BodyParse,
+            detail: format!("{from} {kind:?} {to}"),
+        }],
+        to,
     }
 }
 
@@ -6042,17 +6775,17 @@ fn apply_call_edges(
     from: &VertexId,
     calls: &[(Option<String>, String)],
     out: CallNotes<'_>,
-    lookup: Lookup<'_>,
+    (catalog, ci): (&scope::CatalogIndex<'_>, bool),
 ) {
     let CallNotes { notes, diagnostics } = out;
-    let lookup = lookup.for_routines();
     let schema = namespace.schema;
     for (ref_schema, name) in calls {
+        let lookup = reference_lookup(catalog, ci, ref_schema.as_deref(), name).for_routines();
         let (target, hit) = match (ref_schema, namespace.search_path) {
             // 선언된 search_path는 경로의 모든 수집 스키마에서 후보를 모은다. 수집한 스키마가
             // 없으면 SearchPath::notes가 한 번에 알린다.
             (None, Some(path)) => match path.routine_hit(g, name, lookup) {
-                Some(hit) => (format!("{name} in search_path {}", path.label()), hit),
+                Some(hit) => (path.routine_label(name), hit),
                 None => continue,
             },
             _ => {
@@ -8598,7 +9331,7 @@ mod tests {
     fn dml_문장_중복_확인은_해시가_같은_후보와만_비교한다() {
         let body = repeated_insert_body(2_000, &[7, 1_999]);
         work::take_compared_statements();
-        let parsed = parse_routine_body(&GenericDialect {}, &body, cte_target::NameCase::Unknown)
+        let parsed = parse_routine_body(&GenericDialect {}, &body, NameRules::default())
             .expect("INSERT만 있는 몸체");
         // 위치만 다른 사본은 합쳐지고 처음 나온 순서가 그대로 남는다.
         assert_eq!(parsed.dml_statements.len(), 2_000);
@@ -8655,7 +9388,7 @@ mod tests {
             .map(|row| format!("SELECT {row} FROM customers"))
             .collect();
         let body = format!("INSERT INTO orders (id) {}", rows.join(" UNION ALL "));
-        let parsed = parse_routine_body(&GenericDialect {}, &body, cte_target::NameCase::Unknown)
+        let parsed = parse_routine_body(&GenericDialect {}, &body, NameRules::default())
             .expect("INSERT SELECT");
         assert_eq!(parsed.dml_statements.len(), 1);
         assert_eq!(parsed.writes, [(None, "orders".to_owned())]);

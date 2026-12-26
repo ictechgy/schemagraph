@@ -12,8 +12,10 @@
 //! 이항 연산자는 문장 전체 합이 아니라 그런 경계로 끊긴 구간마다 세고, 괄호·CASE 안
 //! 피연산자의 사슬은 바깥 구간에 더해 가장 긴 경로를 잰다.
 
+use std::borrow::Cow;
+
 use sqlparser::ast::{Expr, Statement};
-use sqlparser::dialect::Dialect;
+use sqlparser::dialect::{Dialect, MySqlDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError, ParserOptions};
 use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, Word};
@@ -47,6 +49,21 @@ pub(crate) fn parse_sql(dialect: &dyn Dialect, sql: &str) -> Result<Vec<Statemen
     match prefix.unparsed {
         None => Ok(prefix.statements),
         Some(unparsed) => Err(unparsed.error),
+    }
+}
+
+/// sqlparser가 읽지 못하는 표기를 줄·글자 위치가 같은 텍스트로 바꾼다.
+///
+/// MySQL의 `--⇥주석`과 주석·이스케이프는 `mysql_text`가, 표준 `NEXT VALUE FOR`는 `sequences`가 바꾼다.
+fn prepare<'a>(dialect: &dyn Dialect, sql: &'a str) -> Cow<'a, str> {
+    let text = if dialect.is::<MySqlDialect>() {
+        crate::mysql_text::normalize(sql).text
+    } else {
+        Cow::Borrowed(sql)
+    };
+    match crate::sequences::rewrite_next_value(&text) {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(rewritten) => Cow::Owned(rewritten),
     }
 }
 
@@ -87,7 +104,8 @@ pub(crate) fn parse_sql_prefix(
 ) -> Result<StatementPrefix, ParserError> {
     // Parser::parse_sql(try_with_sql)과 같은 토큰화 옵션이다. 토큰을 한 번만 만들어
     // 세기와 파싱에 함께 쓴다.
-    let tokens = Tokenizer::new(dialect, sql)
+    let prepared = prepare(dialect, sql);
+    let tokens = Tokenizer::new(dialect, &prepared)
         .with_unescape(ParserOptions::new().unescape)
         .tokenize_with_location()?;
     check_chain_lengths(&tokens)?;
@@ -152,7 +170,8 @@ fn end_keyword_offset(sql: &str, location: Location) -> Option<usize> {
 
 /// DEFAULT를 문장으로 포장하지 않고 하나의 식으로만 읽는다. 뒤의 SQL은 허용하지 않는다.
 pub(crate) fn parse_expression(dialect: &dyn Dialect, sql: &str) -> Result<Expr, ParserError> {
-    let tokens = Tokenizer::new(dialect, sql)
+    let prepared = prepare(dialect, sql);
+    let tokens = Tokenizer::new(dialect, &prepared)
         .with_unescape(ParserOptions::new().unescape)
         .tokenize_with_location()?;
     check_chain_lengths(&tokens)?;

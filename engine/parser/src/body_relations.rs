@@ -4,62 +4,88 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    CopySource, Expr, ObjectName, ObjectNamePart, Query, Statement, Visit, VisitMut, Visitor,
-    VisitorMut,
+    CopySource, Expr, ObjectName, ObjectNamePart, Query, Statement, TableFactor, Visit, VisitMut,
+    Visitor, VisitorMut,
 };
 
+use schemagraph_core::EdgeKind;
+
+use super::identifiers::Folding;
 use super::{
     copy_to_table, is_rejected_delete, is_sqlserver_transition_relation, qualified_write_targets,
-    read_exclusions, relation_name_key, relation_name_parts, using_alias_references,
-    write_targets_shallow, CollectRules, ParsedTrigger,
+    read_exclusions, relation_name_key, relation_name_parts, table_function_name,
+    user_routine_call, using_alias_references, write_targets_shallow, CollectRules, ParsedTrigger,
 };
 
-/// 컬럼 해석과 같은 PostgreSQL 인용 규칙을 본문의 관계·호출 이름에도 적용한다.
-pub(super) fn normalize_postgres(statement: &mut Statement) {
-    struct Normalize;
+/// 컬럼 해석과 같은 인용 규칙을 본문의 관계·호출 이름에도 적용한다.
+///
+/// 접은 뒤에도 인용 여부는 남으므로 컬럼 해석이 다시 접어도 결과가 같다.
+pub(super) fn normalize_identifiers(statement: &mut Statement, folding: Folding) {
+    struct Normalize(Folding);
     impl Normalize {
-        fn name(name: &mut ObjectName) {
+        fn name(&self, name: &mut ObjectName) {
             for part in &mut name.0 {
                 if let ObjectNamePart::Identifier(ident) = part {
-                    ident.value = super::scope::name("postgres", ident);
+                    ident.value = self.0.ident(ident);
                 }
             }
         }
     }
     impl VisitorMut for Normalize {
         type Break = ();
+        fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+            // LATERAL 함수 이름은 관계 방문에서 빠진다.
+            if let TableFactor::Function { name, .. } = factor {
+                self.name(name);
+            }
+            ControlFlow::Continue(())
+        }
         fn pre_visit_relation(&mut self, name: &mut ObjectName) -> ControlFlow<()> {
-            Self::name(name);
+            self.name(name);
             ControlFlow::Continue(())
         }
         fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
             if let Some(with) = &mut query.with {
                 for cte in &mut with.cte_tables {
-                    cte.alias.name.value = super::scope::name("postgres", &cte.alias.name);
+                    cte.alias.name.value = self.0.ident(&cte.alias.name);
                 }
             }
             ControlFlow::Continue(())
         }
         fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
             if let Expr::Function(function) = expr {
-                Self::name(&mut function.name);
+                self.name(&mut function.name);
             }
             ControlFlow::Continue(())
         }
         fn pre_visit_statement(&mut self, statement: &mut Statement) -> ControlFlow<()> {
             match statement {
-                Statement::Call(call) => Self::name(&mut call.name),
+                Statement::Call(call) => self.name(&mut call.name),
+                // DROP·RENAME의 이름도 관계 방문에 없다.
+                Statement::Drop { names, .. } => {
+                    for name in names {
+                        self.name(name);
+                    }
+                }
+                Statement::RenameTable(renames) => {
+                    for rename in renames {
+                        self.name(&mut rename.old_name);
+                        self.name(&mut rename.new_name);
+                    }
+                }
                 // COPY의 테이블 이름은 관계 방문에서 빠져 따로 접는다.
                 Statement::Copy {
                     source: CopySource::Table { table_name, .. },
                     ..
-                } => Self::name(table_name),
+                } => self.name(table_name),
                 _ => {}
             }
             ControlFlow::Continue(())
         }
     }
-    let _ = VisitMut::visit(statement, &mut Normalize);
+    if folding != Folding::Preserve {
+        let _ = VisitMut::visit(statement, &mut Normalize(folding));
+    }
 }
 
 /// CTE 정의의 이전 별칭과 본문 별칭을 구분하고 쓰기 제외를 문장 스코프에만 적용한다.
@@ -67,6 +93,7 @@ pub(super) fn collect_reads(
     statement: &Statement,
     parsed: &mut ParsedTrigger,
     rules: CollectRules,
+    declared: Option<&ObjectName>,
 ) {
     struct Relations<'a> {
         parsed: &'a mut ParsedTrigger,
@@ -79,12 +106,19 @@ pub(super) fn collect_reads(
         /// 문장마다, MySQL이 거절해 실행되지 않는 DELETE 안인가(`is_rejected_delete`).
         rejected: Vec<bool>,
         qualified_writes: Vec<Vec<ObjectName>>,
+        /// 이 문장이 만드는 임시 relation의 이름 노드. 선언이지 읽기가 아니다.
+        declared: Option<*const ObjectName>,
+        /// 관계가 아니라 호출로 모은 테이블 함수의 이름 노드.
+        called: BTreeSet<*const ObjectName>,
     }
     impl Relations<'_> {
         /// CTE 이름의 비교 키다. SQLite는 CTE 이름도 다른 식별자처럼 ASCII 대소문자만
         /// 무시하므로 `WITH Recent … FROM recent`가 같은 이름의 실제 테이블이 아니라 CTE를 읽는다.
+        /// MySQL도 `lower_case_table_names`가 0이 아니면 두 이름을 모두 소문자로 바꿔 비교한다.
         fn cte_key(&self, name: &str) -> String {
-            if self.rules.sqlite {
+            if self.rules.sqlite
+                || self.rules.alias_case == super::cte_target::NameCase::Insensitive
+            {
                 name.to_ascii_lowercase()
             } else {
                 name.to_owned()
@@ -125,8 +159,9 @@ pub(super) fn collect_reads(
                 .remove(&(query as *const Query as usize))
                 .unwrap_or_else(|| self.ctes.last().cloned().unwrap_or_default());
             if let Some(with) = &query.with {
-                // RECURSIVE는 뒤 형제 CTE 참조도 허용한다. 비재귀는 이전 별칭만 보인다.
-                if with.recursive {
+                // RECURSIVE와 SQLite의 WITH는 뒤 형제 CTE 참조도 허용한다. 그 밖의 비재귀는 이전
+                // 별칭만 보인다.
+                if with.recursive || self.rules.sqlite {
                     let names: Vec<String> = with
                         .cte_tables
                         .iter()
@@ -148,8 +183,24 @@ pub(super) fn collect_reads(
             self.ctes.pop();
             ControlFlow::Continue(())
         }
-        fn pre_visit_relation(&mut self, name: &ObjectName) -> ControlFlow<()> {
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
             if self.rejected.last().copied().unwrap_or(false) {
+                return ControlFlow::Continue(());
+            }
+            if let Some(name) = table_function_name(factor, self.rules.mssql) {
+                self.called.insert(name as *const ObjectName);
+                if let Some(target) = user_routine_call(name) {
+                    self.parsed.record_call(target);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_relation(&mut self, name: &ObjectName) -> ControlFlow<()> {
+            let node = name as *const ObjectName;
+            if self.rejected.last().copied().unwrap_or(false)
+                || self.declared == Some(node)
+                || self.called.contains(&node)
+            {
                 return ControlFlow::Continue(());
             }
             if self
@@ -189,12 +240,10 @@ pub(super) fn collect_reads(
                 || cte
                 || excluded
                 || (self.rules.sqlserver_trigger && is_sqlserver_transition_relation(&target))
-                || self.parsed.local_relations.contains(&target)
-                || self.parsed.reads.contains(&target)
             {
                 return ControlFlow::Continue(());
             }
-            self.parsed.reads.push(target);
+            self.parsed.record_relation(EdgeKind::Reads, target);
             ControlFlow::Continue(())
         }
     }
@@ -209,6 +258,8 @@ pub(super) fn collect_reads(
             alias_references: Vec::new(),
             rejected: Vec::new(),
             qualified_writes: Vec::new(),
+            declared: declared.map(|name| name as *const ObjectName),
+            called: BTreeSet::new(),
         },
     );
 }

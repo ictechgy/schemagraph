@@ -144,6 +144,29 @@ impl<'a> CatalogIndex<'a> {
         self.dialect
     }
 
+    /// 문서에 있는 스키마 이름을 문서 순서로 돌려준다.
+    pub(crate) fn schema_names(&self) -> impl Iterator<Item = &'a str> {
+        let doc: &'a CatalogDocument = self.doc;
+        doc.schemas.iter().map(|schema| schema.name.as_str())
+    }
+
+    /// 관계로 읽을 수 있는 객체가 그 (스키마, 이름) 키에 있는가.
+    fn holds_relation(&self, schema: &str, table: &str) -> bool {
+        self.tables
+            .get(&(catalog_key(self.dialect, schema), table.to_owned()))
+            .is_some_and(|objects| objects.iter().any(|(_, object)| object.kind != "type"))
+    }
+
+    /// CTE 이름의 비교 키다. 객체 단위 수집(`body_relations`)과 같은 규칙이어야 한 몸체의 객체
+    /// 간선과 컬럼 간선이 같은 CTE를 본다.
+    fn cte_key(&self, normalized: &str) -> String {
+        if self.cte_name_case == super::cte_target::NameCase::Insensitive {
+            normalized.to_ascii_lowercase()
+        } else {
+            normalized.to_owned()
+        }
+    }
+
     /// 앞에 WITH가 붙은 DML의 CTE 이름 대상을 판정할 문서 쪽 사실이다.
     pub(crate) fn cte_context(&self) -> super::cte_target::Context<'_> {
         super::cte_target::Context::new(self.dialect, self.cte_name_case)
@@ -227,6 +250,8 @@ struct Binder<'a, 'd> {
     search_path: Option<&'a super::SearchPath>,
     reads: BTreeMap<VertexId, BTreeSet<(String, Option<SourceLocation>)>>,
     calls: BTreeMap<VertexId, BTreeSet<Option<SourceLocation>>>,
+    /// 시퀀스를 쓰는 식. 뷰 해석이 간선으로 바꾼다.
+    sequences: Vec<super::sequences::SequenceUse>,
     diagnostics: Vec<Diagnostic>,
     depth: usize,
     window_expansions: usize,
@@ -422,6 +447,9 @@ impl<'a> CatalogIndex<'a> {
         let Ok(statements) = parsed else {
             return self.conservative_context(graph, owner);
         };
+        if !statements.iter().all(footprint_covers) {
+            return self.conservative_context(graph, owner);
+        }
         self.scoped_context(graph, owner, &statements)
     }
 
@@ -471,6 +499,9 @@ impl<'a> CatalogIndex<'a> {
         // routine 호출의 한정 방식은 방언마다 다르다. 모든 스키마의 overload
         // 모양을 포함해 불완전한 호출 문맥으로 signature를 고정하지 않는다.
         footprint.push(format!("routines={}", index.overloads));
+        if uses_sequence(self.dialect, statements) {
+            footprint.push(format!("sequences={:?}", self.sequences()));
+        }
         footprint.sort();
         CacheContext {
             fingerprint: digest_items(&footprint),
@@ -532,6 +563,18 @@ impl<'a> CatalogIndex<'a> {
         found
     }
 
+    /// 문서의 모든 시퀀스 이름. 시퀀스 참조는 관계 방문에 나오지 않아 이름별로 좁히지 않는다.
+    fn sequences(&self) -> BTreeSet<(&str, &str)> {
+        let objects = self.doc.schemas.iter().flat_map(|schema| {
+            let name = schema.name.as_str();
+            schema.objects.iter().map(move |object| (name, object))
+        });
+        objects
+            .filter(|(_, object)| object.kind == "sequence")
+            .map(|(schema, object)| (schema, object.name.as_str()))
+            .collect()
+    }
+
     /// 몸체가 참조한 관계마다 후보 객체의 모양을, 후보가 없으면 그 사실을 담는다.
     fn relation_footprint(
         &self,
@@ -545,6 +588,16 @@ impl<'a> CatalogIndex<'a> {
                 footprint.push(format!("cross-database={}", parts.join(".")));
                 continue;
             };
+            // PostgreSQL 몸체의 한정하지 않은 이름은 search_path를 모르면 모든 수집 스키마에서
+            // 후보를 찾는다(`SearchPath::undeclared`). 다른 스키마에 같은 이름이 생기면 답이 바뀐다.
+            if parts.len() == 1 && matches!(self.dialect, "postgres" | "postgresql") {
+                for schema in self.doc.schemas.iter().filter(|s| s.name != ref_schema) {
+                    let elsewhere = self.relation_candidates(index, &schema.name, &ref_name);
+                    footprint.extend(elsewhere.into_iter().map(|(schema, object)| {
+                        format!("elsewhere={}.{}:{:?}", schema, object.name, object.kind)
+                    }));
+                }
+            }
             let candidates = self.relation_candidates(index, &ref_schema, &ref_name);
             if candidates.is_empty() {
                 footprint.push(format!("missing-object={ref_schema}.{ref_name}"));
@@ -645,6 +698,39 @@ fn wraps_definition_or_dynamic_sql(body: &str) -> bool {
     .any(|keyword| uppercase.contains(keyword))
 }
 
+/// 관계 방문만으로 소비하는 카탈로그 이름을 모두 얻을 수 있는 문장인가.
+///
+/// 정의문은 몸체를 문자열이나 따로 읽는 텍스트로 품고, 다른 문장은 대상 이름을 방문자에 알리지 않는다.
+/// 원문 머리(`CREATE OR ALTER …`, `CREATE /* c */ FUNCTION`, `CREATE DEFINER=…`)를 나열해 거르면
+/// 표기 하나만 빠져도 낡은 결과를 재사용하므로, 읽은 문장 종류로 허용할 것만 정한다.
+fn footprint_covers(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::Query(_)
+            | Statement::Insert(_)
+            | Statement::Update { .. }
+            | Statement::Delete(_)
+            | Statement::Merge { .. }
+            | Statement::Copy { .. }
+            | Statement::CreateView { .. }
+    )
+}
+
+/// 문장 어디에든 시퀀스를 쓰는 식이 있는가.
+fn uses_sequence(dialect: &str, statements: &[Statement]) -> bool {
+    let folding = super::identifiers::Folding::for_dialect(dialect);
+    statements.iter().any(|statement| {
+        sqlparser::ast::visit_expressions(statement, |expr| {
+            if super::sequences::sequence_use(folding, expr).is_some() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+    })
+}
+
 /// 몸체가 참조한 관계 이름을 Binder::parts와 같은 `name` 규칙으로 정규화한다.
 /// 같은 규칙이어야 footprint 후보가 Binder가 해석할 후보와 같아진다.
 fn relation_names(dialect: &str, statements: &[Statement]) -> BTreeSet<Vec<String>> {
@@ -655,6 +741,15 @@ fn relation_names(dialect: &str, statements: &[Statement]) -> BTreeSet<Vec<Strin
             relation_names.insert(parts.map(|ident| name(dialect, ident)).collect::<Vec<_>>());
             ControlFlow::<()>::Continue(())
         });
+        // COPY의 테이블 이름은 관계 방문에 나오지 않지만 대상 컬럼 목록이 결과를 정한다.
+        if let Statement::Copy {
+            source: sqlparser::ast::CopySource::Table { table_name, .. },
+            ..
+        } = statement
+        {
+            let parts = table_name.0.iter().filter_map(|part| part.as_ident());
+            relation_names.insert(parts.map(|ident| name(dialect, ident)).collect());
+        }
     }
     relation_names
 }
@@ -672,9 +767,10 @@ fn owns_catalog_object(kind: VertexKind) -> bool {
     )
 }
 
-/// 방언 비교 중 가장 느슨한 ASCII 대소문자 무시 비교의 키.
+/// 방언 비교 중 가장 느슨한 비교의 키. Oracle·Db2가 접는 ASCII 밖 글자까지 같은 규칙으로 접는다.
 fn folded_key(schema: &str, name: &str) -> (String, String) {
-    (schema.to_ascii_uppercase(), name.to_ascii_uppercase())
+    use super::identifiers::upper;
+    (upper(schema), upper(name))
 }
 
 /// 정렬된 항목을 0 구분자로 이어 해시한다 — 항목 경계가 섞이지 않게 한다.
@@ -708,14 +804,16 @@ impl std::fmt::Write for DigestWriter<'_> {
 
 fn schema_name_eq(dialect: &str, left: &str, right: &str) -> bool {
     if matches!(dialect, "oracle" | "db2") {
-        left.eq_ignore_ascii_case(right)
+        super::identifiers::upper(left) == super::identifiers::upper(right)
     } else {
         left == right
     }
 }
 
 fn name_eq(dialect: &str, left: &str, right: &str) -> bool {
-    if matches!(dialect, "sqlite" | "mysql" | "mariadb" | "oracle" | "db2") {
+    if matches!(dialect, "oracle" | "db2") {
+        super::identifiers::upper(left) == super::identifiers::upper(right)
+    } else if matches!(dialect, "sqlite" | "mysql" | "mariadb") {
         left.eq_ignore_ascii_case(right)
     } else {
         left == right
@@ -823,11 +921,7 @@ pub(super) fn name(dialect: &str, ident: &Ident) -> String {
     if ident.quote_style.is_some() {
         return ident.value.clone();
     }
-    match dialect {
-        "postgres" | "postgresql" => ident.value.to_lowercase(),
-        "oracle" | "db2" => ident.value.to_uppercase(),
-        _ => ident.value.clone(),
-    }
+    super::identifiers::Folding::for_dialect(dialect).fold(&ident.value)
 }
 
 /// SQL 식별자의 컬럼 위치를 해석한다. 인용 여부에 따른 PostgreSQL·Oracle의
@@ -1063,17 +1157,26 @@ impl Binder<'_, '_> {
         let Some(with) = with else {
             return ctes;
         };
-        for cte in &with.cte_tables {
-            let key = name(self.catalog.dialect, &cte.alias.name);
-            if with.recursive {
+        // 뒤 형제를 볼 수 있는 WITH에서 이름을 먼저 등록하지 않으면, 앞 CTE가 같은 이름의 실제
+        // 테이블을 읽은 것으로 확정된다. 아직 해석하지 않은 형제는 모르는 관계다.
+        if with.recursive || self.catalog.dialect == "sqlite" {
+            for cte in &with.cte_tables {
+                let key = self
+                    .catalog
+                    .cte_key(&name(self.catalog.dialect, &cte.alias.name));
                 ctes.insert(
-                    key.clone(),
+                    key,
                     Relation {
                         unknown: true,
                         ..Relation::default()
                     },
                 );
             }
+        }
+        for cte in &with.cte_tables {
+            let key = self
+                .catalog
+                .cte_key(&name(self.catalog.dialect, &cte.alias.name));
             let mut relation = self.query(&cte.query, &ctes, outer.clone());
             self.alias(&mut relation, &cte.alias);
             ctes.insert(key, relation);
@@ -1724,10 +1827,20 @@ impl Binder<'_, '_> {
                 alias,
                 args,
                 ..
-            } if args.is_none() => {
+            } if args.is_none()
+                || super::table_function_name(
+                    factor,
+                    matches!(self.catalog.dialect, "sqlserver" | "mssql"),
+                )
+                .is_none() =>
+            {
                 let parts = self.parts(table);
-                let mut result = if parts.len() == 1 && ctes.contains_key(&parts[0]) {
-                    ctes[&parts[0]].clone()
+                let cte = match parts.as_slice() {
+                    [name] => ctes.get(&self.catalog.cte_key(name)),
+                    _ => None,
+                };
+                let mut result = if let Some(cte) = cte {
+                    cte.clone()
                 } else if self.local_relations.contains_key(&parts) {
                     self.local_relations[&parts].clone()
                 } else {
@@ -1785,6 +1898,10 @@ impl Binder<'_, '_> {
                 result
             }
             _ => {
+                let mssql = matches!(self.catalog.dialect, "sqlserver" | "mssql");
+                if let Some(function) = super::table_function_name(factor, mssql) {
+                    self.call(function, location(factor));
+                }
                 self.note("SG_RELATION_UNSUPPORTED","table function, pivot, or other relation form is not supported for column resolution".into(),location(factor));
                 Relation {
                     unknown: true,
@@ -1797,15 +1914,12 @@ impl Binder<'_, '_> {
     fn table(&mut self, parts: &[String], source: Option<SourceLocation>) -> Relation {
         let default_schema = match (parts, self.search_path) {
             ([table], Some(path)) => {
-                let schema = path.relation_schema(table, |schema| {
-                    self.catalog
-                        .tables
-                        .contains_key(&(catalog_key(self.catalog.dialect, schema), table.clone()))
-                });
+                let schema = path
+                    .relation_schema(table, |schema| self.catalog.holds_relation(schema, table));
                 let Some(schema) = schema else {
                     self.note(
                         "SG_RELATION_UNRESOLVED",
-                        format!("relation '{table}' is not in a collected search_path schema"),
+                        format!("relation '{table}' has no single target on the search_path"),
                         source,
                     );
                     return Relation {
@@ -1835,8 +1949,12 @@ impl Binder<'_, '_> {
             .catalog
             .tables
             .get(&(schema.clone(), table.clone()))
-            .cloned()
-            .unwrap_or_default();
+            .into_iter()
+            .flatten()
+            // 타입은 관계가 아니다. 같은 이름의 테이블을 모호하게 만들지 않는다.
+            .filter(|(_, object)| object.kind != "type")
+            .copied()
+            .collect::<Vec<_>>();
         if matches.len() != 1 {
             let hint = if matches.is_empty() {
                 super::case_only_hint(
@@ -2120,6 +2238,7 @@ pub(crate) fn apply_dml_column_effects(
             search_path: options.search_path,
             reads: BTreeMap::new(),
             calls: BTreeMap::new(),
+            sequences: Vec::new(),
             diagnostics: Vec::new(),
             depth: 0,
             window_expansions: 0,
@@ -2152,11 +2271,9 @@ pub(crate) fn apply_dml_column_effects(
                 .pseudo_relations
                 .insert(procedural_symbol_key(name), relation.clone());
             let normalized = match dialect {
-                "oracle" | "db2" => name.to_uppercase(),
-                "postgres" | "postgresql" => name.to_lowercase(),
                 // SQLite 식별자는 ASCII 대소문자만 접는다(`catalog_key`와 같은 규칙).
                 "sqlite" => name.to_ascii_lowercase(),
-                _ => (*name).to_owned(),
+                _ => super::identifiers::Folding::for_dialect(dialect).fold(name),
             };
             analyzer
                 .binder
@@ -2255,6 +2372,8 @@ impl DmlAnalyzer<'_, '_> {
             Statement::CreateTable(create) => {
                 if let Some(query) = &create.query {
                     self.ctas(create, query);
+                } else if self.allow_local_temps {
+                    self.shadow_catalog_table(&create.name);
                 }
             }
             Statement::Query(query) => match super::query_dml_statement(query) {
@@ -2271,6 +2390,35 @@ impl DmlAnalyzer<'_, '_> {
                 ..
             } => self.copy_table(table_name, columns, *to),
             _ => {}
+        }
+    }
+
+    /// 질의 없이 만든 임시 테이블이 같은 이름의 카탈로그 테이블을 가리게 한다.
+    ///
+    /// 컬럼 정의는 추적하지 않으므로 모르는 관계로 둔다. 카탈로그에 없는 이름은 그대로 두어 미해석
+    /// 관계 진단을 바꾸지 않는다.
+    fn shadow_catalog_table(&mut self, name: &ObjectName) {
+        let parts = self.binder.parts(name);
+        let collides = match parts.as_slice() {
+            [table] => match self.binder.search_path {
+                Some(path) => path
+                    .collected()
+                    .any(|schema| self.binder.catalog.holds_relation(schema, table)),
+                None => self
+                    .binder
+                    .catalog
+                    .holds_relation(self.binder.schema, table),
+            },
+            _ => false,
+        };
+        if collides {
+            self.binder.local_relations.insert(
+                parts,
+                Relation {
+                    unknown: true,
+                    ..Relation::default()
+                },
+            );
         }
     }
 
@@ -3251,15 +3399,7 @@ impl DmlAnalyzer<'_, '_> {
 }
 
 fn name_for_dialect(dialect: &str, ident: &Ident) -> String {
-    if ident.quote_style.is_some() {
-        ident.value.clone()
-    } else if matches!(dialect, "oracle" | "db2") {
-        ident.value.to_uppercase()
-    } else if matches!(dialect, "postgres" | "postgresql") {
-        ident.value.to_lowercase()
-    } else {
-        ident.value.clone()
-    }
+    super::identifiers::Folding::for_dialect(dialect).ident(ident)
 }
 
 fn same_update_target(left: &TableFactor, right: &TableFactor) -> bool {
@@ -3375,6 +3515,14 @@ impl Visitor for ExprVisitor<'_, '_, '_, '_> {
                 self.binder.read(id.clone(), self.role, location(expr));
             }
             self.sources.extend(sources);
+            return ControlFlow::Continue(());
+        }
+        // 시퀀스 식은 함수 호출도 컬럼 읽기도 아니다. routine·trigger에서는 객체 단위 수집이 간선을 남긴다.
+        if let Some(used) = super::sequences::sequence_use(
+            super::identifiers::Folding::for_dialect(self.binder.catalog.dialect),
+            expr,
+        ) {
+            self.binder.sequences.push(used);
             return ControlFlow::Continue(());
         }
         if let Expr::Function(function) = expr {
@@ -3519,6 +3667,7 @@ pub(crate) fn enrich_view(
         search_path: None,
         reads: BTreeMap::new(),
         calls: BTreeMap::new(),
+        sequences: Vec::new(),
         diagnostics: Vec::new(),
         depth: 0,
         window_expansions: 0,
@@ -3572,9 +3721,60 @@ pub(crate) fn enrich_view(
             None,
         ),
     }
+    if dialect.is::<sqlparser::dialect::MySqlDialect>() {
+        for message in super::mysql_text::normalize(body).limitations() {
+            binder.note("SG_BODY_PARTIAL", message, None);
+        }
+    }
+    let used_sequences = std::mem::take(&mut binder.sequences);
+    let mut sequence_targets = BTreeSet::new();
+    for used in used_sequences {
+        match used {
+            super::sequences::SequenceUse::Named(qualifier, name) => {
+                let owner_schema = qualifier.as_deref().unwrap_or(schema);
+                let hit = super::resolve_sequence(
+                    binder.graph,
+                    owner_schema,
+                    &name,
+                    catalog.lookup(false),
+                );
+                match hit {
+                    Some(id) => {
+                        sequence_targets.insert(id);
+                    }
+                    None => binder.note(
+                        "SG_SEQUENCE_UNRESOLVED",
+                        format!("sequence '{owner_schema}.{name}' is missing from the catalog"),
+                        None,
+                    ),
+                }
+            }
+            super::sequences::SequenceUse::Dynamic => binder.note(
+                "SG_SEQUENCE_UNRESOLVED",
+                "a sequence name is decided at run time".into(),
+                None,
+            ),
+            super::sequences::SequenceUse::Session => {}
+        }
+    }
     let diagnostics = binder.diagnostics;
     let reads = binder.reads;
     let calls = binder.calls;
+    for target in sequence_targets {
+        graph.add_edge(super::body_edge(
+            owner,
+            target.clone(),
+            EdgeKind::UsesSequence,
+        ));
+        graph.add_origin(
+            (owner.clone(), target, EdgeKind::UsesSequence),
+            Origin {
+                body_hash: hash.clone(),
+                role: "sequence".into(),
+                location: None,
+            },
+        );
+    }
     for (to, locations) in calls {
         graph.add_edge(Edge {
             from: owner.clone(),

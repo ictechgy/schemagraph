@@ -970,6 +970,100 @@ mod tests {
         assert!(!context.trusted);
     }
 
+    /// 정의문 머리의 표기를 하나하나 거르지 않는다 — 빠진 표기는 낡은 결과를 재사용한다.
+    #[test]
+    fn definition_spellings_use_conservative_cache_context() {
+        for (dialect, body) in [
+            ("sqlserver", "CREATE OR ALTER PROCEDURE main.mutate AS BEGIN DELETE FROM audit END"),
+            ("mysql", "CREATE DEFINER=`root`@`%` PROCEDURE mutate() BEGIN DELETE FROM audit; END"),
+            ("postgres", "CREATE /* c */ FUNCTION mutate() RETURNS void AS $$ DELETE FROM audit $$ LANGUAGE sql"),
+            ("postgres", "CREATE CONSTRAINT TRIGGER g AFTER INSERT ON audit FOR EACH ROW EXECUTE FUNCTION mutate()"),
+            ("oracle", "CREATE OR REPLACE EDITIONABLE PROCEDURE mutate IS BEGIN DELETE FROM audit; END;"),
+            ("postgres", "DO $$ BEGIN DELETE FROM audit; END $$"),
+            ("postgres", "DROP TABLE audit"),
+        ] {
+            let doc: CatalogDocument = serde_json::from_value(serde_json::json!({
+                "version":1,"dialect":dialect,"reader":"test","limitations":[],
+                "schemas":[{"name":"main","objects":[],"routines":[
+                    {"name":"mutate","kind":"procedure","language":"sql","body":body}]}]
+            }))
+            .unwrap();
+            let owner = VertexId::routine("main", None, "mutate", None);
+            let graph = schemagraph_source::graph::document_to_graph(&doc);
+            let context = crate::scope::cache_context(&doc, &graph, &owner, body);
+            assert!(!context.trusted, "{dialect}: {body}");
+        }
+    }
+
+    /// 관계 방문에 나오지 않는 이름(COPY 대상·시퀀스)과 다른 스키마의 동명 테이블도 결과를 정한다.
+    /// 문서가 바뀐 뒤의 warm 실행은 언제나 cold 실행과 같아야 한다.
+    #[test]
+    fn warm_results_follow_copy_targets_sequences_and_other_schemas() {
+        let object = |name: &str, kind: &str, columns: &[&str]| {
+            serde_json::json!({
+                "name":name,"kind":kind,"constraints":[],"indexes":[],"triggers":[],
+                "columns":columns.iter().enumerate().map(|(i, column)| serde_json::json!({
+                    "name":column,"data_type":"integer","nullable":true,"ordinal":i + 1,"pk_position":0
+                })).collect::<Vec<_>>()
+            })
+        };
+        let document = |body: &str,
+                        own: Vec<serde_json::Value>,
+                        other: Vec<serde_json::Value>|
+         -> CatalogDocument {
+            serde_json::from_value(serde_json::json!({
+                "version":1,"dialect":"postgres","reader":"test","limitations":[],
+                "schemas":[
+                    {"name":"main","objects":own,"routines":[
+                        {"name":"mutate","kind":"procedure","language":"sql","body":body}]},
+                    {"name":"other","routines":[],"objects":other}
+                ]
+            }))
+            .unwrap()
+        };
+        let items = |columns: &[&str]| object("items", "table", columns);
+        for (body, before, after) in [
+            (
+                "COPY items FROM STDIN",
+                (vec![items(&["id"])], vec![]),
+                (vec![items(&["id", "extra"])], vec![]),
+            ),
+            (
+                "COPY items TO STDOUT",
+                (vec![items(&["id"])], vec![]),
+                (vec![items(&["id", "extra"])], vec![]),
+            ),
+            (
+                "INSERT INTO items(id) VALUES (nextval('main.q'))",
+                (vec![items(&["id"])], vec![]),
+                (vec![items(&["id"]), object("q", "sequence", &[])], vec![]),
+            ),
+            (
+                "DELETE FROM items",
+                (vec![items(&["id"])], vec![]),
+                (vec![items(&["id"])], vec![items(&["id"])]),
+            ),
+        ] {
+            let documents = [
+                document(body, before.0, before.1),
+                document(body, after.0, after.1),
+            ];
+            let mut cache = ScopedMemoryCache::default();
+            let mut outcomes = Vec::new();
+            for doc in &documents {
+                let mut cold = schemagraph_source::graph::document_to_graph(doc);
+                let cold_result = crate::enrich_from_document(&mut cold, doc);
+                let mut warm = schemagraph_source::graph::document_to_graph(doc);
+                let warm_result = crate::enrich_with_cache(&mut warm, doc, Some(&mut cache));
+                assert_eq!(warm_result, cold_result, "{body}");
+                assert_eq!(warm.edges(), cold.edges(), "{body}");
+                assert_eq!(warm.analysis(), cold.analysis(), "{body}");
+                outcomes.push(format!("{:?} {:?}", cold.edges(), cold.analysis()));
+            }
+            assert_ne!(outcomes[0], outcomes[1], "{body}");
+        }
+    }
+
     #[test]
     fn declared_search_path_uses_conservative_cache_context() {
         // 줄바꿈으로 갈린 CREATE·FUNCTION은 정의문 감싸기 검사에 걸리지 않는다. 경로의 다른
