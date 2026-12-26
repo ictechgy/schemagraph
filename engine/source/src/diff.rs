@@ -9,7 +9,7 @@ use schemagraph_core::VertexId;
 use serde::Serialize;
 
 use crate::document::{
-    CatalogDocument, ColumnDoc, ConstraintDoc, IndexDoc, RoutineDoc, TriggerDoc,
+    CatalogDocument, ColumnDoc, ConstraintDoc, IndexDoc, ObjectDoc, RoutineDoc, TriggerDoc,
 };
 
 /// document diff 보고. `kind`는 "document" — graph diff와 구분하는 태그다.
@@ -65,7 +65,7 @@ pub struct ObjectDelta {
 
 #[derive(Debug, Serialize)]
 pub struct IdKind {
-    /// schema.name — 정점 id와 같은 한정 형태다.
+    /// 그 객체가 있는 쪽 문서의 정점 id다(추가는 새 문서, 삭제는 이전 문서).
     pub id: String,
     pub kind: String,
 }
@@ -102,7 +102,12 @@ pub struct PairChange<T> {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectChange {
+    /// 새 문서에서의 정점 id.
     pub id: String,
+    /// 이전 문서에서의 정점 id. 이름이 같은 다른 객체가 생기거나 사라져 `S.Q@sequence`와 `S.Q`처럼 달라졌을
+    /// 때만 싣는다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<FieldChange>,
     #[serde(skip_serializing_if = "CollectionDelta::is_empty")]
@@ -130,6 +135,9 @@ pub struct RoutineDelta {
 pub struct RoutineChange {
     /// 새 문서에서의 graph routine id.
     pub id: String,
+    /// 이전 문서에서의 id. 달라졌을 때만 싣는다([`ObjectChange::old_id`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<FieldChange>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -153,36 +161,138 @@ fn collect<T: Clone>(
 }
 
 /// (이름, 종류)로 대응되는 컬렉션을 비교한다. 변경 항목에는 이름만 싣는다.
+///
+/// 식별자가 같은 항목이 여럿이면 하나로 덮지 않고 모두 짝지어 비교한다. 하나만 남기면 다른 항목의 변경이
+/// 0건으로 사라진다. 어느 것이 어느 것인지는 이름으로 알 수 없으므로 같은 정의끼리 먼저 짝짓는다.
 fn collect_keyed<T: Clone>(
     old: &[T],
     new: &[T],
     key: impl Fn(&T) -> (&str, &str),
     same: impl Fn(&T, &T) -> bool,
 ) -> CollectionDelta<T> {
-    let old_by: BTreeMap<(&str, &str), &T> = old.iter().map(|x| (key(x), x)).collect();
-    let new_by: BTreeMap<(&str, &str), &T> = new.iter().map(|x| (key(x), x)).collect();
+    let group = |items: &[T]| {
+        let mut groups: BTreeMap<(String, String), Vec<T>> = BTreeMap::new();
+        for item in items {
+            let (name, kind) = key(item);
+            groups
+                .entry((name.to_owned(), kind.to_owned()))
+                .or_default()
+                .push(item.clone());
+        }
+        groups
+    };
+    let mut old_by = group(old);
     let mut delta = CollectionDelta {
         added: Vec::new(),
         removed: Vec::new(),
         changed: Vec::new(),
     };
-    for (n, nv) in &new_by {
-        match old_by.get(n) {
-            Some(ov) if !same(ov, nv) => delta.changed.push(PairChange {
-                name: n.0.to_owned(),
-                old: (*ov).clone(),
-                new: (*nv).clone(),
-            }),
-            Some(_) => {}
-            None => delta.added.push((*nv).clone()),
-        }
+    for (identity, mut after) in group(new) {
+        let mut before = old_by.remove(&identity).unwrap_or_default();
+        after.retain(|item| match before.iter().position(|old| same(old, item)) {
+            Some(index) => {
+                before.remove(index);
+                false
+            }
+            None => true,
+        });
+        let paired = before.len().min(after.len());
+        delta.added.extend(after.split_off(paired));
+        delta.removed.extend(before.split_off(paired));
+        delta
+            .changed
+            .extend(before.into_iter().zip(after).map(|(old, new)| PairChange {
+                name: identity.0.clone(),
+                old,
+                new,
+            }));
     }
-    for (n, ov) in &old_by {
-        if !new_by.contains_key(n) {
-            delta.removed.push((*ov).clone());
-        }
-    }
+    delta.removed.extend(old_by.into_values().flatten());
     delta
+}
+
+/// 문서 항목 하나와 그 문서에서의 정점 id.
+type Identified<'a, T> = (String, &'a T);
+
+/// 두 문서의 항목을 짝지은 결과.
+struct Pairing<'a, T> {
+    pairs: Vec<(Identified<'a, T>, Identified<'a, T>)>,
+    added: Vec<Identified<'a, T>>,
+    removed: Vec<Identified<'a, T>>,
+}
+
+/// 식별자(스키마·이름·종류)가 같은 항목끼리 먼저 짝짓고, 남은 항목만 정점 id로 짝짓는다.
+///
+/// 정점 id는 같은 이름의 다른 객체가 있느냐에 따라 바뀐다. id만 비교하면 테이블 `S.Q`를 지웠을 때 그대로인
+/// 시퀀스가 `S.Q@sequence`에서 `S.Q`로 옮겨 삭제와 종류 변경으로 보고된다. id로 다시 짝짓는 것은 같은
+/// 자리의 객체가 다른 종류로 바뀐 경우를 추가·삭제가 아닌 변경으로 남기기 위해서다.
+fn pair<'a, T, K: Ord>(
+    old: Vec<(K, Identified<'a, T>)>,
+    new: Vec<(K, Identified<'a, T>)>,
+) -> Pairing<'a, T> {
+    let mut old_by: BTreeMap<K, std::collections::VecDeque<Identified<'a, T>>> = BTreeMap::new();
+    for (key, item) in old {
+        old_by.entry(key).or_default().push_back(item);
+    }
+    let mut pairs = Vec::new();
+    let mut unmatched = Vec::new();
+    for (key, item) in new {
+        match old_by.get_mut(&key).and_then(|items| items.pop_front()) {
+            Some(before) => pairs.push((before, item)),
+            None => unmatched.push(item),
+        }
+    }
+    let mut left: BTreeMap<String, Vec<&'a T>> = BTreeMap::new();
+    for (id, item) in old_by.into_values().flatten() {
+        left.entry(id).or_default().push(item);
+    }
+    let mut added = Vec::new();
+    for (id, item) in unmatched {
+        match left.get_mut(&id).and_then(Vec::pop) {
+            Some(before) => pairs.push(((id.clone(), before), (id, item))),
+            None => added.push((id, item)),
+        }
+    }
+    let mut removed: Vec<_> = left
+        .into_iter()
+        .flat_map(|(id, items)| items.into_iter().map(move |item| (id.clone(), item)))
+        .collect();
+    pairs.sort_by(|a, b| a.1 .0.cmp(&b.1 .0));
+    added.sort_by(|a, b| a.0.cmp(&b.0));
+    removed.sort_by(|a, b| a.0.cmp(&b.0));
+    Pairing {
+        pairs,
+        added,
+        removed,
+    }
+}
+
+/// 객체의 식별자 — 스키마, 이름, 종류.
+type ObjectKey<'a> = (&'a str, &'a str, &'a str);
+
+/// 문서의 객체를 식별자와 정점 id로 적는다.
+fn identified_objects(doc: &CatalogDocument) -> Vec<(ObjectKey<'_>, Identified<'_, ObjectDoc>)> {
+    doc.schemas
+        .iter()
+        .flat_map(|schema| {
+            let ids = crate::names::object_ids(schema);
+            ids.into_iter().zip(&schema.objects).map(|(id, object)| {
+                (
+                    (
+                        schema.name.as_str(),
+                        object.name.as_str(),
+                        object.kind.as_str(),
+                    ),
+                    (id.as_str().to_owned(), object),
+                )
+            })
+        })
+        .collect()
+}
+
+/// 두 id가 다르면 이전 id다.
+fn moved_id(old: &str, new: &str) -> Option<String> {
+    (old != new).then(|| old.to_owned())
 }
 
 /// routine의 graph 정규 id — document_to_graph와 같은 규칙이어야 diff
@@ -198,14 +308,17 @@ fn routine_id(schema: &str, r: &RoutineDoc) -> String {
     .to_owned()
 }
 
+/// routine의 식별자 — 스키마, 소속 패키지, 이름, 시그니처, 종류.
+type RoutineKey<'a> = (&'a str, Option<&'a str>, &'a str, Option<&'a str>, &'a str);
+
 /// 같은 이름의 테이블·함수·프로시저를 reader가 실제로 분리한 id로 비교한다.
 ///
 /// 분리 판정에는 정점만 필요하다. 전체 그래프를 만들면 문서마다 카탈로그 의존성 행을 다시
 /// 해석하므로 정점 그래프만 만든다.
-fn routine_map(doc: &CatalogDocument) -> BTreeMap<String, &RoutineDoc> {
+fn identified_routines(doc: &CatalogDocument) -> Vec<(RoutineKey<'_>, Identified<'_, RoutineDoc>)> {
     use schemagraph_core::{VertexId, VertexKind};
     let graph = crate::graph::document_vertices(doc);
-    let mut result = BTreeMap::new();
+    let mut result = Vec::new();
     for schema in &doc.schemas {
         for routine in &schema.routines {
             let base = routine_id(&schema.name, routine);
@@ -222,15 +335,26 @@ fn routine_map(doc: &CatalogDocument) -> BTreeMap<String, &RoutineDoc> {
                     .is_some_and(|v| v.kind == kind)
             });
             // 중복·충돌로 reader가 만들지 못한 정점은 입력 id를 유지한다. 분석 단계가 미해결로 보고한다.
-            result.insert(id.unwrap_or(&base).clone(), routine);
+            let key = (
+                schema.name.as_str(),
+                routine.member_of.as_deref(),
+                routine.name.as_str(),
+                routine.signature.as_deref(),
+                routine.kind.as_str(),
+            );
+            result.push((key, (id.unwrap_or(&base).clone(), routine)));
         }
     }
     result
 }
 
-fn routine_change(new_id: &str, old: &RoutineDoc, new: &RoutineDoc) -> Option<RoutineChange> {
+fn routine_change(
+    (old_id, old): &Identified<'_, RoutineDoc>,
+    (new_id, new): &Identified<'_, RoutineDoc>,
+) -> Option<RoutineChange> {
     let change = RoutineChange {
-        id: new_id.to_owned(),
+        id: new_id.clone(),
+        old_id: moved_id(old_id, new_id),
         kind: (old.kind != new.kind).then(|| FieldChange {
             old: old.kind.clone(),
             new: new.kind.clone(),
@@ -284,74 +408,41 @@ pub fn diff_documents(old: &CatalogDocument, new: &CatalogDocument) -> DocumentD
         changed: Vec::new(),
     };
 
-    let old_objects: BTreeMap<String, _> = old
-        .schemas
-        .iter()
-        .flat_map(|s| {
-            let ids = crate::names::object_ids(s);
-            ids.into_iter()
-                .map(|id| id.as_str().to_owned())
-                .zip(&s.objects)
-        })
-        .collect();
-    let new_objects: BTreeMap<String, _> = new
-        .schemas
-        .iter()
-        .flat_map(|s| {
-            let ids = crate::names::object_ids(s);
-            ids.into_iter()
-                .map(|id| id.as_str().to_owned())
-                .zip(&s.objects)
-        })
-        .collect();
+    let paired = pair(identified_objects(old), identified_objects(new));
+    objects.changed.extend(
+        paired
+            .pairs
+            .iter()
+            .filter_map(|(before, after)| object_change(before, after)),
+    );
+    let object_id = |(id, object): Identified<'_, ObjectDoc>| IdKind {
+        id,
+        kind: object.kind.clone(),
+    };
+    objects
+        .added
+        .extend(paired.added.into_iter().map(object_id));
+    objects
+        .removed
+        .extend(paired.removed.into_iter().map(object_id));
 
-    for (id, no) in &new_objects {
-        match old_objects.get(id) {
-            Some(oo) => {
-                let change = object_change(id, oo, no);
-                if let Some(change) = change {
-                    objects.changed.push(change);
-                }
-            }
-            None => objects.added.push(IdKind {
-                id: id.clone(),
-                kind: no.kind.clone(),
-            }),
-        }
-    }
-    for (id, oo) in &old_objects {
-        if !new_objects.contains_key(id) {
-            objects.removed.push(IdKind {
-                id: id.clone(),
-                kind: oo.kind.clone(),
-            });
-        }
-    }
-
-    let old_routines = routine_map(old);
-    let new_routines = routine_map(new);
-
-    for (id, nr) in &new_routines {
-        match old_routines.get(id) {
-            Some(or) => {
-                if let Some(change) = routine_change(id, or, nr) {
-                    routines.changed.push(change);
-                }
-            }
-            None => routines.added.push(IdKind {
-                id: id.clone(),
-                kind: nr.kind.clone(),
-            }),
-        }
-    }
-    for (id, or) in &old_routines {
-        if !new_routines.contains_key(id) {
-            routines.removed.push(IdKind {
-                id: id.clone(),
-                kind: or.kind.clone(),
-            });
-        }
-    }
+    let paired = pair(identified_routines(old), identified_routines(new));
+    routines.changed.extend(
+        paired
+            .pairs
+            .iter()
+            .filter_map(|(before, after)| routine_change(before, after)),
+    );
+    let routine_id = |(id, routine): Identified<'_, RoutineDoc>| IdKind {
+        id,
+        kind: routine.kind.clone(),
+    };
+    routines
+        .added
+        .extend(paired.added.into_iter().map(routine_id));
+    routines
+        .removed
+        .extend(paired.removed.into_iter().map(routine_id));
 
     let old_dependencies: std::collections::BTreeSet<_> =
         old.dependencies.iter().cloned().collect();
@@ -391,11 +482,10 @@ pub fn diff_documents(old: &CatalogDocument, new: &CatalogDocument) -> DocumentD
     }
 }
 
-/// 같은 id의 객체가 구조적으로 다른가 — 다르면 변경 내용을 만든다.
+/// 짝지은 두 객체가 구조적으로 다른가 — 다르면 변경 내용을 만든다.
 fn object_change(
-    id: &str,
-    old: &crate::document::ObjectDoc,
-    new: &crate::document::ObjectDoc,
+    (old_id, old): &Identified<'_, ObjectDoc>,
+    (id, new): &Identified<'_, ObjectDoc>,
 ) -> Option<ObjectChange> {
     let kind = (old.kind != new.kind).then(|| FieldChange {
         old: old.kind.clone(),
@@ -434,7 +524,8 @@ fn object_change(
         return None;
     }
     Some(ObjectChange {
-        id: id.to_owned(),
+        id: id.clone(),
+        old_id: moved_id(old_id, id),
         kind,
         columns,
         constraints,
@@ -447,7 +538,7 @@ fn object_change(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::{IndexDoc, ObjectDoc, SchemaDoc, UsageDoc};
+    use crate::document::{IndexDoc, SchemaDoc, UsageDoc};
 
     fn doc(objects: Vec<ObjectDoc>, routines: Vec<RoutineDoc>) -> CatalogDocument {
         CatalogDocument {
@@ -701,5 +792,73 @@ mod tests {
         assert_eq!(d.summary.changed, 0);
         // routine id의 `@kind` 분리 판정에는 정점만 필요하다 — 의존성 행 해석은 낭비다.
         assert_eq!(crate::dependencies::work::take_scanned(), 0);
+    }
+
+    #[test]
+    fn 식별자가_같은_항목은_덮지_않고_모두_비교한다() {
+        let key = |column: &str, parent: &str| ConstraintDoc {
+            name: "k".into(),
+            kind: "fk".into(),
+            columns: vec![column.into()],
+            referenced: Some(crate::document::ReferencedDoc {
+                schema: None,
+                table: parent.into(),
+                columns: vec!["id".into()],
+            }),
+        };
+        let with = |keys: Vec<ConstraintDoc>| {
+            let mut object = table("c", vec![]);
+            object.constraints = keys;
+            doc(vec![object], vec![])
+        };
+        let old = with(vec![key("u", "p"), key("x", "q")]);
+        // 순서만 다르면 변경이 아니다.
+        let same = diff_documents(&old, &with(vec![key("x", "q"), key("u", "p")]));
+        assert_eq!(same.summary.changed, 0);
+        // 어느 자리의 키가 바뀌어도 바뀐 키만 이전 정의와 짝을 이룬다.
+        for keys in [
+            vec![key("u", "r"), key("x", "q")],
+            vec![key("x", "q"), key("u", "r")],
+        ] {
+            let d = diff_documents(&old, &with(keys));
+            let delta = &d.objects.changed[0].constraints;
+            assert_eq!(delta.changed.len(), 1);
+            assert_eq!(delta.changed[0].old, key("u", "p"));
+            assert_eq!(delta.changed[0].new, key("u", "r"));
+            assert!(delta.added.is_empty() && delta.removed.is_empty());
+        }
+        let d = diff_documents(&old, &with(vec![key("x", "q")]));
+        assert_eq!(d.objects.changed[0].constraints.removed, [key("u", "p")]);
+    }
+
+    #[test]
+    fn 같은_이름의_객체가_사라져_id가_옮겨진_항목은_변경이_아니다() {
+        let with_table = |routines: Vec<RoutineDoc>| doc(vec![table("f", vec![])], routines);
+        let function = || routine("f", "function", None);
+        let d = diff_documents(
+            &with_table(vec![function()]),
+            &doc(vec![], vec![function()]),
+        );
+        assert_eq!(d.objects.removed[0].id, "main.f");
+        assert!(d.routines.added.is_empty() && d.routines.removed.is_empty());
+        assert!(d.routines.changed.is_empty());
+
+        // 옮겨지면서 바뀐 항목은 양쪽 id를 함께 싣는다.
+        let mut edited = function();
+        edited.body = Some("BEGIN NULL; END;".into());
+        let d = diff_documents(&with_table(vec![function()]), &doc(vec![], vec![edited]));
+        assert_eq!(d.routines.changed[0].id, "main.f");
+        assert_eq!(
+            d.routines.changed[0].old_id.as_deref(),
+            Some("main.f@function")
+        );
+
+        // 같은 자리의 객체가 다른 종류로 바뀐 것은 여전히 종류 변경이다.
+        let mut view = table("f", vec![]);
+        view.kind = "view".into();
+        let d = diff_documents(&with_table(vec![]), &doc(vec![view], vec![]));
+        assert_eq!(d.objects.changed.len(), 1);
+        assert!(d.objects.changed[0].kind.is_some());
+        assert!(d.objects.added.is_empty() && d.objects.removed.is_empty());
     }
 }

@@ -511,3 +511,175 @@ fn a_baseline_does_not_cover_a_different_table_definition() {
     assert_eq!(run(&empty, &path("b"), &strict).status.code(), Some(0));
     assert_eq!(run(&empty, &path("c"), &strict).status.code(), Some(1));
 }
+
+/// 기본 문서의 객체를 통째로 바꾼다.
+fn with_objects(path: &Path, dialect: &str, objects: Vec<Value>) {
+    document(path, "prod", false);
+    edit_document(path, |doc| {
+        doc["dialect"] = json!(dialect);
+        doc["schemas"][0]["objects"] = json!(objects);
+    });
+}
+
+fn object(name: &str, kind: &str, columns: &[&str], constraints: Vec<Value>) -> Value {
+    json!({
+        "name": name, "kind": kind,
+        "columns": columns.iter().enumerate().map(|(index, column)| json!({
+            "name": column, "data_type": "integer", "nullable": true,
+            "ordinal": index + 1, "pk_position": 0
+        })).collect::<Vec<_>>(),
+        "constraints": constraints, "indexes": [], "triggers": []
+    })
+}
+
+fn view(name: &str, body: &str) -> Value {
+    let mut value = object(name, "view", &["ID"], vec![]);
+    value["body"] = json!(body);
+    value
+}
+
+fn foreign_key(name: &str, columns: [&str; 2], parent: &str) -> Value {
+    json!({"name": name, "kind": "fk", "columns": columns,
+           "referenced": {"table": parent, "columns": ["a", "z"]}})
+}
+
+fn changes(report: &Value) -> Vec<String> {
+    let mut found: Vec<String> = report["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|change| {
+            format!(
+                "{} {} {}",
+                change["change"].as_str().unwrap(),
+                change["id"].as_str().unwrap(),
+                change["impactSnapshot"].as_str().unwrap()
+            )
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// 이름이 같은 FK 가운데 하나의 대상이 바뀐 것을 변경 0건의 완전한 비교로 내지 않는다.
+#[test]
+fn foreign_keys_sharing_a_name_never_hide_a_retarget() {
+    let directory = tempfile::tempdir().unwrap();
+    let before = directory.path().join("before.json");
+    let after = directory.path().join("after.json");
+    let write = |path: &Path, names: [&str; 2], second: &str, reversed: bool| {
+        let mut keys = vec![
+            foreign_key(names[0], ["x", "y"], "q"),
+            foreign_key(names[1], ["u", "v"], second),
+        ];
+        if reversed {
+            keys.reverse();
+        }
+        let mut objects: Vec<Value> = ["p", "q", "r"]
+            .iter()
+            .map(|name| object(name, "table", &["a", "z"], vec![]))
+            .collect();
+        objects.push(object("c", "table", &["x", "y", "u", "v"], keys));
+        with_objects(path, "sqlite", objects);
+    };
+    let strict = ["--strict", "--require-complete"];
+
+    // 이름이 서로 다르면 변경 한 건이다.
+    write(&before, ["c_fk_0", "c_fk_2"], "p", false);
+    write(&after, ["c_fk_0", "c_fk_2"], "r", false);
+    let output = run(&before, &after, &strict);
+    assert_eq!(output.status.code(), Some(1));
+    let report = json_output(&output);
+    assert_eq!(report["totalChanges"], 1);
+    assert_eq!(report["complete"], true);
+
+    // 이름이 같으면 변경을 세되, 어느 키인지 이름으로 가릴 수 없으므로 불완전한 비교다.
+    for reversed in [false, true] {
+        write(&before, ["c_fk_0", "c_fk_0"], "p", false);
+        write(&after, ["c_fk_0", "c_fk_0"], "r", reversed);
+        let output = run(&before, &after, &strict);
+        assert_eq!(output.status.code(), Some(2));
+        let report = json_output(&output);
+        assert_eq!(report["totalChanges"], 1, "{report}");
+        assert_eq!(report["complete"], false);
+    }
+    write(&after, ["c_fk_0", "c_fk_0"], "p", true);
+    let output = run(&before, &after, &strict);
+    assert_eq!(output.status.code(), Some(2));
+    let report = json_output(&output);
+    assert_eq!(report["totalChanges"], 0);
+    assert_eq!(report["complete"], false);
+}
+
+/// 같은 이름의 객체 하나만 사라지거나 생기면 남은 객체의 id가 옮겨져도 그 하나만 변경이다.
+#[test]
+fn an_object_keeps_its_identity_when_its_namesake_comes_or_goes() {
+    let directory = tempfile::tempdir().unwrap();
+    let both = directory.path().join("both.json");
+    let alone = directory.path().join("alone.json");
+    let sequence = || object("Q", "sequence", &[], vec![]);
+    let reader = || view("V", "SELECT Q.NEXTVAL AS ID FROM SYSIBM.SYSDUMMY1");
+    with_objects(
+        &both,
+        "db2",
+        vec![
+            object("Q", "table", &["ID"], vec![]),
+            sequence(),
+            reader(),
+            view("W", "SELECT ID FROM app.Q"),
+        ],
+    );
+    with_objects(&alone, "db2", vec![sequence(), reader()]);
+    let impacted = |report: &Value, id: &str| -> Vec<String> {
+        let change = report["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|change| change["id"] == id)
+            .unwrap();
+        change["impacted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let removed = json_output(&run(&both, &alone, &[]));
+    assert_eq!(
+        changes(&removed),
+        ["object-removed app.Q before", "object-removed app.W before"]
+    );
+    assert!(!impacted(&removed, "app.Q").contains(&"app.V".to_owned()));
+
+    let added = json_output(&run(&alone, &both, &[]));
+    assert_eq!(
+        changes(&added),
+        ["object-added app.Q after", "object-added app.W after"]
+    );
+    // 새 테이블의 영향은 이전에 그 id를 쓰던 시퀀스의 사용자가 아니다.
+    assert!(!impacted(&added, "app.Q").contains(&"app.V".to_owned()));
+}
+
+/// 옮겨진 객체가 실제로 바뀌면 각 문서의 자기 id로 이전 몸체와 영향을 찾는다.
+#[test]
+fn a_moved_object_change_uses_the_ids_of_both_snapshots() {
+    let directory = tempfile::tempdir().unwrap();
+    let before = directory.path().join("before.json");
+    let after = directory.path().join("after.json");
+    let typed = |columns: &[&str]| object("T", "type", columns, vec![]);
+    with_objects(
+        &before,
+        "db2",
+        vec![object("T", "table", &["A"], vec![]), typed(&["A", "B"])],
+    );
+    with_objects(&after, "db2", vec![typed(&["A"])]);
+    let report = json_output(&run(&before, &after, &[]));
+    assert_eq!(
+        changes(&report),
+        [
+            "column-removed app.T@type.B before",
+            "object-removed app.T before"
+        ]
+    );
+}

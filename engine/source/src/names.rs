@@ -5,7 +5,7 @@
 //! 실제 관계를 잃고, 규칙 없이 접으면 대소문자를 구분하는 서버에서 다른 객체에 붙는다. 그래서 문서가
 //! 증명하는 규칙으로만 접고, 정확한 이름이 먼저이며, 접은 후보가 하나일 때만 고른다.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use schemagraph_core::{EdgeKind, Graph, VertexId, VertexKind};
 
@@ -107,25 +107,36 @@ fn base_id_rank(kind: VertexKind) -> u8 {
     }
 }
 
-/// 같은 이름의 제약 가운데 기본 id를 갖지 못하는 제약이면 id에 붙일 종류다.
+/// 같은 이름의 제약 가운데 기본 id를 갖지 못하는 제약이면 id에 붙일 접미사다.
 ///
 /// 키 제약(PK·UNIQUE)이 기본 id를 갖는다. 그래야 이름이 같은 FK를 지우거나 더할 때 남은 제약의 id가
-/// 움직이지 않는다.
-pub(crate) fn constraint_suffix<'a>(
-    object: &ObjectDoc,
-    constraint: &'a ConstraintDoc,
-) -> Option<&'a str> {
+/// 움직이지 않는다. 이름과 종류까지 같은데 정의가 다른 제약은 `fk-2`처럼 번호로 가른다. 하나로 합치면 다른
+/// 제약의 컬럼과 대상이 조용히 사라진다. 번호는 정의의 순서라 문서의 배열 순서에 달리지 않는다.
+pub(crate) fn constraint_suffix(object: &ObjectDoc, constraint: &ConstraintDoc) -> Option<String> {
     fn rank(kind: &str) -> (u8, &str) {
         let known = ["pk", "unique", "check", "fk"];
         let position = known.iter().position(|name| *name == kind);
         (position.unwrap_or(known.len()) as u8, kind)
     }
     let own = rank(&constraint.kind);
-    object
-        .constraints
-        .iter()
-        .any(|other| other.name == constraint.name && rank(&other.kind) < own)
-        .then_some(constraint.kind.as_str())
+    let mut shares_name = false;
+    let mut twins = BTreeSet::new();
+    for other in &object.constraints {
+        if other.name != constraint.name {
+            continue;
+        }
+        shares_name |= rank(&other.kind) < own;
+        if other.kind == constraint.kind && other != constraint {
+            twins.insert(format!("{other:?}"));
+        }
+    }
+    let definition = (!twins.is_empty()).then(|| format!("{constraint:?}"));
+    let earlier = definition.map_or(0, |own| twins.range(..own).count());
+    if earlier > 0 {
+        Some(format!("{}-{}", constraint.kind, earlier + 1))
+    } else {
+        shares_name.then(|| constraint.kind.clone())
+    }
 }
 
 /// 스키마 객체들의 정점 id를 `schema.objects`와 같은 순서로 돌려준다.

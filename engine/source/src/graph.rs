@@ -293,7 +293,7 @@ fn member_id(graph: &Graph, table: &VertexId, name: &str, kind: VertexKind) -> O
         .map(|vertex| vertex.id.clone())
 }
 
-/// 제약의 정점. 이름이 같은 다른 종류의 제약이 있으면 [`constraint_suffix`]로 갈라진 id다.
+/// 제약의 정점. 이름이 같은 다른 제약이 있으면 [`constraint_suffix`]로 갈라진 id다.
 fn constraint_id(
     graph: &Graph,
     object: &ObjectDoc,
@@ -302,7 +302,7 @@ fn constraint_id(
 ) -> Option<VertexId> {
     let base = member_base(table, &constraint.name);
     let candidates = match constraint_suffix(object, constraint) {
-        Some(kind) => vec![split_id(&base, kind)],
+        Some(suffix) => vec![split_id(&base, &suffix)],
         None => vec![base.clone(), split_id(&base, "constraint")],
     };
     candidates.into_iter().find(|id| {
@@ -361,18 +361,25 @@ fn build_schema(g: &mut Graph, schema: &SchemaDoc, packages: &mut PackageIndex) 
         }
 
         // 기본 id의 주인을 먼저 넣어 문서의 제약 순서가 id를 바꾸지 않게 한다.
-        let (split, held): (Vec<_>, Vec<_>) = obj
-            .constraints
-            .iter()
-            .partition(|con| constraint_suffix(obj, con).is_some());
-        for con in held {
-            add_member(g, &obj_id, &schema.name, &con.name, VertexKind::Constraint);
+        let mut split = Vec::new();
+        for con in &obj.constraints {
+            match constraint_suffix(obj, con) {
+                Some(suffix) => split.push((con, suffix)),
+                None => {
+                    add_member(g, &obj_id, &schema.name, &con.name, VertexKind::Constraint);
+                }
+            }
         }
-        for con in split {
+        for (con, suffix) in split {
             let base = member_base(&obj_id, &con.name);
-            let id = split_id(&base, &con.kind);
+            let id = split_id(&base, &suffix);
+            let shared = if suffix == con.kind {
+                "more than one kind of constraint".to_owned()
+            } else {
+                format!("more than one {} constraint", con.kind)
+            };
             g.add_limitation(format!(
-                "member id collision: {base} names more than one kind of constraint; the {} constraint is split into {id}",
+                "member id collision: {base} names {shared}; the {} constraint is split into {id}",
                 con.kind
             ));
             insert_member(
@@ -1849,5 +1856,53 @@ mod tests {
             reference_details(&g, "z.v", "a.t"),
             ["v_fk_1", "v_fk_2"].map(|name| format!("fk {name}: z.v(t_id) -> a.t(id)"))
         );
+    }
+
+    /// 이름과 종류가 같은 제약도 정의가 다르면 저마다 정점과 컬럼 대응을 갖는다.
+    #[test]
+    fn 이름과_종류가_같은_제약은_덮어쓰지_않고_번호로_가른다() {
+        let build = |reversed: bool| {
+            let mut doc = doc_with_fk();
+            let mut keys = vec![
+                fk_doc("dup", &["x"], None, "p", &["id"]),
+                fk_doc("dup", &["y"], None, "q", &["id"]),
+            ];
+            if reversed {
+                keys.reverse();
+            }
+            let mut parent = table_doc("p", &["id"], vec![]);
+            parent.columns[0].pk_position = 1;
+            doc.schemas[0].objects = vec![
+                parent,
+                table_doc("q", &["id"], vec![]),
+                table_doc("c", &["x", "y"], keys),
+            ];
+            document_to_graph(&doc)
+        };
+        let graph = build(false);
+        for id in ["main.c.dup", "main.c.dup@fk-2"] {
+            assert!(graph.vertex(&VertexId::from_raw(id)).is_some(), "{id}");
+        }
+        assert!(graph
+            .limitations()
+            .iter()
+            .any(|note| note.contains("main.c.dup@fk-2")));
+        let vertices = |graph: &Graph| -> Vec<String> {
+            graph
+                .vertices()
+                .map(|vertex| vertex.id.to_string())
+                .collect()
+        };
+        assert_eq!(vertices(&graph), vertices(&build(true)));
+        let columns = |graph: &Graph| -> Vec<(String, Vec<VertexId>)> {
+            let metadata = graph.schema_metadata().expect("fk metadata");
+            metadata
+                .foreign_keys
+                .iter()
+                .map(|(id, key)| (id.to_string(), key.columns.clone()))
+                .collect()
+        };
+        assert_eq!(columns(&graph).len(), 2);
+        assert_eq!(columns(&graph), columns(&build(true)));
     }
 }

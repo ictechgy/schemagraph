@@ -14,6 +14,15 @@ pub struct Change {
 }
 
 impl Change {
+    /// 이전 스냅샷에 없던 대상인가. 같은 id를 이전에는 다른 객체가 가졌을 수 있다(테이블이 생기며 시퀀스
+    /// `S.Q`가 `S.Q@sequence`로 옮긴 경우).
+    fn introduces_target(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "schema-added" | "object-added" | "column-added" | "required-column-added"
+        )
+    }
+
     /// 새 컬럼이라도 NOT NULL이나 제약 추가는 명시적인 검토 대상으로 구분한다.
     pub fn requires_review(&self) -> bool {
         !matches!(
@@ -166,7 +175,8 @@ pub fn review_with_cancellation(
             break;
         }
         let finding = {
-            let (graph, basis) = if before.vertex(&change.id).is_some() {
+            let introduced = change.introduces_target() && after.vertex(&change.id).is_some();
+            let (graph, basis) = if !introduced && before.vertex(&change.id).is_some() {
                 (before, "before")
             } else {
                 (after, "after")

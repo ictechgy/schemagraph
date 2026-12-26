@@ -122,9 +122,22 @@ pub(crate) fn finish_document(
     doc
 }
 
+/// 식별자가 겹쳐 두 문서 사이에서 어느 것이 바뀌었는지 가릴 수 없는 항목 수.
+///
+/// 비교가 0건이어도 바뀐 것이 없다는 뜻이 아니므로 review가 불완전한 결과로 알린다.
+pub fn duplicate_identities(doc: &CatalogDocument) -> usize {
+    duplicate_counts(doc).into_values().sum()
+}
+
 /// 같은 식별자의 반복을 버전과 무관하게 세어 그래프 병합이 손실 없이 보이지 않게 한다.
 /// 기존 v1 생산자의 입력은 계속 받되 소비자가 중복의 영향을 알 수 있게 한다.
 fn duplicate_record_notes(doc: &CatalogDocument) -> Vec<String> {
+    duplicate_counts(doc).into_iter().filter(|(_, count)| *count > 0).map(|(kind, count)| {
+        format!("catalog contains {count} duplicate {kind} identities; repeated records may be merged; emit unique records")
+    }).collect()
+}
+
+fn duplicate_counts(doc: &CatalogDocument) -> std::collections::BTreeMap<&'static str, usize> {
     let mut counts = std::collections::BTreeMap::from([
         (
             "schema",
@@ -168,9 +181,7 @@ fn duplicate_record_notes(doc: &CatalogDocument) -> Vec<String> {
                 duplicate_count(object.triggers.iter().map(|trigger| &trigger.name));
         }
     }
-    counts.into_iter().filter(|(_, count)| *count > 0).map(|(kind, count)| {
-        format!("catalog contains {count} duplicate {kind} identities; repeated records may be merged; emit unique records")
-    }).collect()
+    counts
 }
 
 fn duplicate_count<T: Ord>(identities: impl IntoIterator<Item = T>) -> usize {

@@ -58,6 +58,36 @@ struct Changes<'a> {
     notes: Vec<String>,
 }
 
+/// 변경 대상의 정점 id. 이름이 같은 다른 객체가 생기거나 사라지면 같은 객체의 id가 문서마다 다르다.
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    before: Option<&'a str>,
+    after: Option<&'a str>,
+}
+
+impl<'a> Target<'a> {
+    fn added(id: &'a str) -> Self {
+        Self {
+            before: None,
+            after: Some(id),
+        }
+    }
+
+    fn removed(id: &'a str) -> Self {
+        Self {
+            before: Some(id),
+            after: None,
+        }
+    }
+
+    fn changed(old_id: Option<&'a str>, id: &'a str) -> Self {
+        Self {
+            before: Some(old_id.unwrap_or(id)),
+            after: Some(id),
+        }
+    }
+}
+
 impl Changes<'_> {
     #[expect(
         clippy::too_many_arguments,
@@ -65,7 +95,7 @@ impl Changes<'_> {
     )]
     fn add_detailed(
         &mut self,
-        id: &str,
+        target: Target<'_>,
         member: Option<&str>,
         object_kind: Option<&str>,
         kind: &str,
@@ -73,12 +103,14 @@ impl Changes<'_> {
         after: Option<String>,
         detail: Option<Value>,
     ) {
-        let resolve = |graph| match member {
-            Some(name) => column_id(graph, id, name),
-            None => root_id(graph, id, object_kind),
+        let resolve = |graph, id: Option<&str>| match (id, member) {
+            (Some(id), Some(name)) => column_id(graph, id, name),
+            (Some(id), None) => root_id(graph, id, object_kind),
+            (None, _) => None,
         };
-        let target = resolve(self.before).or_else(|| resolve(self.after));
-        match target {
+        let resolved =
+            resolve(self.before, target.before).or_else(|| resolve(self.after, target.after));
+        match resolved {
             Some(id) => {
                 let change = Change {
                     id,
@@ -92,7 +124,8 @@ impl Changes<'_> {
                 self.items.push(change);
             }
             None => self.notes.push(format!(
-                "changed object '{id}' could not be resolved to a graph vertex"
+                "changed object '{}' could not be resolved to a graph vertex",
+                target.after.or(target.before).unwrap_or_default()
             )),
         }
     }
@@ -103,14 +136,19 @@ impl Changes<'_> {
         old: &source::CatalogDocument,
         new: &source::CatalogDocument,
     ) -> Result<()> {
-        for (schemas, kind) in [
-            (&diff.schemas.added, "schema-added"),
-            (&diff.schemas.removed, "schema-removed"),
+        for (schemas, kind, added) in [
+            (&diff.schemas.added, "schema-added", true),
+            (&diff.schemas.removed, "schema-removed", false),
         ] {
             for schema in schemas {
                 let id = VertexId::schema(schema);
+                let target = if added {
+                    Target::added(id.as_str())
+                } else {
+                    Target::removed(id.as_str())
+                };
                 self.add_detailed(
-                    id.as_str(),
+                    target,
                     None,
                     None,
                     kind,
@@ -123,7 +161,7 @@ impl Changes<'_> {
         let added = Structures::new(new);
         for item in diff.objects.added.iter().chain(&diff.routines.added) {
             self.add_detailed(
-                &item.id,
+                Target::added(&item.id),
                 None,
                 Some(&item.kind),
                 "object-added",
@@ -135,7 +173,7 @@ impl Changes<'_> {
         let removed = Structures::new(old);
         for item in diff.objects.removed.iter().chain(&diff.routines.removed) {
             self.add_detailed(
-                &item.id,
+                Target::removed(&item.id),
                 None,
                 Some(&item.kind),
                 "object-removed",
@@ -145,9 +183,10 @@ impl Changes<'_> {
             );
         }
         for object in &diff.objects.changed {
+            let target = Target::changed(object.old_id.as_deref(), &object.id);
             if let Some(kind) = &object.kind {
                 self.add_detailed(
-                    &object.id,
+                    target,
                     None,
                     None,
                     "object-kind-changed",
@@ -163,7 +202,7 @@ impl Changes<'_> {
                     "column-added"
                 };
                 self.add_detailed(
-                    &object.id,
+                    target,
                     Some(&col.name),
                     None,
                     kind,
@@ -174,7 +213,7 @@ impl Changes<'_> {
             }
             for col in &object.columns.removed {
                 self.add_detailed(
-                    &object.id,
+                    target,
                     Some(&col.name),
                     None,
                     "column-removed",
@@ -186,7 +225,7 @@ impl Changes<'_> {
             for col in &object.columns.changed {
                 if col.old.data_type != col.new.data_type {
                     self.add_detailed(
-                        &object.id,
+                        target,
                         Some(&col.name),
                         None,
                         "column-type-changed",
@@ -197,7 +236,7 @@ impl Changes<'_> {
                 }
                 if col.old.nullable != col.new.nullable {
                     self.add_detailed(
-                        &object.id,
+                        target,
                         Some(&col.name),
                         None,
                         "column-nullability-changed",
@@ -208,7 +247,7 @@ impl Changes<'_> {
                 }
                 if col.old.default != col.new.default {
                     self.add_detailed(
-                        &object.id,
+                        target,
                         Some(&col.name),
                         None,
                         "column-default-changed",
@@ -220,7 +259,7 @@ impl Changes<'_> {
                 if col.old.pk_position != col.new.pk_position || col.old.ordinal != col.new.ordinal
                 {
                     self.add_detailed(
-                        &object.id,
+                        target,
                         Some(&col.name),
                         None,
                         "column-position-or-key-changed",
@@ -235,7 +274,7 @@ impl Changes<'_> {
                 || !object.constraints.changed.is_empty()
             {
                 self.add_detailed(
-                    &object.id,
+                    target,
                     None,
                     None,
                     "constraints-changed",
@@ -250,7 +289,7 @@ impl Changes<'_> {
             }
             if !object.indexes.removed.is_empty() || !object.indexes.changed.is_empty() {
                 self.add_detailed(
-                    &object.id,
+                    target,
                     None,
                     None,
                     "indexes-changed",
@@ -265,7 +304,7 @@ impl Changes<'_> {
                     "index-added"
                 };
                 self.add_detailed(
-                    &object.id,
+                    target,
                     None,
                     None,
                     kind,
@@ -279,7 +318,7 @@ impl Changes<'_> {
                 || !object.triggers.changed.is_empty()
             {
                 self.add_detailed(
-                    &object.id,
+                    target,
                     None,
                     None,
                     "triggers-changed",
@@ -296,22 +335,23 @@ impl Changes<'_> {
                 // 테이블 DDL은 몸체 분석 대상이 아니라 그래프에 해시가 없다. 원문 해시가 없으면 서로 다른
                 // DDL 변경이 같은 fingerprint가 되어 한 번의 승인이 다음 변경까지 덮는다.
                 self.definition_with_detail(
-                    &object.id,
+                    target,
                     None,
-                    Some(raw_bodies(&removed, &added, &object.id)),
+                    Some(raw_bodies(&removed, &added, target)),
                 );
             }
         }
         for routine in &diff.routines.changed {
             if routine.body_changed || routine.language.is_some() || routine.kind.is_some() {
+                let target = Target::changed(routine.old_id.as_deref(), &routine.id);
                 self.definition_with_detail(
-                    &routine.id,
+                    target,
                     routine.kind.as_ref().map(|k| k.old.as_str()),
                     Some(json!({
                         "kind": &routine.kind,
                         "language": &routine.language,
                         "bodyChanged": routine.body_changed,
-                        "rawBody": raw_bodies(&removed, &added, &routine.id),
+                        "rawBody": raw_bodies(&removed, &added, target),
                     })),
                 );
             }
@@ -356,19 +396,24 @@ impl Changes<'_> {
         Ok(())
     }
 
-    fn definition_with_detail(&mut self, id: &str, kind: Option<&str>, detail: Option<Value>) {
-        let hash = |graph: &Graph| {
-            root_id(graph, id, kind)
+    fn definition_with_detail(
+        &mut self,
+        target: Target<'_>,
+        kind: Option<&str>,
+        detail: Option<Value>,
+    ) {
+        let hash = |graph: &Graph, id: Option<&str>| {
+            id.and_then(|id| root_id(graph, id, kind))
                 .and_then(|id| graph.analysis().get(&id))
                 .and_then(|a| a.body_hash.clone())
         };
         self.add_detailed(
-            id,
+            target,
             None,
             kind,
             "definition-changed",
-            hash(self.before),
-            hash(self.after),
+            hash(self.before, target.before),
+            hash(self.after, target.after),
             detail,
         );
     }
@@ -392,8 +437,11 @@ fn text_hash(text: Option<&String>) -> Option<String> {
 }
 
 /// 변경 전후 문서 원문의 몸체 해시. 없는 몸체는 null이라 "없음 → 있음"도 구분된다.
-fn raw_bodies(before: &Structures<'_>, after: &Structures<'_>, id: &str) -> Value {
-    json!({"before": before.raw_body_hash(id), "after": after.raw_body_hash(id)})
+fn raw_bodies(before: &Structures<'_>, after: &Structures<'_>, target: Target<'_>) -> Value {
+    json!({
+        "before": target.before.and_then(|id| before.raw_body_hash(id)),
+        "after": target.after.and_then(|id| after.raw_body_hash(id)),
+    })
 }
 
 fn sort_json_values(values: &mut [Value]) {
@@ -633,7 +681,7 @@ pub(crate) fn run_with_options(options: ReviewOptions<'_>) -> Result<i32> {
     let all_changes = changes.items.clone();
     let details = changes.details.clone();
     let comparison_notes = changes.notes.clone();
-    let report = schemagraph_analysis::review::review_with_cancellation(
+    let mut report = schemagraph_analysis::review::review_with_cancellation(
         &before,
         &after,
         all_changes.clone(),
@@ -645,6 +693,16 @@ pub(crate) fn run_with_options(options: ReviewOptions<'_>) -> Result<i32> {
     );
     if cancel.load(Ordering::Relaxed) {
         return Ok(130);
+    }
+    let duplicates =
+        source::codec::duplicate_identities(&old) + source::codec::duplicate_identities(&new);
+    if duplicates > 0 {
+        // 식별자가 같은 항목은 어느 것이 바뀌었는지 이름으로 가릴 수 없다. 변경 0건을 완전한 비교로 내지 않는다.
+        report.complete = false;
+        report.limitations.push(format!(
+            "across both snapshots, {duplicates} catalog records share an identity with another record; changes among them may be missing or misattributed"
+        ));
+        report.limitations.sort();
     }
     let policy = policy_path.map(review_policy::load_policy).transpose()?;
     let baseline = baseline_path
