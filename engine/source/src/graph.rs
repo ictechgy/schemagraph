@@ -11,6 +11,7 @@ use schemagraph_core::{
 use std::collections::BTreeMap;
 
 use crate::document::*;
+use crate::names::{object_ids, object_kind, CatalogNames, Found, NamedObject};
 
 /// document를 그래프로 바꾼다. document의 limitations를 그대로 계승한다.
 pub fn document_to_graph(doc: &CatalogDocument) -> Graph {
@@ -21,12 +22,14 @@ pub fn document_to_graph(doc: &CatalogDocument) -> Graph {
     build_schemas(&mut g, doc);
     // 같은 테이블 쌍·컬럼 쌍의 FK가 여럿이면 같은 키의 간선이 반복되므로, 모든 스키마의
     // FK 간선을 모아 add_edges로 근거를 키마다 한 번에 합친다.
-    let mut foreign_keys = Vec::new();
+    let names = CatalogNames::new(doc);
+    let mut declared = Vec::new();
     for schema in &doc.schemas {
-        collect_foreign_key_edges(&mut g, schema, &mut foreign_keys);
+        collect_foreign_key_edges(&mut g, &names, schema, &mut declared);
+        collect_type_edges(&mut g, &names, schema, &mut declared);
     }
-    g.add_edges(foreign_keys);
-    attach_schema_metadata(&mut g, doc);
+    g.add_edges(declared);
+    attach_schema_metadata(&mut g, &names, doc);
     crate::dependencies::apply(&mut g, doc);
     g
 }
@@ -51,7 +54,7 @@ fn build_schemas(g: &mut Graph, doc: &CatalogDocument) {
 }
 
 /// 새 reader가 명시한 메타데이터만 실제 graph 정점으로 정규화한다.
-fn attach_schema_metadata(graph: &mut Graph, doc: &CatalogDocument) {
+fn attach_schema_metadata(graph: &mut Graph, names: &CatalogNames<'_>, doc: &CatalogDocument) {
     if doc.context.is_none()
         && !doc.schemas.iter().any(|schema| {
             schema
@@ -69,8 +72,7 @@ fn attach_schema_metadata(graph: &mut Graph, doc: &CatalogDocument) {
     }
     let mut metadata = SchemaMetadata::default();
     for schema in &doc.schemas {
-        for object in &schema.objects {
-            let table = VertexId::object(&schema.name, &object.name);
+        for (object, table) in schema.objects.iter().zip(object_ids(schema)) {
             let primary_key = declared_primary_key(object);
             for column in &object.columns {
                 if let Some(id) = member_id(graph, &table, &column.name, VertexKind::Column) {
@@ -80,7 +82,7 @@ fn attach_schema_metadata(graph: &mut Graph, doc: &CatalogDocument) {
                             data_type: column.data_type.clone(),
                             nullable: column.nullable,
                             ordinal: column.ordinal,
-                            pk_position: pk_position(column, primary_key),
+                            pk_position: pk_position(names, column, primary_key),
                         },
                     );
                 }
@@ -93,7 +95,7 @@ fn attach_schema_metadata(graph: &mut Graph, doc: &CatalogDocument) {
                 let columns = index
                     .columns
                     .iter()
-                    .filter_map(|name| member_id(graph, &table, name, VertexKind::Column))
+                    .filter_map(|name| names.column(graph, &table, name))
                     .collect::<Vec<_>>();
                 let complete = index.definition_complete == Some(true)
                     && columns.len() == index.columns.len()
@@ -124,27 +126,17 @@ fn attach_schema_metadata(graph: &mut Graph, doc: &CatalogDocument) {
                 else {
                     continue;
                 };
-                let columns = constraint
-                    .columns
-                    .iter()
-                    .filter_map(|name| member_id(graph, &table, name, VertexKind::Column))
+                let resolved = resolve_foreign_key(graph, names, &schema.name, &table, constraint);
+                let columns = resolved.local.into_iter().flatten().collect::<Vec<_>>();
+                let expected_targets = resolved.remote.len();
+                let target_columns = resolved
+                    .remote
+                    .into_iter()
+                    .filter_map(|(_, id)| id)
                     .collect::<Vec<_>>();
-                let (target_table, target_columns, expected_targets) = match &constraint.referenced
-                {
-                    Some(reference) => {
-                        let target_schema = reference.schema.as_deref().unwrap_or(&schema.name);
-                        let table_id = VertexId::object(target_schema, &reference.table);
-                        let names = referenced_column_names(doc, target_schema, reference);
-                        let target_columns = names
-                            .iter()
-                            .filter_map(|name| {
-                                member_id(graph, &table_id, name, VertexKind::Column)
-                            })
-                            .collect::<Vec<_>>();
-                        let table = graph.vertex(&table_id).map(|_| table_id);
-                        (table, target_columns, names.len())
-                    }
-                    None => (None, Vec::new(), 0),
+                let target_table = match resolved.target {
+                    Some(Found::One(target)) => Some(target.id.clone()),
+                    _ => None,
                 };
                 let complete = doc
                     .context
@@ -185,33 +177,77 @@ fn attach_schema_metadata(graph: &mut Graph, doc: &CatalogDocument) {
     graph.set_schema_metadata(metadata);
 }
 
+/// 이름을 실제 정점에 맞춰 본 FK 하나. 간선과 메타데이터가 같은 해석을 쓴다.
+struct ResolvedForeignKey<'n, 'a> {
+    /// 참조 정보가 없는 제약이면 None이다.
+    target: Option<Found<&'n NamedObject<'a>>>,
+    /// 제약 컬럼 순서대로, 찾지 못한 컬럼은 None이다.
+    local: Vec<Option<VertexId>>,
+    /// 대상 컬럼 이름과 정점. `local`과 같은 순서로 짝을 이룬다.
+    remote: Vec<(String, Option<VertexId>)>,
+}
+
+fn resolve_foreign_key<'n, 'a>(
+    graph: &Graph,
+    names: &'n CatalogNames<'a>,
+    schema: &str,
+    table: &VertexId,
+    constraint: &ConstraintDoc,
+) -> ResolvedForeignKey<'n, 'a> {
+    let local = constraint
+        .columns
+        .iter()
+        .map(|name| names.column(graph, table, name))
+        .collect();
+    let Some(reference) = &constraint.referenced else {
+        return ResolvedForeignKey {
+            target: None,
+            local,
+            remote: Vec::new(),
+        };
+    };
+    // 대상 스키마를 적지 않은 행은 같은 스키마를 가리킨다 — SQLite FK는 다른 스키마를 가리킬 수 없다.
+    let target_schema = reference.schema.as_deref().unwrap_or(schema);
+    let target = names.relation(target_schema, &reference.table);
+    let entry = match &target {
+        Found::One(entry) => Some(*entry),
+        Found::Missing | Found::Ambiguous(_) => None,
+    };
+    let remote = referenced_column_names(names, entry, reference)
+        .into_iter()
+        .map(|name| {
+            let id = entry.and_then(|entry| names.column(graph, &entry.id, &name));
+            (name, id)
+        })
+        .collect();
+    ResolvedForeignKey {
+        target: Some(target),
+        local,
+        remote,
+    }
+}
+
 /// FK가 가리키는 대상 컬럼 이름이다.
 ///
 /// 대상 컬럼을 생략한 참조(`REFERENCES parent`)는 SQL 규칙대로 대상 테이블의
 /// PK 키 순서를 쓴다. SQLite 수집기는 이 경우 빈 이름을 옮기므로, 이름이 모두
 /// 비었을 때만 PK로 해석한다. 대상 테이블이나 PK를 모르면 빈 목록이다.
 fn referenced_column_names(
-    doc: &CatalogDocument,
-    schema: &str,
+    names: &CatalogNames<'_>,
+    target: Option<&NamedObject<'_>>,
     reference: &ReferencedDoc,
 ) -> Vec<String> {
     if reference.columns.iter().any(|name| !name.is_empty()) {
         return reference.columns.clone();
     }
-    let Some(target) = doc
-        .schemas
-        .iter()
-        .filter(|candidate| candidate.name == schema)
-        .flat_map(|candidate| &candidate.objects)
-        .find(|object| object.name == reference.table)
-    else {
+    let Some(NamedObject { object, .. }) = target else {
         return Vec::new();
     };
-    let primary_key = declared_primary_key(target);
-    let mut keyed: Vec<_> = target
+    let primary_key = declared_primary_key(object);
+    let mut keyed: Vec<_> = object
         .columns
         .iter()
-        .map(|column| (pk_position(column, primary_key), column.name.clone()))
+        .map(|column| (pk_position(names, column, primary_key), column.name.clone()))
         .filter(|(position, _)| *position > 0)
         .collect();
     keyed.sort();
@@ -234,13 +270,17 @@ fn declared_primary_key(object: &ObjectDoc) -> Option<&ConstraintDoc> {
 }
 
 /// 문서 값 또는 PK 제약 키 순서에서 컬럼의 1-based PK 위치를 구한다.
-fn pk_position(column: &ColumnDoc, primary_key: Option<&ConstraintDoc>) -> u32 {
+fn pk_position(
+    names: &CatalogNames<'_>,
+    column: &ColumnDoc,
+    primary_key: Option<&ConstraintDoc>,
+) -> u32 {
     primary_key
         .and_then(|constraint| {
             constraint
                 .columns
                 .iter()
-                .position(|name| *name == column.name)
+                .position(|name| names.same_column(name, &column.name))
         })
         .map_or(column.pk_position, |index| index as u32 + 1)
 }
@@ -264,16 +304,19 @@ fn build_schema(g: &mut Graph, schema: &SchemaDoc, packages: &mut PackageIndex) 
         schema: schema.name.clone(),
     });
 
-    for obj in &schema.objects {
-        let obj_id = VertexId::object(&schema.name, &obj.name);
-        let kind = match obj.kind.as_str() {
-            "view" => VertexKind::View,
-            "materialized-view" => VertexKind::MaterializedView,
-            "sequence" => VertexKind::Sequence,
-            "type" => VertexKind::Type,
-            "synonym" => VertexKind::Synonym,
-            _ => VertexKind::Table,
-        };
+    for (obj, obj_id) in schema.objects.iter().zip(object_ids(schema)) {
+        let base = VertexId::object(&schema.name, &obj.name);
+        let (kind, suffix) = object_kind(&obj.kind);
+        if obj_id != base {
+            g.add_limitation(format!(
+                "object id collision: {base} is already taken by another kind; the {suffix} vertex is split into {obj_id}"
+            ));
+        }
+        if g.vertex(&obj_id).is_some() {
+            g.add_limitation(format!(
+                "object name duplicate: {obj_id} is listed more than once as a {suffix}; the vertices are merged"
+            ));
+        }
         g.add_vertex(Vertex {
             id: obj_id.clone(),
             kind,
@@ -286,36 +329,16 @@ fn build_schema(g: &mut Graph, schema: &SchemaDoc, packages: &mut PackageIndex) 
         }
 
         for col in &obj.columns {
-            add_member(
-                g,
-                &obj_id,
-                &schema.name,
-                &obj.name,
-                &col.name,
-                VertexKind::Column,
-            );
+            add_member(g, &obj_id, &schema.name, &col.name, VertexKind::Column);
         }
 
         for con in &obj.constraints {
-            add_member(
-                g,
-                &obj_id,
-                &schema.name,
-                &obj.name,
-                &con.name,
-                VertexKind::Constraint,
-            );
+            add_member(g, &obj_id, &schema.name, &con.name, VertexKind::Constraint);
         }
 
         for idx in &obj.indexes {
-            if let Some(idx_id) = add_member(
-                g,
-                &obj_id,
-                &schema.name,
-                &obj.name,
-                &idx.name,
-                VertexKind::Index,
-            ) {
+            if let Some(idx_id) = add_member(g, &obj_id, &schema.name, &idx.name, VertexKind::Index)
+            {
                 if let Some(u) = &idx.usage {
                     g.set_usage(idx_id, to_usage(u));
                 }
@@ -323,14 +346,8 @@ fn build_schema(g: &mut Graph, schema: &SchemaDoc, packages: &mut PackageIndex) 
         }
 
         for trg in &obj.triggers {
-            let Some(trg_id) = add_member(
-                g,
-                &obj_id,
-                &schema.name,
-                &obj.name,
-                &trg.name,
-                VertexKind::Trigger,
-            ) else {
+            let Some(trg_id) = add_member(g, &obj_id, &schema.name, &trg.name, VertexKind::Trigger)
+            else {
                 continue;
             };
             // 발화 대상은 카탈로그가 알려준 사실 — 몸체 파싱 없이도 fires를 둘 수 있다.
@@ -488,15 +505,19 @@ impl PackageIndex {
 }
 
 /// 스키마의 fk 제약을 object 레벨 + column 레벨 간선으로 풀어 `edges`에 모은다.
-fn collect_foreign_key_edges(g: &mut Graph, schema: &SchemaDoc, edges: &mut Vec<Edge>) {
-    for object in &schema.objects {
-        let object_id = VertexId::object(&schema.name, &object.name);
+fn collect_foreign_key_edges(
+    g: &mut Graph,
+    names: &CatalogNames<'_>,
+    schema: &SchemaDoc,
+    edges: &mut Vec<Edge>,
+) {
+    for (object, object_id) in schema.objects.iter().zip(object_ids(schema)) {
         for constraint in object
             .constraints
             .iter()
             .filter(|constraint| constraint.kind == "fk")
         {
-            build_fk_edges(g, schema, object, constraint, &object_id, edges);
+            build_fk_edges(g, names, schema, object, constraint, &object_id, edges);
         }
     }
 }
@@ -504,6 +525,7 @@ fn collect_foreign_key_edges(g: &mut Graph, schema: &SchemaDoc, edges: &mut Vec<
 /// fk 제약 하나의 간선을 `edges`에 더한다 — 대상 테이블이 없으면 limitation만 남긴다.
 fn build_fk_edges(
     g: &mut Graph,
+    names: &CatalogNames<'_>,
     schema: &SchemaDoc,
     obj: &ObjectDoc,
     con: &ConstraintDoc,
@@ -513,26 +535,36 @@ fn build_fk_edges(
     let Some(referenced) = &con.referenced else {
         return;
     };
-    // 대상 스키마가 카탈로그에 없으면 같은 스키마로 해석한다 — SQLite처럼
-    // 스키마가 하나뿐인 DB에서 사실상 항상 맞고, 틀릴 경우는 limitations에
-    // 남길 수 있는 게 아니라 조용히 다른 정점을 가리키게 되므로 이름이
-    // 존재하는지 검사해 없으면 limitation을 남긴다.
-    let target_schema = referenced
-        .schema
-        .clone()
-        .unwrap_or_else(|| schema.name.clone());
-    let target_id = VertexId::object(&target_schema, &referenced.table);
-    if g.vertex(&target_id).is_none() {
-        g.add_limitation(format!(
-            "foreign key {}.{} -> {} could not be resolved to a collected table; no edge inferred",
-            schema.name, obj.name, target_id
-        ));
-        return;
-    }
+    let resolved = resolve_foreign_key(g, names, &schema.name, obj_id, con);
+    let target = match resolved.target {
+        Some(Found::One(target)) => target,
+        Some(Found::Ambiguous(count)) => {
+            g.add_limitation(format!(
+                "foreign key {}.{} -> {} matches {count} collected tables that differ only in letter case; no edge inferred",
+                schema.name, obj.name, referenced.table
+            ));
+            return;
+        }
+        Some(Found::Missing) | None => {
+            let target_schema = referenced.schema.as_deref().unwrap_or(&schema.name);
+            g.add_limitation(format!(
+                "foreign key {}.{} -> {} could not be resolved to a collected table; no edge inferred",
+                schema.name,
+                obj.name,
+                VertexId::object(target_schema, &referenced.table)
+            ));
+            return;
+        }
+    };
+    let remote_names: Vec<&str> = resolved
+        .remote
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
 
     edges.push(Edge {
         from: obj_id.clone(),
-        to: target_id.clone(),
+        to: target.id.clone(),
         kind: EdgeKind::References,
         evidence: vec![Evidence {
             layer: EvidenceLayer::Catalog,
@@ -542,34 +574,90 @@ fn build_fk_edges(
                 schema.name,
                 obj.name,
                 con.columns.join(","),
-                target_schema,
-                referenced.table,
-                referenced.columns.join(",")
+                target.schema,
+                target.object.name,
+                remote_names.join(",")
             ),
         }],
     });
 
-    for (local, remote) in con.columns.iter().zip(referenced.columns.iter()) {
-        if remote.is_empty() {
-            // 대상 컬럼을 카탈로그가 안 알려주면(암시적 PK 참조) 컬럼 간선을
-            // 만들지 않는다 — object 간선은 이미 있다.
-            continue;
+    // 개수가 다르면 어느 컬럼끼리 짝인지 모른다. 앞에서부터 짝지으면 없는 참조를 사실로 만든다.
+    if con.columns.len() != remote_names.len() {
+        g.add_limitation(format!(
+            "foreign key {} on {obj_id}: {} local column(s) but {} referenced column(s) are known; column edges omitted",
+            con.name,
+            con.columns.len(),
+            remote_names.len()
+        ));
+        return;
+    }
+    let mut unknown = Vec::new();
+    for ((local, local_id), (remote, remote_id)) in
+        con.columns.iter().zip(resolved.local).zip(&resolved.remote)
+    {
+        if local_id.is_none() {
+            unknown.push(format!("{}.{local}", obj.name));
         }
-        let Some(local_id) = member_id(g, obj_id, local, VertexKind::Column) else {
-            continue;
-        };
-        let Some(remote_id) = member_id(g, &target_id, remote, VertexKind::Column) else {
+        if remote_id.is_none() {
+            unknown.push(format!("{}.{remote}", target.object.name));
+        }
+        let (Some(from), Some(to)) = (local_id, remote_id.clone()) else {
             continue;
         };
         edges.push(Edge {
-            from: local_id,
-            to: remote_id,
+            from,
+            to,
             kind: EdgeKind::References,
             evidence: vec![Evidence {
                 layer: EvidenceLayer::Catalog,
                 detail: format!("fk {}: {} -> {}", con.name, local, remote),
             }],
         });
+    }
+    if !unknown.is_empty() {
+        g.add_limitation(format!(
+            "foreign key {} on {obj_id}: column(s) {} are not in the collected columns; their column edges are omitted",
+            con.name,
+            unknown.join(", ")
+        ));
+    }
+}
+
+/// 컬럼의 `data_type`이 수집한 타입을 가리키면 타입 사용 간선을 모은다.
+///
+/// 카탈로그가 타입 이름을 알려준 사실이라 근거는 catalog다. 내장 타입은 정점이 없어 지나간다.
+fn collect_type_edges(
+    g: &mut Graph,
+    names: &CatalogNames<'_>,
+    schema: &SchemaDoc,
+    edges: &mut Vec<Edge>,
+) {
+    for (object, object_id) in schema.objects.iter().zip(object_ids(schema)) {
+        for column in &object.columns {
+            let target = match names.data_type(&schema.name, &column.data_type) {
+                Found::One(target) => target,
+                Found::Missing => continue,
+                Found::Ambiguous(count) => {
+                    g.add_limitation(format!(
+                        "column {object_id}.{} has type {}, which matches {count} collected types; no edge inferred",
+                        column.name, column.data_type
+                    ));
+                    continue;
+                }
+            };
+            let Some(from) = names.column(g, &object_id, &column.name) else {
+                continue;
+            };
+            edges.push(Edge {
+                from,
+                to: target.id.clone(),
+                kind: EdgeKind::UsesType,
+                evidence: vec![Evidence {
+                    layer: EvidenceLayer::Catalog,
+                    detail: format!("column {} has type {}", column.name, column.data_type),
+                }],
+            });
+        }
     }
 }
 
@@ -594,11 +682,12 @@ fn add_member(
     g: &mut Graph,
     obj_id: &VertexId,
     schema: &str,
-    obj: &str,
     name: &str,
     kind: VertexKind,
 ) -> Option<VertexId> {
-    let base = VertexId::member(schema, obj, name);
+    // 갈라진 객체의 멤버도 그 id 아래(`t@type.c`)에 두어 테이블 `t`의 컬럼과 섞이지 않게 한다.
+    // 한 부분 id는 이름 하나를 escape한 것이라 `VertexId::member`와 같은 표기가 된다.
+    let base = VertexId::from_raw(&format!("{obj_id}.{}", VertexId::schema(name)));
     let suffix = match kind {
         VertexKind::Column => "column",
         VertexKind::Constraint => "constraint",
@@ -891,6 +980,251 @@ mod tests {
             vec![VertexId::member("main", "customers", "id")]
         );
         assert!(fk.complete);
+    }
+
+    fn catalog(value: serde_json::Value) -> CatalogDocument {
+        let mut document = serde_json::json!({
+            "version": 1, "reader": "test", "limitations": []
+        });
+        for (key, field) in value.as_object().unwrap() {
+            document[key] = field.clone();
+        }
+        for schema in document["schemas"].as_array_mut().unwrap() {
+            schema["routines"] = serde_json::json!([]);
+        }
+        serde_json::from_value(document).unwrap()
+    }
+
+    fn table(
+        name: &str,
+        columns: &[(&str, u32)],
+        constraints: serde_json::Value,
+    ) -> serde_json::Value {
+        let columns: Vec<_> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, (name, pk))| {
+                serde_json::json!({"name": name, "data_type": "INTEGER", "nullable": true,
+                    "ordinal": i + 1, "pk_position": pk})
+            })
+            .collect();
+        serde_json::json!({"name": name, "kind": "table", "columns": columns,
+            "constraints": constraints, "indexes": [], "triggers": []})
+    }
+
+    fn foreign_key(columns: &[&str], table: &str, remote: &[&str]) -> serde_json::Value {
+        serde_json::json!([{"name": "fk", "kind": "fk", "columns": columns,
+            "referenced": {"table": table, "columns": remote}}])
+    }
+
+    fn references(graph: &Graph) -> Vec<String> {
+        let mut found: Vec<_> = graph
+            .edges()
+            .iter()
+            .filter(|edge| edge.kind == EdgeKind::References)
+            .map(|edge| format!("{} -> {}", edge.from, edge.to))
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// PK 선언 순서(b, a)가 컬럼 순서와 달라도 x→b, y→a로 짝짓는다. 수집기가 빈 이름을 하나만
+    /// 싣거나 컬럼 수만큼 실어도 같다.
+    #[test]
+    fn 생략한_복합_fk는_pk_순서로_짝짓고_개수가_다르면_컬럼_간선을_뺀다() {
+        let document = |local: &[&str], remote: &[&str]| {
+            catalog(
+                serde_json::json!({"dialect": "sqlite", "schemas": [{"name": "main", "objects": [
+                    table("p", &[("a", 2), ("b", 1)], serde_json::json!([])),
+                    table("c", &[("x", 0), ("y", 0)], foreign_key(local, "p", remote)),
+                ]}]}),
+            )
+        };
+        for remote in [&["", ""][..], &[""][..], &[][..]] {
+            let mut doc = document(&["x", "y"], remote);
+            doc.context = Some(CollectionContext {
+                source_id: "test".into(),
+                database: None,
+                schema_filter: None,
+                catalog_complete: true,
+                lower_case_table_names: None,
+                collation: None,
+            });
+            let graph = document_to_graph(&doc);
+            assert_eq!(
+                references(&graph),
+                [
+                    "main.c -> main.p",
+                    "main.c.x -> main.p.b",
+                    "main.c.y -> main.p.a"
+                ],
+                "{remote:?}"
+            );
+            let key = &graph.schema_metadata().unwrap().foreign_keys
+                [&VertexId::member("main", "c", "fk")];
+            let targets: Vec<_> = key.target_columns.iter().map(|id| id.as_str()).collect();
+            assert_eq!(targets, ["main.p.b", "main.p.a"]);
+            assert!(key.complete);
+        }
+        let graph = document_to_graph(&document(&["x"], &[""]));
+        assert_eq!(references(&graph), ["main.c -> main.p"]);
+        assert!(graph
+            .limitations()
+            .iter()
+            .any(|note| note.contains("1 local column(s) but 2 referenced")));
+    }
+
+    #[test]
+    fn fk_이름은_방언_규칙이_증명할_때만_대소문자를_무시한다() {
+        let document = |dialect: &str, context: Option<serde_json::Value>| {
+            let mut value = serde_json::json!({"dialect": dialect, "schemas": [{"name": "s", "objects": [
+                table("parent", &[("id", 1)], serde_json::json!([])),
+                table("c", &[("x", 0)], foreign_key(&["X"], "Parent", &["ID"])),
+            ]}]});
+            if let Some(mut context) = context {
+                context["source_id"] = "t".into();
+                context["catalog_complete"] = true.into();
+                value["context"] = context;
+            }
+            catalog(value)
+        };
+        let linked = ["s.c -> s.parent", "s.c.x -> s.parent.id"];
+        for (dialect, context) in [
+            ("sqlite", None),
+            (
+                "mysql",
+                Some(serde_json::json!({"lower_case_table_names": 1})),
+            ),
+            (
+                "sqlserver",
+                Some(serde_json::json!({"collation": "Latin1_General_100_CI_AS"})),
+            ),
+        ] {
+            let graph = document_to_graph(&document(dialect, context));
+            assert_eq!(references(&graph), linked, "{dialect}");
+        }
+        for (dialect, context) in [
+            ("postgres", None),
+            (
+                "mysql",
+                Some(serde_json::json!({"lower_case_table_names": 0})),
+            ),
+            (
+                "sqlserver",
+                Some(serde_json::json!({"collation": "Latin1_General_100_CS_AS"})),
+            ),
+        ] {
+            let graph = document_to_graph(&document(dialect, context));
+            assert!(references(&graph).is_empty(), "{dialect}");
+            assert!(graph
+                .limitations()
+                .iter()
+                .any(|note| note.contains("no edge inferred")));
+        }
+        // SQLite는 ASCII만 접는다. 접은 후보가 둘이면 고르지 않는다.
+        let objects = |names: [&str; 2], target: &str| {
+            catalog(
+                serde_json::json!({"dialect": "sqlite", "schemas": [{"name": "s", "objects": [
+                    table(names[0], &[("id", 1)], serde_json::json!([])),
+                    table(names[1], &[("id", 1)], serde_json::json!([])),
+                    table("c", &[("x", 0)], foreign_key(&["x"], target, &["id"])),
+                ]}]}),
+            )
+        };
+        let graph = document_to_graph(&objects(["É", "z"], "é"));
+        assert!(references(&graph).is_empty());
+        let graph = document_to_graph(&objects(["aB", "Ab"], "ab"));
+        assert!(references(&graph).is_empty());
+        assert!(graph
+            .limitations()
+            .iter()
+            .any(|note| note.contains("matches 2 collected tables")));
+    }
+
+    #[test]
+    fn 수집되지_않은_fk_컬럼은_한계로_남는다() {
+        let graph = document_to_graph(&catalog(
+            serde_json::json!({"dialect": "postgres", "schemas": [
+            {"name": "s", "objects": [
+                table("p", &[("id", 1)], serde_json::json!([])),
+                table("c", &[("x", 0)], foreign_key(&["x"], "p", &["hidden"])),
+            ]}]}),
+        ));
+        assert_eq!(references(&graph), ["s.c -> s.p"]);
+        assert!(graph
+            .limitations()
+            .iter()
+            .any(|note| note.contains("p.hidden")));
+    }
+
+    /// 객체 순서가 달라도 관계가 기본 id를 갖고, 타입·시퀀스는 갈라져 살아남는다.
+    #[test]
+    fn 이름이_같은_다른_종류의_객체는_id를_나눈다() {
+        let other = |kind: &str| {
+            let mut object = table("t", &[("street", 0)], serde_json::json!([]));
+            object["kind"] = kind.into();
+            object
+        };
+        for kind in ["type", "sequence"] {
+            let split = format!("s.t@{kind}");
+            let mut objects = vec![other(kind), table("t", &[("id", 1)], serde_json::json!([]))];
+            for _ in 0..2 {
+                objects.reverse();
+                let graph = document_to_graph(&catalog(serde_json::json!({
+                    "dialect": "db2", "schemas": [{"name": "s", "objects": objects}]
+                })));
+                let kind_of = |id: &str| graph.vertex(&VertexId::from_raw(id)).map(|v| v.kind);
+                assert_eq!(kind_of("s.t"), Some(VertexKind::Table));
+                assert_eq!(kind_of(&split), Some(object_kind(kind).0));
+                assert!(kind_of("s.t.id").is_some() && kind_of("s.t.street").is_none());
+                assert!(kind_of(&format!("{split}.street")).is_some());
+                assert!(graph
+                    .limitations()
+                    .iter()
+                    .any(|note| note.contains("object id collision")));
+            }
+        }
+    }
+
+    #[test]
+    fn 컬럼_타입은_수집한_타입에_연결된다() {
+        let mut orders = table(
+            "orders",
+            &[("a", 0), ("b", 0), ("c", 0), ("d", 0)],
+            serde_json::json!([]),
+        );
+        for (i, data_type) in ["app.mood[]", "money_kind", "integer", "shared"]
+            .iter()
+            .enumerate()
+        {
+            orders["columns"][i]["data_type"] = (*data_type).into();
+        }
+        let ty = |name: &str| {
+            serde_json::json!({"name": name, "kind": "type", "columns": [],
+            "constraints": [], "indexes": [], "triggers": []})
+        };
+        let graph = document_to_graph(&catalog(
+            serde_json::json!({"dialect": "postgres", "schemas": [
+                {"name": "app", "objects": [orders, ty("mood"), ty("money_kind")]},
+                {"name": "x", "objects": [ty("shared"), ty("mood")]},
+                {"name": "y", "objects": [ty("shared")]},
+            ]}),
+        ));
+        let mut uses: Vec<_> = graph
+            .edges()
+            .iter()
+            .filter(|edge| edge.kind == EdgeKind::UsesType)
+            .map(|edge| format!("{} -> {}", edge.from, edge.to))
+            .collect();
+        uses.sort();
+        assert_eq!(
+            uses,
+            ["app.orders.a -> app.mood", "app.orders.b -> app.money_kind"]
+        );
+        assert!(graph
+            .limitations()
+            .iter()
+            .any(|note| note.contains("matches 2 collected types")));
     }
 
     #[test]

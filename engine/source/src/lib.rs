@@ -12,6 +12,7 @@ pub mod document;
 pub mod graph;
 pub mod imports;
 pub mod mysql;
+pub mod names;
 pub mod ndjson;
 pub mod postgres;
 pub mod sql_files;
