@@ -149,8 +149,18 @@ fn collect<T: Clone>(
     name: impl Fn(&T) -> &str,
     same: impl Fn(&T, &T) -> bool,
 ) -> CollectionDelta<T> {
-    let old_by: BTreeMap<&str, &T> = old.iter().map(|x| (name(x), x)).collect();
-    let new_by: BTreeMap<&str, &T> = new.iter().map(|x| (name(x), x)).collect();
+    collect_keyed(old, new, |item| (name(item), ""), same)
+}
+
+/// (이름, 종류)로 대응되는 컬렉션을 비교한다. 변경 항목에는 이름만 싣는다.
+fn collect_keyed<T: Clone>(
+    old: &[T],
+    new: &[T],
+    key: impl Fn(&T) -> (&str, &str),
+    same: impl Fn(&T, &T) -> bool,
+) -> CollectionDelta<T> {
+    let old_by: BTreeMap<(&str, &str), &T> = old.iter().map(|x| (key(x), x)).collect();
+    let new_by: BTreeMap<(&str, &str), &T> = new.iter().map(|x| (key(x), x)).collect();
     let mut delta = CollectionDelta {
         added: Vec::new(),
         removed: Vec::new(),
@@ -159,7 +169,7 @@ fn collect<T: Clone>(
     for (n, nv) in &new_by {
         match old_by.get(n) {
             Some(ov) if !same(ov, nv) => delta.changed.push(PairChange {
-                name: (*n).to_owned(),
+                name: n.0.to_owned(),
                 old: (*ov).clone(),
                 new: (*nv).clone(),
             }),
@@ -392,10 +402,10 @@ fn object_change(
         new: new.kind.clone(),
     });
     let columns = collect(&old.columns, &new.columns, |c| &c.name, |a, b| a == b);
-    let constraints = collect(
+    let constraints = collect_keyed(
         &old.constraints,
         &new.constraints,
-        |c| &c.name,
+        ConstraintDoc::identity,
         |a, b| a == b,
     );
     let indexes = collect(

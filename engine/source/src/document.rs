@@ -128,6 +128,14 @@ pub struct ConstraintDoc {
     pub referenced: Option<ReferencedDoc>,
 }
 
+impl ConstraintDoc {
+    /// 한 테이블 안에서 제약을 가르는 키. MariaDB는 이름이 같은 UNIQUE·FK·CHECK를 함께 허용하므로
+    /// 이름만 쓰면 하나가 다른 하나를 덮는다.
+    pub fn identity(&self) -> (&str, &str) {
+        (&self.name, &self.kind)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReferencedDoc {
     /// 대상 스키마. 카탈로그가 알려주지 않으면 None — 같은 스키마로 추정하지

@@ -59,9 +59,13 @@ pub(crate) fn decode_document(mut value: Value) -> Result<CatalogDocument, Strin
         if required_features(&value).contains("external-queries-v1") {
             return Err("external query records require catalog v2 and external-queries-v1".into());
         }
-        // v1은 이 키를 요구하지 않지만, 생산자가 적었으면 "모르면 읽지 말라"는 뜻은 버전과 무관하다.
+        // v1에는 이 협상이 없다(schemas/catalog-v1.schema.json). 무시하면 "모르면 읽지 말라"는 생산자의
+        // 요구가 사라지고, 아는 이름만 받아 주면 스키마와 엔진의 답이 달라진다.
         if value.get("required_features").is_some() {
-            declared_features(&value)?;
+            return Err(
+                "catalog v1 does not define 'required_features'; emit version 2 to declare features"
+                    .into(),
+            );
         }
     }
     if version == 2 {
@@ -77,18 +81,21 @@ pub(crate) fn decode_document(mut value: Value) -> Result<CatalogDocument, Strin
     }
     let doc: CatalogDocument = serde_json::from_value(value)
         .map_err(|error| format!("invalid catalog fields: {error}"))?;
-    // 서버가 내는 값은 0·1·2뿐이다. 다른 값을 "0이 아니면 접는다"로 읽으면 근거 없는 규칙이 된다.
-    if let Some(value) = doc
-        .context
-        .as_ref()
-        .and_then(|context| context.lower_case_table_names)
-        .filter(|value| *value > 2)
-    {
-        return Err(format!(
-            "context.lower_case_table_names is {value}; MySQL and MariaDB report 0, 1 or 2"
-        ));
+    if let Some(context) = &doc.context {
+        validate_context(context)?;
     }
     Ok(doc)
+}
+
+/// JSON의 context와 NDJSON의 헤더·마지막 레코드의 context가 함께 지키는 값 범위다.
+pub(crate) fn validate_context(context: &crate::document::CollectionContext) -> Result<(), String> {
+    // 서버가 내는 값은 0·1·2뿐이다. 다른 값을 "0이 아니면 접는다"로 읽으면 근거 없는 규칙이 된다.
+    match context.lower_case_table_names {
+        Some(value) if value > 2 => Err(format!(
+            "context.lower_case_table_names is {value}; MySQL and MariaDB report 0, 1 or 2"
+        )),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn finish_document(
@@ -149,8 +156,12 @@ fn duplicate_record_notes(doc: &CatalogDocument) -> Vec<String> {
         for object in &schema.objects {
             *counts.entry("column").or_default() +=
                 duplicate_count(object.columns.iter().map(|column| &column.name));
-            *counts.entry("constraint").or_default() +=
-                duplicate_count(object.constraints.iter().map(|constraint| &constraint.name));
+            *counts.entry("constraint").or_default() += duplicate_count(
+                object
+                    .constraints
+                    .iter()
+                    .map(crate::document::ConstraintDoc::identity),
+            );
             *counts.entry("index").or_default() +=
                 duplicate_count(object.indexes.iter().map(|index| &index.name));
             *counts.entry("trigger").or_default() +=
@@ -459,6 +470,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn constraints_of_different_kinds_may_share_a_name() {
+        let read = |kinds: [&str; 2]| {
+            let constraints =
+                kinds.map(|kind| json!({"name": "dup", "kind": kind, "columns": ["a"]}));
+            let table = json!({"name":"t", "kind":"table", "columns":[], "constraints":constraints,
+                "indexes":[], "triggers":[]});
+            let schemas = json!([{"name":"main", "objects":[table], "routines":[]}]);
+            let doc = document_from_value(document_with(json!({ "schemas": schemas }))).unwrap();
+            assert_eq!(doc.schemas[0].objects[0].constraints.len(), 2);
+            doc.limitations
+        };
+        assert!(read(["unique", "fk"]).is_empty());
+        assert!(!read(["fk", "fk"]).is_empty());
+    }
+
     fn document_with(extra: Value) -> Value {
         let mut value = json!({
             "version": 1, "dialect": "mysql", "reader": "t", "schemas": [], "limitations": []
@@ -470,16 +497,19 @@ mod tests {
     }
 
     #[test]
-    fn v1_documents_cannot_require_an_unknown_feature() {
-        let error = document_from_value(document_with(json!({"required_features": ["future-v9"]})))
-            .unwrap_err();
-        assert!(error.contains("future-v9"), "{error}");
-        assert!(
-            document_from_value(document_with(json!({"required_features": "usage-v1"}))).is_err()
-        );
-        assert!(
-            document_from_value(document_with(json!({"required_features": ["usage-v1"]}))).is_ok()
-        );
+    fn v1_documents_cannot_declare_required_features() {
+        // 아는 이름이나 빈 목록도 v1에는 없는 키다. schemas/catalog-v1.schema.json과 답이 같아야 한다.
+        for features in [
+            json!(["future-v9"]),
+            json!(["usage-v1"]),
+            json!([]),
+            json!("usage-v1"),
+            json!(null),
+        ] {
+            let value = document_with(json!({ "required_features": features }));
+            let error = document_from_value(value).unwrap_err();
+            assert!(error.contains("required_features"), "{error}");
+        }
         assert!(document_from_value(document_with(json!({}))).is_ok());
     }
 

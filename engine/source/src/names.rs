@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use schemagraph_core::{EdgeKind, Graph, VertexId, VertexKind};
 
-use crate::document::{CatalogDocument, ObjectDoc, SchemaDoc};
+use crate::document::{CatalogDocument, ConstraintDoc, ObjectDoc, SchemaDoc};
 
 /// 이름 두 개를 같은 것으로 보는 규칙.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,8 +92,40 @@ pub(crate) fn object_kind(kind: &str) -> (VertexKind, &'static str) {
     }
 }
 
-fn is_relation(object: &ObjectDoc) -> bool {
-    !matches!(object.kind.as_str(), "sequence" | "type")
+/// 이름이 겹친 객체 가운데 기본 id를 가질 순서. 관계가 먼저다.
+///
+/// 문서의 배열 순서로 정하면 같은 카탈로그를 다른 순서로 적은 두 문서에서 id가 뒤바뀌어 없는 변경이
+/// 보고된다. 모든 종류에 서로 다른 순위를 주어 순서가 끼어들 자리를 없앤다.
+fn base_id_rank(kind: VertexKind) -> u8 {
+    match kind {
+        VertexKind::Table => 0,
+        VertexKind::View => 1,
+        VertexKind::MaterializedView => 2,
+        VertexKind::Synonym => 3,
+        VertexKind::Sequence => 4,
+        _ => 5,
+    }
+}
+
+/// 같은 이름의 제약 가운데 기본 id를 갖지 못하는 제약이면 id에 붙일 종류다.
+///
+/// 키 제약(PK·UNIQUE)이 기본 id를 갖는다. 그래야 이름이 같은 FK를 지우거나 더할 때 남은 제약의 id가
+/// 움직이지 않는다.
+pub(crate) fn constraint_suffix<'a>(
+    object: &ObjectDoc,
+    constraint: &'a ConstraintDoc,
+) -> Option<&'a str> {
+    fn rank(kind: &str) -> (u8, &str) {
+        let known = ["pk", "unique", "check", "fk"];
+        let position = known.iter().position(|name| *name == kind);
+        (position.unwrap_or(known.len()) as u8, kind)
+    }
+    let own = rank(&constraint.kind);
+    object
+        .constraints
+        .iter()
+        .any(|other| other.name == constraint.name && rank(&other.kind) < own)
+        .then_some(constraint.kind.as_str())
 }
 
 /// 스키마 객체들의 정점 id를 `schema.objects`와 같은 순서로 돌려준다.
@@ -103,12 +135,12 @@ fn is_relation(object: &ObjectDoc) -> bool {
 /// 사라지지 않고 문서의 객체 순서도 id를 바꾸지 않는다.
 pub fn object_ids(schema: &SchemaDoc) -> Vec<VertexId> {
     let mut holders: BTreeMap<&str, VertexKind> = BTreeMap::new();
-    let relations = schema.objects.iter().filter(|object| is_relation(object));
-    let others = schema.objects.iter().filter(|object| !is_relation(object));
-    for object in relations.chain(others) {
-        holders
-            .entry(&object.name)
-            .or_insert(object_kind(&object.kind).0);
+    for object in &schema.objects {
+        let kind = object_kind(&object.kind).0;
+        let holder = holders.entry(&object.name).or_insert(kind);
+        if base_id_rank(kind) < base_id_rank(*holder) {
+            *holder = kind;
+        }
     }
     schema
         .objects

@@ -1044,6 +1044,61 @@ mod tests {
     }
 
     #[test]
+    fn a_foreign_key_that_shares_its_name_is_reviewed_on_its_own() {
+        // MariaDB는 한 테이블에서 UNIQUE와 FK가 같은 이름을 쓸 수 있다.
+        let document = |foreign_key: Option<&str>| -> source::CatalogDocument {
+            let mut constraints =
+                vec![serde_json::json!({"name":"dup","kind":"unique","columns":["a"]})];
+            constraints.extend(foreign_key.map(|table| {
+                serde_json::json!({"name":"dup","kind":"fk","columns":["a"],
+                    "referenced":{"table":table,"columns":["id"]}})
+            }));
+            let table = |name: &str, column: &str, constraints: serde_json::Value| {
+                serde_json::json!({"name":name,"kind":"table","columns":[{"name":column,
+                    "data_type":"int","nullable":false,"ordinal":1,"pk_position":0}],
+                    "constraints":constraints,"indexes":[],"triggers":[]})
+            };
+            serde_json::from_value(serde_json::json!({
+                "version":1, "reader":"test", "dialect":"mysql", "limitations":[],
+                "schemas":[{"name":"app","routines":[],"objects":[
+                    table("p", "id", serde_json::json!([])),
+                    table("q", "id", serde_json::json!([])),
+                    table("t", "a", constraints.into())
+                ]}]
+            }))
+            .unwrap()
+        };
+        let review = |old: &source::CatalogDocument, new: &source::CatalogDocument| {
+            let before = super::super::analyze_document(old, false);
+            let after = super::super::analyze_document(new, false);
+            let mut changes = Changes {
+                before: &before,
+                after: &after,
+                items: vec![],
+                details: BTreeMap::new(),
+                notes: vec![],
+            };
+            changes
+                .collect(&source::diff::diff_documents(old, new), old, new)
+                .unwrap();
+            let change = changes
+                .items
+                .iter()
+                .find(|change| change.kind == "constraints-changed")
+                .map(|change| changes.details[change].clone());
+            change.unwrap_or_default()
+        };
+        let dropped = review(&document(Some("p")), &document(None));
+        assert_eq!(dropped["removed"][0]["kind"], "fk", "{dropped}");
+        assert_eq!(dropped["changed"], serde_json::json!([]));
+        let retargeted = review(&document(Some("p")), &document(Some("q")));
+        assert_eq!(retargeted["changed"][0]["name"], "dup", "{retargeted}");
+        assert_eq!(retargeted["changed"][0]["old"]["referenced"]["table"], "p");
+        assert_eq!(retargeted["changed"][0]["new"]["referenced"]["table"], "q");
+        assert!(review(&document(Some("p")), &document(Some("p"))).is_null());
+    }
+
+    #[test]
     fn dependency_fingerprint_keeps_all_sources_and_change_directions() {
         let mut old: source::CatalogDocument = serde_json::from_value(serde_json::json!({
             "version": 1,

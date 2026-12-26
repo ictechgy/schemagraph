@@ -11,7 +11,7 @@ use schemagraph_core::{
 use std::collections::BTreeMap;
 
 use crate::document::*;
-use crate::names::{object_ids, object_kind, CatalogNames, Found, NamedObject};
+use crate::names::{constraint_suffix, object_ids, object_kind, CatalogNames, Found, NamedObject};
 
 /// document를 그래프로 바꾼다. document의 limitations를 그대로 계승한다.
 pub fn document_to_graph(doc: &CatalogDocument) -> Graph {
@@ -121,9 +121,7 @@ fn attach_schema_metadata(graph: &mut Graph, names: &CatalogNames<'_>, doc: &Cat
                 .iter()
                 .filter(|constraint| constraint.kind == "fk")
             {
-                let Some(constraint_id) =
-                    member_id(graph, &table, &constraint.name, VertexKind::Constraint)
-                else {
+                let Some(constraint_id) = constraint_id(graph, object, &table, constraint) else {
                     continue;
                 };
                 let resolved = resolve_foreign_key(graph, names, &schema.name, &table, constraint);
@@ -295,6 +293,36 @@ fn member_id(graph: &Graph, table: &VertexId, name: &str, kind: VertexKind) -> O
         .map(|vertex| vertex.id.clone())
 }
 
+/// 제약의 정점. 이름이 같은 다른 종류의 제약이 있으면 [`constraint_suffix`]로 갈라진 id다.
+fn constraint_id(
+    graph: &Graph,
+    object: &ObjectDoc,
+    table: &VertexId,
+    constraint: &ConstraintDoc,
+) -> Option<VertexId> {
+    let base = member_base(table, &constraint.name);
+    let candidates = match constraint_suffix(object, constraint) {
+        Some(kind) => vec![split_id(&base, kind)],
+        None => vec![base.clone(), split_id(&base, "constraint")],
+    };
+    candidates.into_iter().find(|id| {
+        graph
+            .vertex(id)
+            .is_some_and(|vertex| vertex.kind == VertexKind::Constraint)
+    })
+}
+
+/// 멤버의 기본 id. 갈라진 객체의 멤버도 그 id 아래(`t@type.c`)에 두어 테이블 `t`의 컬럼과 섞이지 않게 한다.
+/// 한 부분 id는 이름 하나를 escape한 것이라 `VertexId::member`와 같은 표기가 된다.
+fn member_base(object: &VertexId, name: &str) -> VertexId {
+    VertexId::from_raw(&format!("{object}.{}", VertexId::schema(name)))
+}
+
+/// 이름이 겹친 정점을 가르는 `기본id@종류`. `@`는 SQL 식별자에 못 쓰는 문자라 추가 충돌이 거의 없다.
+fn split_id(base: &VertexId, kind: &str) -> VertexId {
+    VertexId::from_raw(&format!("{base}@{kind}"))
+}
+
 fn build_schema(g: &mut Graph, schema: &SchemaDoc, packages: &mut PackageIndex) {
     let schema_id = VertexId::schema(&schema.name);
     g.add_vertex(Vertex {
@@ -332,8 +360,29 @@ fn build_schema(g: &mut Graph, schema: &SchemaDoc, packages: &mut PackageIndex) 
             add_member(g, &obj_id, &schema.name, &col.name, VertexKind::Column);
         }
 
-        for con in &obj.constraints {
+        // 기본 id의 주인을 먼저 넣어 문서의 제약 순서가 id를 바꾸지 않게 한다.
+        let (split, held): (Vec<_>, Vec<_>) = obj
+            .constraints
+            .iter()
+            .partition(|con| constraint_suffix(obj, con).is_some());
+        for con in held {
             add_member(g, &obj_id, &schema.name, &con.name, VertexKind::Constraint);
+        }
+        for con in split {
+            let base = member_base(&obj_id, &con.name);
+            let id = split_id(&base, &con.kind);
+            g.add_limitation(format!(
+                "member id collision: {base} names more than one kind of constraint; the {} constraint is split into {id}",
+                con.kind
+            ));
+            insert_member(
+                g,
+                &obj_id,
+                &schema.name,
+                &con.name,
+                VertexKind::Constraint,
+                &id,
+            );
         }
 
         for idx in &obj.indexes {
@@ -365,18 +414,33 @@ fn build_schema(g: &mut Graph, schema: &SchemaDoc, packages: &mut PackageIndex) 
 
     // 멤버는 두 번째 패스에서 만든다 — 정렬상 멤버가 부모 패키지보다
     // 먼저 오면 find_package가 실패해 스키마 직속으로 잘못 귀속된다.
-    for routine in schema
+    // 이름이 같은 루틴의 기본 id와 멤버의 부모가 문서의 배열 순서에 달리지 않게 종류와 이름으로 정렬한다.
+    // 패키지인 멤버는 다른 멤버의 부모가 될 수 있어 멤버 가운데 맨 앞에 둔다.
+    let mut routines: Vec<_> = schema
         .routines
         .iter()
-        .filter(|r| r.member_of.is_none())
-        .chain(schema.routines.iter().filter(|r| r.member_of.is_some()))
-    {
-        let kind = match routine.kind.as_str() {
-            "procedure" => VertexKind::Procedure,
-            "package" => VertexKind::Package,
-            "query" => VertexKind::Query,
-            _ => VertexKind::Function,
-        };
+        .map(|routine| {
+            let (rank, kind) = match routine.kind.as_str() {
+                "procedure" => (1, VertexKind::Procedure),
+                "package" => (2, VertexKind::Package),
+                "query" => (3, VertexKind::Query),
+                _ => (0, VertexKind::Function),
+            };
+            let rank = match (&routine.member_of, kind) {
+                (Some(_), VertexKind::Package) => 0,
+                (Some(_), _) => rank + 1,
+                (None, _) => rank,
+            };
+            let order = (
+                routine.member_of.as_deref(),
+                routine.name.as_str(),
+                routine.signature.as_deref(),
+            );
+            ((routine.member_of.is_some(), rank, order), kind, routine)
+        })
+        .collect();
+    routines.sort_by_key(|(order, _, _)| *order);
+    for (_, kind, routine) in routines {
         // 함수와 프로시저는 같은 이름을 공유할 수 있다(MySQL) — member와
         // 같은 규칙으로 충돌을 분리해 나중 정점이 조용히 드랍되지 않게 한다.
         let suffix = match kind {
@@ -685,9 +749,7 @@ fn add_member(
     name: &str,
     kind: VertexKind,
 ) -> Option<VertexId> {
-    // 갈라진 객체의 멤버도 그 id 아래(`t@type.c`)에 두어 테이블 `t`의 컬럼과 섞이지 않게 한다.
-    // 한 부분 id는 이름 하나를 escape한 것이라 `VertexId::member`와 같은 표기가 된다.
-    let base = VertexId::from_raw(&format!("{obj_id}.{}", VertexId::schema(name)));
+    let base = member_base(obj_id, name);
     let suffix = match kind {
         VertexKind::Column => "column",
         VertexKind::Constraint => "constraint",
@@ -696,14 +758,25 @@ fn add_member(
         _ => "member",
     };
     let id = resolve_collision(g, base, name, kind, suffix, "member")?;
+    insert_member(g, obj_id, schema, name, kind, &id);
+    Some(id)
+}
+
+fn insert_member(
+    g: &mut Graph,
+    obj_id: &VertexId,
+    schema: &str,
+    name: &str,
+    kind: VertexKind,
+    id: &VertexId,
+) {
     g.add_vertex(Vertex {
         id: id.clone(),
         kind,
         name: name.to_owned(),
         schema: schema.to_owned(),
     });
-    g.add_edge(contains(obj_id, &id));
-    Some(id)
+    g.add_edge(contains(obj_id, id));
 }
 
 /// id가 이미 점유됐을 때의 분리 규칙 — member·routine 정점이 공유한다.
@@ -1495,10 +1568,9 @@ mod tests {
     }
 
     #[test]
-    fn 패키지인_멤버는_만들어진_뒤의_멤버부터_부모가_된다() {
+    fn 패키지인_멤버는_문서_순서와_무관하게_부모가_된다() {
         let mut doc = doc_with_fk();
-        // 멤버 패스는 문서 순서다. 패키지 inner가 생기기 전의 early는 귀속처가 없고,
-        // 그 뒤의 late는 outer 아래에 생긴 inner를 이름으로 찾는다.
+        // 패키지인 멤버를 먼저 만들어, 문서에서 inner보다 앞선 early도 뒤에 온 late와 같은 부모를 찾는다.
         doc.schemas[0].routines = vec![
             package_member("early", "inner"),
             package("inner", Some("outer")),
@@ -1510,10 +1582,148 @@ mod tests {
         assert_eq!(g.vertex(&inner).map(|v| v.kind), Some(VertexKind::Package));
         assert_eq!(contains_parents(&g, &inner), ["main.outer"]);
         let early = VertexId::member("main", "inner", "early");
-        assert_eq!(contains_parents(&g, &early), ["main"]);
+        assert_eq!(contains_parents(&g, &early), ["main.outer.inner"]);
         let late = VertexId::member("main", "inner", "late");
         assert_eq!(contains_parents(&g, &late), ["main.outer.inner"]);
-        assert_eq!(orphan_member_notes(&g), 1);
+        assert_eq!(orphan_member_notes(&g), 0);
+    }
+
+    /// 모든 배열을 뒤집은 문서.
+    fn reversed(mut doc: CatalogDocument) -> CatalogDocument {
+        for schema in &mut doc.schemas {
+            schema.objects.reverse();
+            schema.routines.reverse();
+            for object in &mut schema.objects {
+                object.constraints.reverse();
+            }
+        }
+        doc
+    }
+
+    #[test]
+    fn 문서의_배열_순서는_정점_id를_바꾸지_않는다() {
+        let mut doc = doc_with_fk();
+        let object = |name: &str, kind: &str| ObjectDoc {
+            kind: kind.into(),
+            ..table_doc(name, &[], vec![])
+        };
+        doc.schemas[0].objects.extend([
+            object("n", "type"),
+            object("n", "sequence"),
+            object("m", "type"),
+            object("m", "synonym"),
+            object("m", "view"),
+        ]);
+        let routine = |name: &str, kind: &str| RoutineDoc {
+            kind: kind.into(),
+            member_of: None,
+            ..package_member(name, "")
+        };
+        let member = |name: &str, kind: &str| RoutineDoc {
+            kind: kind.into(),
+            ..package_member(name, "outer")
+        };
+        doc.schemas[0].routines = vec![
+            routine("r", "query"),
+            routine("r", "package"),
+            routine("r", "procedure"),
+            routine("r", "function"),
+            routine("outer", "package"),
+            member("touch", "procedure"),
+            member("touch", "function"),
+            package_member("early", "inner"),
+            package("inner", Some("outer")),
+        ];
+        let describe = |doc: &CatalogDocument| -> Vec<String> {
+            let graph = document_to_graph(doc);
+            let mut facts: Vec<String> = graph
+                .vertices()
+                .map(|vertex| format!("{} {:?}", vertex.id, vertex.kind))
+                .chain(
+                    graph
+                        .edges()
+                        .iter()
+                        .map(|edge| format!("{} -> {} {:?}", edge.from, edge.to, edge.kind)),
+                )
+                .collect();
+            facts.sort();
+            facts
+        };
+        let facts = describe(&doc);
+        for expected in [
+            "main.n Sequence",
+            "main.n@type Type",
+            "main.m View",
+            "main.m@synonym Synonym",
+            "main.r Function",
+            "main.r@procedure Procedure",
+            "main.outer.touch Function",
+            "main.outer.touch@procedure Procedure",
+        ] {
+            assert!(facts.iter().any(|fact| fact == expected), "{expected}");
+        }
+        assert_eq!(facts, describe(&reversed(doc.clone())));
+        let delta = crate::diff::diff_documents(&doc, &reversed(doc.clone()));
+        let delta = serde_json::to_value(&delta).unwrap();
+        let same = serde_json::to_value(crate::diff::diff_documents(&doc, &doc)).unwrap();
+        assert_eq!(delta, same);
+    }
+
+    #[test]
+    fn 이름이_같은_unique와_fk는_정점과_근거를_따로_갖는다() {
+        let unique = ConstraintDoc {
+            name: "dup".into(),
+            kind: "unique".into(),
+            columns: vec!["a".into()],
+            referenced: None,
+        };
+        let fk = fk_doc("dup", &["a"], None, "p", &["id"]);
+        let mut doc = doc_with_fk();
+        doc.schemas[0].objects = vec![
+            table_doc("p", &["id"], vec![]),
+            table_doc("t", &["a"], vec![fk.clone(), unique.clone()]),
+            // 컬럼 이름까지 같으면 기본 id는 컬럼의 것이다.
+            table_doc(
+                "c",
+                &["dup"],
+                vec![fk_doc("dup", &["dup"], None, "p", &["id"]), {
+                    ConstraintDoc {
+                        columns: vec!["dup".into()],
+                        ..unique.clone()
+                    }
+                }],
+            ),
+        ];
+        for doc in [doc.clone(), reversed(doc.clone())] {
+            let graph = document_to_graph(&doc);
+            for id in [
+                "main.t.dup",
+                "main.t.dup@fk",
+                "main.c.dup@constraint",
+                "main.c.dup@fk",
+            ] {
+                let vertex = graph.vertex(&VertexId::from_raw(id)).expect(id);
+                assert_eq!(
+                    (vertex.kind, vertex.name.as_str()),
+                    (VertexKind::Constraint, "dup")
+                );
+            }
+            assert!(graph
+                .limitations()
+                .iter()
+                .any(|note| note.contains("main.t.dup@fk")));
+            let keys = &graph
+                .schema_metadata()
+                .expect("schema metadata")
+                .foreign_keys;
+            let ids: Vec<_> = keys.keys().map(VertexId::as_str).collect();
+            assert_eq!(ids, ["main.c.dup@fk", "main.t.dup@fk"]);
+        }
+        // FK를 지워도 남은 UNIQUE의 id는 그대로다.
+        doc.schemas[0].objects[1].constraints = vec![unique];
+        let graph = document_to_graph(&doc);
+        assert!(graph.vertex(&VertexId::from_raw("main.t.dup")).is_some());
+        assert!(graph.vertex(&VertexId::from_raw("main.t.dup@fk")).is_none());
     }
 
     /// `columns` 컬럼과 `constraints` 제약을 가진 테이블.

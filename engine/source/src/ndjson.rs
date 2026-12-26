@@ -186,6 +186,7 @@ pub fn document_from_reader(mut reader: impl std::io::BufRead) -> Result<Catalog
                     let context: crate::document::CollectionContext =
                         serde_json::from_value(wrapper["context"].take())
                             .map_err(|e| format!("invalid NDJSON collection context: {e}"))?;
+                    crate::codec::validate_context(&context)?;
                     if let Some(header) = &catalog.context {
                         if header.source_id != context.source_id
                             || header.database != context.database
@@ -441,6 +442,31 @@ mod tests {
     fn ndjson_rejects_wrong_version() {
         let text = "{\"type\":\"document\",\"version\":99,\"dialect\":\"sqlite\",\"reader\":\"x\",\"limitations\":[]}\n";
         assert!(document_from_ndjson(text).is_err());
+    }
+
+    #[test]
+    fn ndjson_contexts_follow_the_same_rules_as_json() {
+        let read = |header: &str, trailer: &str| {
+            document_from_ndjson(&format!(
+                concat!(
+                    "{{\"type\":\"document\",\"version\":1,\"dialect\":\"mysql\",\"reader\":\"x\",",
+                    "\"limitations\":[]{}}}\n",
+                    "{{\"type\":\"schema\",\"name\":\"main\"}}\n",
+                    "{{\"type\":\"limitations\",\"data\":[]{}}}\n",
+                ),
+                header, trailer
+            ))
+        };
+        for (value, accepted) in [(0, true), (1, true), (2, true), (3, false), (255, false)] {
+            let context = format!(
+                ",\"context\":{{\"source_id\":\"x\",\"catalog_complete\":true,\"lower_case_table_names\":{value}}}"
+            );
+            assert_eq!(read(&context, "").is_ok(), accepted, "header {value}");
+            let trailer = read("", &context);
+            assert_eq!(trailer.is_ok(), accepted, "trailer {value}: {trailer:?}");
+        }
+        let error = read(",\"required_features\":[\"usage-v1\"]", "").unwrap_err();
+        assert!(error.contains("required_features"), "{error}");
     }
 
     #[test]
