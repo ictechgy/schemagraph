@@ -86,6 +86,18 @@ class CredentialRedactionTest {
         assertTrue("db.invalid:1521/svc" in scrubbed, scrubbed)
     }
 
+    // Go 프로브와 같은 모양을 가린다 — 비밀번호 속 '@', 다른 키 이름, 따옴표로 감싼 값.
+    @Test
+    fun scrubbingCoversOtherKeysAndQuotedValues() {
+        for ((text, want) in mapOf(
+            "dial //demo:PLACE@HOLDER@db.invalid/app" to "dial //<redacted>@db.invalid/app",
+            "pwd=PLACEHOLDER;client_secret=PLACEHOLDER&access_token=PLACEHOLDER&app=x" to
+                "pwd=<redacted>;client_secret=<redacted>&access_token=<redacted>&app=x",
+            "Password=\"PLACE;HOLDER\" host=db" to "Password=<redacted> host=db",
+            "unrecognized token: \"#\"" to "unrecognized token: \"#\"",
+        )) assertEquals(want, scrubSecrets(text, "jdbc:sqlserver://db.example", emptyList()))
+    }
+
     /** 받은 URL과 자격 증명을 그대로 되풀이하는 드라이버 — 실제 드라이버의 최악의 오류 메시지 모양. */
     private class EchoingDriver(private val message: String) : Driver {
         override fun connect(url: String?, info: Properties?): Connection? =

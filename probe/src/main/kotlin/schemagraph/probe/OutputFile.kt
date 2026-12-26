@@ -11,12 +11,14 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.FileAttribute
 import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.UUID
 
 // 프로브 출력 파일 보호. 엔진 #35의 산출물 계약(DESIGN.md "파일 산출물은 준비 후 교체한다")은
 // 엔진 명령에 한정돼 있어, 프로브는 데이터 손실을 막는 두 가지만 따른다: SQLite 원본을 가리키는
-// -o는 연결 전에 거절하고, 파일은 끝까지 쓴 뒤 교체한다. 새 파일 권한(0666&~umask)과 symlink를
+// -o는 연결 전에 거절하고, 파일은 끝까지 쓴 뒤 교체한다. 쓰는 동안의 임시 파일은 소유자만 읽는다. 새 파일 권한(0666&~umask)과 symlink를
 // 따라 대상 파일을 갱신하는 동작은 바꾸지 않는다. probe-go/output.go와 같은 규칙이다.
 
 /** 원본을 덮으면 JSON은 수집 뒤 DB를 문서로 바꾸고, NDJSON은 수집 전에 DB를 비운 뒤 빈 카탈로그를 냈다. */
@@ -183,12 +185,14 @@ internal fun writeOutput(target: OutputTarget, write: (BufferedWriter) -> Unit) 
         target.path.toFile().bufferedWriter().use(write)
         return
     }
-    val (temporary, channel) = createStagingFile(target.path)
+    // 카탈로그 본문이 다 쓰이기 전의 임시 파일은 소유자만 읽는다. 최종 권한은 rename 직전에 준다.
+    val permissions = target.permissions ?: newFilePermissions(target.path)
+    val (temporary, channel) = createStagingFile(target.path, private = true)
     try {
         Channels.newOutputStream(channel).bufferedWriter().use { writer ->
             write(writer)
             writer.flush()
-            target.permissions?.let { Files.setPosixFilePermissions(temporary, it) }
+            permissions?.let { Files.setPosixFilePermissions(temporary, it) }
             channel.force(true)
         }
         Files.move(temporary, target.path, StandardCopyOption.ATOMIC_MOVE)
@@ -209,8 +213,8 @@ internal fun writeOutput(target: OutputTarget, write: (BufferedWriter) -> Unit) 
  */
 internal fun checkStaging(target: OutputTarget) {
     if (target.inPlace) return
-    val (temporary, channel) = try {
-        createStagingFile(target.path)
+    try {
+        newFilePermissions(target.path)
     } catch (error: IOException) {
         throw IOException(
             "cannot create a temporary file next to the output ($error); " +
@@ -218,8 +222,17 @@ internal fun checkStaging(target: OutputTarget) {
             error,
         )
     }
+}
+
+/**
+ * 대상 옆에 새로 만드는 파일이 받을 권한(0666&~umask)이다. JDK에는 umask를 읽는 API가 없어 빈 파일을 만들어 보고
+ * 지운다. 문서 내용은 이 파일에 쓰지 않는다. POSIX 권한이 없는 파일 시스템이면 null이다.
+ */
+private fun newFilePermissions(target: Path): Set<PosixFilePermission>? {
+    val (temporary, channel) = createStagingFile(target, private = false)
     try {
         channel.close()
+        return if (supportsPosix(temporary)) Files.getPosixFilePermissions(temporary) else null
     } finally {
         Files.deleteIfExists(temporary)
     }
@@ -255,17 +268,23 @@ private fun utf8Width(codePoint: Int): Int = when {
     else -> 4
 }
 
+private val STAGING_OPTIONS = setOf(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+
+private val OWNER_ONLY = setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)
+
 /**
- * 대상 옆에 숨은 임시 파일을 만든다. 같은 디렉터리라 rename이 원자적이다. 권한을 지정하지 않아
- * 지금의 FileOutputStream처럼 0666&~umask로 만든다(Files.createTempFile은 0600이다).
+ * 대상 옆에 숨은 임시 파일을 만든다. 같은 디렉터리라 rename이 원자적이다. [private]이면
+ * 0600으로 만들고, 아니면 FileOutputStream처럼 0666&~umask로 만든다. 만든 뒤에 좁히면 그 사이에 다른 사용자가 열 수 있다.
  */
-private fun createStagingFile(target: Path): Pair<Path, FileChannel> {
+private fun createStagingFile(target: Path, private: Boolean): Pair<Path, FileChannel> {
+    val attributes: Array<FileAttribute<*>> =
+        if (private && supportsPosix(target)) arrayOf(PosixFilePermissions.asFileAttribute(OWNER_ONLY)) else emptyArray()
     val prefix = stagingPrefix(target)
     var collision: FileAlreadyExistsException? = null
     repeat(100) {
         val candidate = target.resolveSibling("$prefix${UUID.randomUUID()}")
         try {
-            return candidate to FileChannel.open(candidate, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+            return candidate to FileChannel.open(candidate, STAGING_OPTIONS, *attributes)
         } catch (error: FileAlreadyExistsException) {
             // 이름이 겹치면 다른 이름으로 다시 만들고, 끝내 실패하면 마지막 충돌을 원인으로 남긴다.
             collision = error
