@@ -472,3 +472,42 @@ fn review_findings_carry_via_on_impacted_objects() {
         }
     }
 }
+
+/// SQLite 테이블의 COLLATE만 다른 두 변경. 컬럼 메타데이터는 같고 DDL 원문만 다르므로, 원문이
+/// fingerprint에 없으면 A→B 승인이 검토하지 않은 A→C를 덮는다.
+#[test]
+fn a_baseline_does_not_cover_a_different_table_definition() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    let ddl =
+        |collation: &str| format!("CREATE TABLE users(id INTEGER, name TEXT COLLATE {collation})");
+    for (name, collation) in [("a", "BINARY"), ("b", "NOCASE"), ("c", "RTRIM")] {
+        document(&path(name), "prod", false);
+        edit_document(&path(name), |doc| {
+            doc["schemas"][0]["objects"][0]["body"] = json!(ddl(collation))
+        });
+    }
+    let baseline = path("base.json");
+    let baseline = baseline.to_str().unwrap();
+    let written = run(&path("a"), &path("b"), &["--write-baseline", baseline]);
+    assert_eq!(written.status.code(), Some(0));
+    let strict = ["--strict", "--require-complete", "--baseline", baseline];
+    let same = run(&path("a"), &path("b"), &strict);
+    assert_eq!(same.status.code(), Some(0), "{same:?}");
+    let other = run(&path("a"), &path("c"), &strict);
+    assert_eq!(other.status.code(), Some(1), "{other:?}");
+
+    // 새 테이블을 승인한 기준선도 같은 이름의 다른 DDL을 덮지 않는다.
+    let empty = path("empty");
+    document(&empty, "prod", false);
+    edit_document(&empty, |doc| doc["schemas"][0]["objects"] = json!([]));
+    let policy = path("policy.toml");
+    fs::write(&policy, "version = 1\nfail_threshold = \"info\"\n").unwrap();
+    let policy = policy.to_str().unwrap();
+    let added = path("added.json");
+    let added = added.to_str().unwrap();
+    run(&empty, &path("b"), &["--write-baseline", added]);
+    let strict = ["--strict", "--policy", policy, "--baseline", added];
+    assert_eq!(run(&empty, &path("b"), &strict).status.code(), Some(0));
+    assert_eq!(run(&empty, &path("c"), &strict).status.code(), Some(1));
+}

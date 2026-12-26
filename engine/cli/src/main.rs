@@ -1057,6 +1057,7 @@ fn facts(document: &Path, project: &Path, output: Option<&str>) -> Result<i32> {
         env!("CARGO_PKG_VERSION"),
         &generated_at,
     );
+    source::bridge_facts::check_fact_limit(&value).map_err(|error| anyhow!(error))?;
     let json = export::to_pretty_json(&value)?;
     match output {
         Some(path) if path != "-" => {
@@ -1707,21 +1708,40 @@ fn language_traversal(request: &TraversalRequest, options: &ReportArgs) -> Resul
     let project = canonical_project(options.project.as_deref().unwrap_or(Path::new(".")))?;
     let generated_at = traversal_generated_at(options.generated_at.as_deref())?;
     let (graph, graph_revision) = load_graph_with_sha256(request.graph)?;
-    let resolved = resolve_roots(&graph, request.names);
+    let (names, duplicates) = distinct_roots(&graph, request.names);
+    if names.len() > export::language_traversal::MAX_ROOTS {
+        bail!(
+            "--format language-traversal carries at most {} roots but {} distinct subjects were given; split the request",
+            export::language_traversal::MAX_ROOTS,
+            names.len()
+        );
+    }
+    let resolved = resolve_roots(&graph, &names);
     let ids: Vec<Option<schemagraph_core::VertexId>> =
         resolved.iter().map(|(id, _)| id.clone()).collect();
-    let report = analysis::traversal::walk_roots(
+    let depth = request.depth.min(export::language_traversal::MAX_DEPTH);
+    let mut report = analysis::traversal::walk_roots(
         &graph,
         &ids,
-        request.depth,
-        request.max,
+        depth,
+        request.max.min(export::language_traversal::MAX_REACHED),
         request.direction.is_reverse(),
         request.budget,
         Some(cancel),
     );
-    let (roots, notes) = root_inputs(request.names, &resolved);
+    let (roots, notes) = root_inputs(&names, &resolved);
     let mut limitations = graph.limitations().to_vec();
     limitations.extend(notes);
+    limitations.extend(duplicates);
+    if depth < request.depth && report.beyond_depth {
+        // 이유 목록은 정렬·중복 없음이 계약이다. 전파가 끊긴 이유로 이미 들어 있을 수 있다.
+        let reasons = &mut report.truncation_reasons;
+        if let Err(position) = reasons.binary_search_by(|reason| reason.as_str().cmp("depth-limit"))
+        {
+            reasons.insert(position, "depth-limit".to_owned());
+        }
+        limitations.push(export::language_traversal::depth_limitation());
+    }
     let header = export::language_traversal::Header {
         tool_version: env!("CARGO_PKG_VERSION"),
         generated_at: &generated_at,
@@ -1772,6 +1792,29 @@ fn root_inputs<'a>(
         });
     }
     (roots, notes)
+}
+
+/// 같은 정점(해석하지 못했으면 같은 원문)을 가리키는 subject는 첫 자리만 남기고, 뺀 것마다 문구를 만든다.
+fn distinct_roots(graph: &Graph, names: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut positions = std::collections::BTreeMap::new();
+    let mut kept = Vec::new();
+    let mut notes = Vec::new();
+    for name in names {
+        let id = match analysis::resolve(graph, name) {
+            Resolve::Found(id) => id.as_str().to_owned(),
+            Resolve::NotFound { .. } => name.clone(),
+        };
+        match positions.get(&id) {
+            Some(&index) => notes.push(export::language_traversal::duplicate_root_limitation(
+                name, index,
+            )),
+            None => {
+                positions.insert(id, kept.len());
+                kept.push(name.clone());
+            }
+        }
+    }
+    (kept, notes)
 }
 
 /// subject마다 `resolve`를 적용한다. 해석하지 못하면 (None, 후보)다.

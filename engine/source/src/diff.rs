@@ -278,18 +278,20 @@ pub fn diff_documents(old: &CatalogDocument, new: &CatalogDocument) -> DocumentD
         .schemas
         .iter()
         .flat_map(|s| {
-            s.objects
-                .iter()
-                .map(move |o| (VertexId::object(&s.name, &o.name).as_str().to_owned(), o))
+            let ids = crate::names::object_ids(s);
+            ids.into_iter()
+                .map(|id| id.as_str().to_owned())
+                .zip(&s.objects)
         })
         .collect();
     let new_objects: BTreeMap<String, _> = new
         .schemas
         .iter()
         .flat_map(|s| {
-            s.objects
-                .iter()
-                .map(move |o| (VertexId::object(&s.name, &o.name).as_str().to_owned(), o))
+            let ids = crate::names::object_ids(s);
+            ids.into_iter()
+                .map(|id| id.as_str().to_owned())
+                .zip(&s.objects)
         })
         .collect();
 

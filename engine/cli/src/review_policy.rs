@@ -355,8 +355,10 @@ pub fn fingerprint(
     before: &CatalogDocument,
     after: &CatalogDocument,
 ) -> String {
+    // 2: 변경 전후 몸체 원문의 해시를 담는다. 1로 만든 기준선은 서로 다른 DDL 변경을 구분하지 못했으므로
+    // 이어 쓰지 않는다.
     let payload = json!({
-        "version": 1,
+        "version": 2,
         "source": source_identity(before, after),
         "change": {
             "id": change.id.as_str(),

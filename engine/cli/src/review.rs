@@ -293,7 +293,13 @@ impl Changes<'_> {
                 );
             }
             if object.body_changed {
-                self.definition(&object.id, None);
+                // 테이블 DDL은 몸체 분석 대상이 아니라 그래프에 해시가 없다. 원문 해시가 없으면 서로 다른
+                // DDL 변경이 같은 fingerprint가 되어 한 번의 승인이 다음 변경까지 덮는다.
+                self.definition_with_detail(
+                    &object.id,
+                    None,
+                    Some(raw_bodies(&removed, &added, &object.id)),
+                );
             }
         }
         for routine in &diff.routines.changed {
@@ -305,6 +311,7 @@ impl Changes<'_> {
                         "kind": &routine.kind,
                         "language": &routine.language,
                         "bodyChanged": routine.body_changed,
+                        "rawBody": raw_bodies(&removed, &added, &routine.id),
                     })),
                 );
             }
@@ -349,10 +356,6 @@ impl Changes<'_> {
         Ok(())
     }
 
-    fn definition(&mut self, id: &str, kind: Option<&str>) {
-        self.definition_with_detail(id, kind, None);
-    }
-
     fn definition_with_detail(&mut self, id: &str, kind: Option<&str>, detail: Option<Value>) {
         let hash = |graph: &Graph| {
             root_id(graph, id, kind)
@@ -386,6 +389,11 @@ fn text_hash(text: Option<&String>) -> Option<String> {
     let text = text?;
     let digest = Sha256::digest(text.as_bytes());
     Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// 변경 전후 문서 원문의 몸체 해시. 없는 몸체는 null이라 "없음 → 있음"도 구분된다.
+fn raw_bodies(before: &Structures<'_>, after: &Structures<'_>, id: &str) -> Value {
+    json!({"before": before.raw_body_hash(id), "after": after.raw_body_hash(id)})
 }
 
 fn sort_json_values(values: &mut [Value]) {
@@ -433,16 +441,29 @@ impl<'a> Structures<'a> {
         }
     }
 
+    fn entry(&self, id: &str) -> Option<Structure<'a>> {
+        self.entries
+            .get_or_init(|| structure_entries(self.document))
+            .get(id)
+            .copied()
+    }
+
+    /// 문서에 실린 몸체 원문의 해시. 분석하지 않는 몸체(테이블 DDL)도 담는다.
+    fn raw_body_hash(&self, id: &str) -> Option<String> {
+        text_hash(match self.entry(id)? {
+            Structure::Object(object) => object.body.as_ref(),
+            Structure::Routine(routine) => routine.body.as_ref(),
+        })
+    }
+
     /// 실제 object/routine 구조를 fingerprint에 넣되 usage와 시각적 관측값은 제외한다.
     fn detail(&self, graph: &Graph, id: &str) -> Value {
-        let entries = self
-            .entries
-            .get_or_init(|| structure_entries(self.document));
-        match entries.get(id) {
+        match self.entry(id) {
             Some(Structure::Object(object)) => json!({
                 "id": id,
                 "kind": object.kind,
                 "bodyHash": body_hash(graph, id, None),
+                "rawBodyHash": text_hash(object.body.as_ref()),
                 "columns": &object.columns,
                 "constraints": &object.constraints,
                 "indexes": object.indexes.iter().map(index_detail).collect::<Vec<_>>(),
@@ -456,6 +477,7 @@ impl<'a> Structures<'a> {
                 "memberOf": routine.member_of,
                 "source": routine.source,
                 "bodyHash": body_hash(graph, id, Some(&routine.kind)),
+                "rawBodyHash": text_hash(routine.body.as_ref()),
             }),
             None => json!({"id": id}),
         }
@@ -469,10 +491,9 @@ impl<'a> Structures<'a> {
 fn structure_entries(document: &source::CatalogDocument) -> BTreeMap<String, Structure<'_>> {
     let mut entries = BTreeMap::new();
     for schema in &document.schemas {
-        for object in &schema.objects {
+        for (object, id) in schema.objects.iter().zip(source::names::object_ids(schema)) {
             #[cfg(test)]
             work::visited(1);
-            let id = VertexId::object(&schema.name, &object.name);
             entries
                 .entry(id.as_str().to_owned())
                 .or_insert(Structure::Object(object));
@@ -817,6 +838,7 @@ mod tests {
                         "id": id,
                         "kind": object.kind,
                         "bodyHash": body_hash(graph, id, None),
+                        "rawBodyHash": text_hash(object.body.as_ref()),
                         "columns": &object.columns,
                         "constraints": &object.constraints,
                         "indexes": object.indexes.iter().map(index_detail).collect::<Vec<_>>(),
@@ -844,6 +866,7 @@ mod tests {
                     "memberOf": routine.member_of,
                     "source": routine.source,
                     "bodyHash": body_hash(graph, id, Some(&routine.kind)),
+                    "rawBodyHash": text_hash(routine.body.as_ref()),
                 });
             }
         }

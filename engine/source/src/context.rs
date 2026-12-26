@@ -49,11 +49,13 @@ pub fn annotate(
     if source_id.is_none() && filter.is_empty() {
         return Ok(());
     }
+    // 수집기가 완전하다고 말하지 않은 문서다. 한계 목록이 비었다는 것은 신고할 것이 없었다는 뜻이지
+    // 다 읽었다는 증명이 아니다 — 여기서 true로 만들면 출처 라벨 하나로 "없는 테이블"이 확정된다.
     let context = doc.context.get_or_insert_with(|| CollectionContext {
         source_id: String::new(),
         database: None,
         schema_filter: None,
-        catalog_complete: doc.limitations.is_empty(),
+        catalog_complete: false,
         lower_case_table_names: None,
         collation: None,
     });
@@ -118,6 +120,31 @@ pub fn comparison_notes(before: &CatalogDocument, after: &CatalogDocument) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 라벨을 붙이는 일은 관측을 늘리지 않는다. 수집기가 말한 값만 유지한다.
+    #[test]
+    fn a_source_label_does_not_prove_a_complete_catalog() {
+        let document = |context: Option<serde_json::Value>| -> CatalogDocument {
+            let mut value = serde_json::json!({
+                "version": 1, "dialect": "postgres", "reader": "test",
+                "limitations": [], "schemas": [{"name": "s", "objects": [], "routines": []}]
+            });
+            if let Some(context) = context {
+                value["context"] = context;
+            }
+            serde_json::from_value(value).unwrap()
+        };
+        let complete = |mut document: CatalogDocument, schemas: &[String]| {
+            annotate(&mut document, Some("billing"), schemas).unwrap();
+            document.context.unwrap().catalog_complete
+        };
+        assert!(!complete(document(None), &[]));
+        assert!(!complete(document(None), &["s".to_owned()]));
+        for declared in [true, false] {
+            let context = serde_json::json!({"source_id": "x", "catalog_complete": declared});
+            assert_eq!(complete(document(Some(context)), &[]), declared);
+        }
+    }
 
     fn document(database: Option<&str>) -> CatalogDocument {
         CatalogDocument {
