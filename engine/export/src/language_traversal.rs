@@ -8,6 +8,7 @@
 use schemagraph_analysis::traversal::{MultiRootReport, ReachedVertex};
 use schemagraph_core::VertexId;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 use crate::edge_kind_str;
 
@@ -19,6 +20,15 @@ pub const VERSION: u32 = 1;
 
 /// schemagraph가 내는 문서의 `platform` 값 — `facts`의 bridge-facts와 같다.
 pub const PLATFORM: &str = "sql";
+
+/// 소비자(isthmus)가 받는 도달 정점의 최대 depth. 넘는 행이 하나라도 있으면 문서 전체를 거부한다.
+pub const MAX_DEPTH: u32 = 128;
+
+/// 소비자가 받는 루트의 최대 개수.
+pub const MAX_ROOTS: usize = 10_000;
+
+/// 소비자가 받는 도달 정점의 최대 개수.
+pub const MAX_REACHED: usize = 100_000;
 
 /// 탐색 방향. 정방향은 루트가 의존하는 대상, 역방향은 루트에 의존하는 정점이다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,13 +131,34 @@ fn root_value(root: &RootInput) -> Value {
 
 fn reached_value(vertex: &ReachedVertex) -> Value {
     let neighbor = &vertex.neighbor;
+    // 소비자는 와이어 문자열의 오름차순을 요구한다. 열거형 선언 순서(`writes` < `fires`)와 다르다.
+    let relationships: BTreeSet<&str> = neighbor
+        .edges
+        .iter()
+        .map(|kind| edge_kind_str(*kind))
+        .collect();
     json!({
         "symbol": symbol_value(&neighbor.vertex.id),
         "via": neighbor.via.as_str(),
         "depth": neighbor.distance,
         "roots": vertex.roots,
-        "relationships": neighbor.edges.iter().map(|kind| edge_kind_str(*kind)).collect::<Vec<_>>(),
+        "relationships": relationships,
     })
+}
+
+/// 앞선 루트와 같은 정점을 가리켜 뺀 subject의 limitation 문구다.
+///
+/// 소비자는 루트 id가 겹치는 문서를 거부한다. 순번은 `roots`의 자리라서, 뺐다고 말하지 않으면 명령행
+/// 순번과 어긋난 이유를 알 수 없다.
+pub fn duplicate_root_limitation(requested: &str, index: usize) -> String {
+    format!(
+        "duplicate-root: '{requested}' names the same vertex as roots[{index}]; it was listed once"
+    )
+}
+
+/// 교환 형식의 depth 상한에서 탐색을 멈췄을 때의 limitation 문구다.
+pub fn depth_limitation() -> String {
+    format!("depth-limit: the exchange format carries at most {MAX_DEPTH} steps; vertices farther than that are not listed")
 }
 
 /// 해석하지 못한 루트의 limitation 문구다.
@@ -311,6 +342,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn 관계는_와이어_문자열_순서로_싣는다() {
+        let mut graph = chain();
+        for kind in [EdgeKind::Writes, EdgeKind::Fires] {
+            graph.add_edge(Edge {
+                from: id("report"),
+                to: id("customers"),
+                kind,
+                evidence: vec![],
+            });
+        }
+        let report = walk_roots(
+            &graph,
+            &[Some(id("customers"))],
+            1,
+            usize::MAX,
+            true,
+            Budget::unlimited(),
+            None,
+        );
+        let value = to_value(&header(None), &[], &report, &[]);
+        assert_eq!(
+            value["reached"][1]["relationships"],
+            json!(["fires", "writes"])
+        );
+    }
+
     /// 루트 번호가 잘린 보고서만 rootsTruncated 키를 싣는다.
     #[test]
     fn roots_truncated는_잘렸을_때만_실린다() {
@@ -321,6 +379,7 @@ mod tests {
             truncation_reasons: Vec::new(),
             complete: true,
             roots_truncated: true,
+            beyond_depth: false,
         };
         let value = to_value(&header(None), &[], &report, &[]);
         assert_eq!(value["rootsTruncated"], json!(true));
