@@ -1023,8 +1023,13 @@ impl Binder<'_, '_> {
                 && routine == routine.to_ascii_lowercase());
         if !known
             && builtin_spelling
-            && super::is_builtin_function(&routine)
-            && (parts.len() == 1 || super::is_builtin_schema(&schema))
+            && super::builtins::is_builtin_function(&routine)
+            && (parts.len() == 1
+                || super::builtins::is_builtin_schema(
+                    super::identifiers::Folding::for_dialect(self.catalog.dialect),
+                    matches!(self.catalog.dialect, "sqlserver" | "mssql"),
+                    &schema,
+                ))
         {
             return;
         }
@@ -1055,7 +1060,7 @@ impl Binder<'_, '_> {
             ))
         });
         let builtin_spelling = !quoted_name || routine == routine.to_ascii_lowercase();
-        if !known && builtin_spelling && super::is_builtin_function(routine) {
+        if !known && builtin_spelling && super::builtins::is_builtin_function(routine) {
             return;
         }
         let hit = if known {
@@ -1846,7 +1851,7 @@ impl Binder<'_, '_> {
                 args,
                 ..
             } if args.is_none()
-                || super::table_function_name(
+                || super::table_function(
                     factor,
                     matches!(self.catalog.dialect, "sqlserver" | "mssql"),
                 )
@@ -1917,7 +1922,7 @@ impl Binder<'_, '_> {
             }
             _ => {
                 let mssql = matches!(self.catalog.dialect, "sqlserver" | "mssql");
-                if let Some(function) = super::table_function_name(factor, mssql) {
+                if let Some((function, _)) = super::table_function(factor, mssql) {
                     self.call(function, location(factor));
                 }
                 self.note("SG_RELATION_UNSUPPORTED","table function, pivot, or other relation form is not supported for column resolution".into(),location(factor));
@@ -1963,16 +1968,21 @@ impl Binder<'_, '_> {
                 ..Relation::default()
             };
         };
-        let matches = self
+        // 타입은 관계가 아니다. 같은 이름의 테이블을 모호하게 만들지 않는다.
+        let mut matches = self
             .catalog
             .tables
             .get(&(schema.clone(), table.clone()))
             .into_iter()
             .flatten()
-            // 타입은 관계가 아니다. 같은 이름의 테이블을 모호하게 만들지 않는다.
             .filter(|(_, object)| object.kind != "type")
             .copied()
             .collect::<Vec<_>>();
+        // 시퀀스도 `SELECT last_value FROM q`로 읽지만, Db2처럼 이름 공간이 다른 서버에서 같은 이름의
+        // 테이블이 있으면 FROM은 그 테이블을 가리킨다.
+        if matches.iter().any(|(_, object)| object.kind != "sequence") {
+            matches.retain(|(_, object)| object.kind != "sequence");
+        }
         if matches.len() != 1 {
             let hint = if matches.is_empty() {
                 super::case_only_hint(
@@ -3501,6 +3511,38 @@ struct ExprVisitor<'a, 'b, 'c, 'd> {
     sources: Sources,
 }
 
+impl ExprVisitor<'_, '_, '_, '_> {
+    /// `q.NEXTVAL`의 `q`가 FROM 별칭이고 그 관계에 이 이름의 컬럼이 있을 수 있는가.
+    ///
+    /// 컬럼을 다 알지 못하는 관계도 참이다. 컬럼 해석이 미해결 진단을 남겨, 시퀀스 사용이라고 확정하지 않는다.
+    fn names_relation_column(&self, expr: &Expr) -> bool {
+        let Expr::CompoundIdentifier(ids) = expr else {
+            return false;
+        };
+        let Some((column, owner)) = ids.split_last() else {
+            return false;
+        };
+        let dialect = self.binder.catalog.dialect;
+        let owner: Vec<String> = owner.iter().map(|id| name(dialect, id)).collect();
+        let column = column_name(dialect, column);
+        let mut current = Some(self.scope.as_ref());
+        while let Some(scope) = current {
+            let mut named = scope
+                .relations
+                .iter()
+                .filter(|relation| relation.aliases.contains(&owner))
+                .peekable();
+            if named.peek().is_some() {
+                return named.any(|relation| {
+                    relation.unknown || relation.columns.iter().any(|known| known.name == column)
+                });
+            }
+            current = scope.outer.as_deref();
+        }
+        false
+    }
+}
+
 impl Visitor for ExprVisitor<'_, '_, '_, '_> {
     type Break = ();
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
@@ -3544,8 +3586,10 @@ impl Visitor for ExprVisitor<'_, '_, '_, '_> {
             super::identifiers::Folding::for_dialect(self.binder.catalog.dialect),
             expr,
         ) {
-            self.binder.sequences.push(used);
-            return ControlFlow::Continue(());
+            if !self.names_relation_column(expr) {
+                self.binder.sequences.push(used);
+                return ControlFlow::Continue(());
+            }
         }
         if let Expr::Function(function) = expr {
             if self.binder.sqlite_trigger && super::sqlite::raise_action(function).is_some() {

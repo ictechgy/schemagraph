@@ -14,8 +14,7 @@ use super::identifiers::Folding;
 use super::{
     copy_to_table, created_relation, is_rejected_delete, is_sqlserver_transition_relation,
     qualified_write_targets, read_exclusions, relation_name_key, relation_name_parts,
-    table_function_name, user_routine_call, using_alias_references, write_targets_shallow,
-    CollectRules, ParsedTrigger,
+    table_function, using_alias_references, write_targets_shallow, CollectRules, ParsedTrigger,
 };
 
 /// 컬럼 해석과 같은 인용 규칙을 본문의 관계·호출 이름에도 적용한다.
@@ -186,11 +185,9 @@ pub(super) fn collect_reads(
             if self.rejected.last().copied().unwrap_or(false) {
                 return ControlFlow::Continue(());
             }
-            if let Some(name) = table_function_name(factor, self.rules.mssql) {
+            if let Some((name, arguments)) = table_function(factor, self.rules.mssql) {
                 self.called.insert(name as *const ObjectName);
-                if let Some(target) = user_routine_call(name) {
-                    self.parsed.record_call(target);
-                }
+                self.parsed.record_function(name, arguments, self.rules);
             }
             ControlFlow::Continue(())
         }

@@ -4,8 +4,12 @@
 //! 한계가 되고, `q.NEXTVAL`을 컬럼으로 보면 없는 관계 `q`가 된다.
 
 use std::borrow::Cow;
+use std::ops::ControlFlow;
 
-use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Value};
+use sqlparser::ast::{
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Statement, TableFactor, Value, Visit,
+    Visitor,
+};
 
 use super::identifiers::{split_name, Folding};
 
@@ -69,10 +73,8 @@ pub(crate) fn sequence_use(folding: Folding, expr: &Expr) -> Option<SequenceUse>
         // Oracle·Db2 `seq.NEXTVAL`. Oracle은 저장한 DEFAULT를 `"APP"."Q"."NEXTVAL"`로 돌려준다.
         Expr::CompoundIdentifier(parts) if folding == Folding::Upper => {
             let (attribute, owner) = parts.split_last()?;
-            if !["NEXTVAL", "CURRVAL"]
-                .iter()
-                .any(|name| attribute.value.eq_ignore_ascii_case(name))
-            {
+            // 인용한 `"nextval"`은 접히지 않는 다른 이름이라 언제나 컬럼이다.
+            if !["NEXTVAL", "CURRVAL"].contains(&folding.ident(attribute).as_str()) {
                 return None;
             }
             match owner {
@@ -85,6 +87,88 @@ pub(crate) fn sequence_use(folding: Folding, expr: &Expr) -> Option<SequenceUse>
             }
         }
         _ => None,
+    }
+}
+
+/// 같은 문장의 FROM 별칭으로 한정한 `q.NEXTVAL`. `NEXTVAL`이 그 관계의 컬럼일 수도 있다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AliasedSequence {
+    /// 컬럼이 아닐 때의 시퀀스 사용.
+    pub(crate) used: SequenceUse,
+    /// 별칭이 가리키는 관계들. 이름으로 찾을 수 없는 관계(파생 테이블)는 None이다.
+    pub(crate) relations: Vec<Option<(Option<String>, String)>>,
+    pub(crate) column: String,
+    /// 진단에 적을 원문 철자.
+    pub(crate) text: String,
+}
+
+/// 시퀀스 의사 열의 한정자가 이 문장의 FROM 별칭이나 테이블 이름이면 그 관계를 함께 돌려준다.
+///
+/// 문장 안의 스코프를 나누지 않으므로 같은 별칭의 관계를 모두 담는다. 카탈로그가 있는 적용 단계가 가른다.
+pub(crate) fn aliased_sequence(
+    statement: &Statement,
+    folding: Folding,
+    expr: &Expr,
+    used: &SequenceUse,
+) -> Option<AliasedSequence> {
+    let Expr::CompoundIdentifier(parts) = expr else {
+        return None;
+    };
+    let (column, owner) = parts.split_last()?;
+    let owner: Vec<String> = owner.iter().map(|part| folding.ident(part)).collect();
+    let mut owners = Owners {
+        folding,
+        owner,
+        relations: Vec::new(),
+    };
+    let _ = statement.visit(&mut owners);
+    (!owners.relations.is_empty()).then(|| AliasedSequence {
+        used: used.clone(),
+        relations: owners.relations,
+        column: folding.ident(column),
+        text: expr.to_string(),
+    })
+}
+
+/// 한정자 하나와 이름이 같은 FROM 관계를 모은다.
+struct Owners {
+    folding: Folding,
+    owner: Vec<String>,
+    relations: Vec<Option<(Option<String>, String)>>,
+}
+
+impl Visitor for Owners {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        let (name, alias) = match factor {
+            TableFactor::Table {
+                name, alias, args, ..
+            } => (args.is_none().then_some(name), alias),
+            TableFactor::Derived { alias, .. }
+            | TableFactor::TableFunction { alias, .. }
+            | TableFactor::Function { alias, .. }
+            | TableFactor::NestedJoin { alias, .. } => (None, alias),
+            _ => return ControlFlow::Continue(()),
+        };
+        let parts: Vec<String> = name
+            .into_iter()
+            .flat_map(|name| &name.0)
+            .filter_map(|part| part.as_ident())
+            .map(|ident| self.folding.ident(ident))
+            .collect();
+        let named = match alias {
+            Some(alias) => self.owner == [self.folding.ident(&alias.name)],
+            None => !parts.is_empty() && parts.ends_with(&self.owner),
+        };
+        if named {
+            self.relations.push(match parts.as_slice() {
+                [name] => Some((None, name.clone())),
+                [schema, name] => Some((Some(schema.clone()), name.clone())),
+                _ => None,
+            });
+        }
+        ControlFlow::Continue(())
     }
 }
 

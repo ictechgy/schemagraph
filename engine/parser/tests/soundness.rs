@@ -906,3 +906,351 @@ fn a_user_function_is_never_taken_for_the_rewritten_sequence_call() {
         }
     }
 }
+
+/// 블록 레이블이나 routine 이름으로 한정한 출력 대상도 그 변수를 바꾼다.
+#[test]
+fn qualified_output_targets_forget_their_constant_value() {
+    let run = |dialect: &str, schema: &str, names: [&str; 2], sql: &str| {
+        Fixture::new(dialect)
+            .schema(
+                schema,
+                names.iter().map(|name| table(name)).collect(),
+                vec![procedure(
+                    "p",
+                    if dialect == "postgres" {
+                        "plpgsql"
+                    } else {
+                        "plsql"
+                    },
+                    sql,
+                )],
+            )
+            .graph()
+    };
+    let postgres = |write: &str| {
+        format!("<<blk>> DECLARE sql_cmd text := 'UPDATE audit SET id=1'; other text; BEGIN {write} EXECUTE sql_cmd; END;")
+    };
+    for write in [
+        "EXECUTE 'SELECT ''DELETE FROM actual''' INTO blk.sql_cmd;",
+        "EXECUTE 'SELECT ''DELETE FROM actual''' INTO STRICT blk . sql_cmd;",
+        "EXECUTE 'SELECT 1, ''DELETE FROM actual''' INTO other, \"blk\".\"sql_cmd\";",
+        "SELECT 'DELETE FROM actual' INTO blk.sql_cmd;",
+        "UPDATE actual SET id = 2 RETURNING 'DELETE FROM actual' INTO blk.sql_cmd;",
+        "blk.sql_cmd := 'DELETE FROM ' || other;",
+        "sql_cmd = 'DELETE FROM ' || other;",
+        "CALL q(blk.sql_cmd);",
+    ] {
+        let graph = run("postgres", "s", ["audit", "actual"], &postgres(write));
+        let found = edges(&graph, "s.p");
+        assert!(
+            !found.contains(&"Writes s.audit".to_owned()),
+            "{write}: {found:?}"
+        );
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Partial, "{write}");
+    }
+    // 다른 변수를 바꾸는 대상은 상수 값을 버리지 않는다.
+    let graph = run(
+        "postgres",
+        "s",
+        ["audit", "actual"],
+        &postgres("SELECT 'x' INTO blk.other;"),
+    );
+    assert_eq!(edges(&graph, "s.p"), ["Writes s.audit"]);
+
+    for target in ["P.sql_cmd", "\"P\".sql_cmd", "sql_cmd"] {
+        let sql = format!("PROCEDURE P IS sql_cmd VARCHAR2(99) := 'UPDATE AUDIT SET ID=1'; BEGIN EXECUTE IMMEDIATE 'SELECT ''DELETE FROM ACTUAL'' FROM DUAL' INTO {target}; EXECUTE IMMEDIATE sql_cmd; END;");
+        let graph = run("oracle", "APP", ["AUDIT", "ACTUAL"], &sql);
+        assert!(
+            !edges(&graph, "APP.p").contains(&"Writes APP.AUDIT".to_owned()),
+            "{target}"
+        );
+        assert_eq!(state(&graph, "APP.p"), AnalysisState::Partial, "{target}");
+    }
+}
+
+/// `DECLARE` 하나로 선언한 변수도 저마다 철자와 초기값을 갖는다.
+#[test]
+fn every_tsql_declarator_registers_its_variable() {
+    let run = |sql: &str| {
+        body(
+            "sqlserver",
+            "dbo",
+            &["actual", "audit"],
+            "p",
+            &format!("CREATE PROCEDURE dbo.p AS BEGIN {sql} END"),
+        )
+    };
+    for declarations in [
+        "DECLARE @a int, @S nvarchar(99)=N'UPDATE actual SET id=1'; DECLARE @s nvarchar(99)=N'UPDATE audit SET id=1';",
+        "DECLARE @a decimal(10,2) = 1, @S nvarchar(99)=N'UPDATE actual SET id=1'\nDECLARE @s nvarchar(99)=N'UPDATE audit SET id=1'",
+        "DECLARE @S nvarchar(99)=N'UPDATE actual SET id=1', @s nvarchar(99)=N'UPDATE audit SET id=1';",
+    ] {
+        let graph = run(&format!("{declarations} EXEC(@S);"));
+        assert!(
+            edges(&graph, "dbo.p").is_empty(),
+            "{declarations}: {:?}",
+            edges(&graph, "dbo.p")
+        );
+        assert_eq!(state(&graph, "dbo.p"), AnalysisState::Partial, "{declarations}");
+    }
+    // 겹치지 않는 두 번째 변수의 초기값은 그대로 접는다. 문자열 안의 쉼표는 구분자가 아니다.
+    let graph = run("DECLARE @a nvarchar(9)=N'a,b', @q nvarchar(99)=N'UPDATE actual SET id=1, name=2'; EXEC(@q);");
+    assert_eq!(edges(&graph, "dbo.p"), ["Writes dbo.actual"]);
+    assert_eq!(state(&graph, "dbo.p"), AnalysisState::Complete);
+}
+
+fn generate_series(signature: &str) -> Value {
+    let mut routine = function("generate_series", "SELECT 1");
+    routine["signature"] = json!(signature);
+    routine
+}
+
+/// 내장 함수와 이름만 같은 사용자 함수의 호출을 내장 호출로 넘기지 않는다.
+#[test]
+fn a_reachable_user_function_is_not_dismissed_as_a_builtin() {
+    // `sys`는 PostgreSQL의 시스템 스키마가 아니다.
+    for sql in [
+        "BEGIN PERFORM * FROM sys.generate_series(1); END;",
+        "BEGIN PERFORM sys.generate_series(1); END;",
+    ] {
+        let graph = Fixture::new("postgres")
+            .schema("s", vec![], vec![procedure("p", "plpgsql", sql)])
+            .schema("sys", vec![], vec![generate_series("integer")])
+            .graph();
+        assert_eq!(
+            edges(&graph, "s.p"),
+            ["Calls sys.generate_series(integer)"],
+            "{sql}"
+        );
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Complete, "{sql}");
+    }
+
+    let run = |path: &str, call: &str, routines: Vec<Value>| {
+        let mut routines = routines;
+        let head = if path.is_empty() {
+            String::new()
+        } else {
+            format!(" SET search_path TO {path}")
+        };
+        routines.push(procedure(
+            "p",
+            "plpgsql",
+            &format!("CREATE PROCEDURE s.p() LANGUAGE plpgsql{head} AS $$ BEGIN {call}; END; $$"),
+        ));
+        Fixture::new("postgres")
+            .schema("s", vec![], routines)
+            .graph()
+    };
+    for path in ["s, pg_catalog", "s", ""] {
+        for call in [
+            "PERFORM * FROM generate_series(1)",
+            "PERFORM generate_series(1)",
+        ] {
+            let graph = run(path, call, vec![generate_series("integer")]);
+            assert_eq!(
+                edges(&graph, "s.p"),
+                ["Calls s.generate_series(integer)"],
+                "{path} {call}"
+            );
+            assert_eq!(
+                state(&graph, "s.p"),
+                AnalysisState::Complete,
+                "{path} {call}"
+            );
+        }
+        // 인자 수가 같은 사용자 오버로드가 여럿이거나 내장 함수도 받을 수 있으면 후보로 남긴다.
+        for (call, signatures) in [
+            ("PERFORM generate_series(1)", ["integer", "bigint"]),
+            (
+                "PERFORM generate_series(1, 2)",
+                ["integer, integer", "text, text"],
+            ),
+        ] {
+            let routines = signatures
+                .iter()
+                .map(|text| generate_series(text))
+                .collect();
+            let graph = run(path, call, routines);
+            assert!(edges(&graph, "s.p").is_empty(), "{path} {call}");
+            assert_eq!(
+                state(&graph, "s.p"),
+                AnalysisState::Partial,
+                "{path} {call}"
+            );
+            assert_eq!(candidates(&graph, "s.p").len(), 2, "{path} {call}");
+        }
+        // 인자를 받을 수 없는 사용자 함수는 부르지 않는다.
+        let graph = run(
+            path,
+            "PERFORM generate_series(1, 2)",
+            vec![generate_series("integer")],
+        );
+        assert!(edges(&graph, "s.p").is_empty(), "{path}");
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Complete, "{path}");
+    }
+    // PostgreSQL에 없는 내장 이름은 사용자 함수다.
+    let mut nvl = function("nvl", "SELECT 1");
+    nvl["signature"] = json!("text, text");
+    let graph = run("s", "PERFORM nvl('a', 'b')", vec![nvl]);
+    assert_eq!(edges(&graph, "s.p"), ["Calls s.nvl(text, text)"]);
+    // 몸체가 경로를 바꾼 뒤에는 어느 스키마의 함수인지 모른다. 사용자 함수가 없는 이름은 그대로 내장이다.
+    let after = "SET search_path TO x; PERFORM generate_series(1)";
+    let graph = run("s", after, vec![generate_series("integer")]);
+    assert_eq!(candidates(&graph, "s.p"), ["s.generate_series(integer)"]);
+    assert_eq!(state(&graph, "s.p"), AnalysisState::Partial);
+    let graph = run("s", after, vec![]);
+    assert_eq!(state(&graph, "s.p"), AnalysisState::Complete);
+}
+
+/// 인용한 소문자 `"nextval"`은 언제나 컬럼이고, 의사 열 철자도 별칭의 관계에 그 컬럼이 있으면 컬럼이다.
+#[test]
+fn a_column_named_like_a_sequence_attribute_is_a_column() {
+    for dialect in ["oracle", "db2"] {
+        let run = |column: &str, sql: &str| {
+            let mut v = object("V", "view", &["ID"]);
+            v["body"] = json!(sql);
+            let write =
+                format!("CREATE PROCEDURE P () LANGUAGE SQL BEGIN INSERT INTO LOG(ID) {sql}; END");
+            Fixture::new(dialect)
+                .schema(
+                    "APP",
+                    vec![
+                        object("T", "table", &[column]),
+                        object("LOG", "table", &["ID"]),
+                        sequence("Q"),
+                        v,
+                    ],
+                    vec![procedure("P", "sql", &write)],
+                )
+                .graph()
+        };
+        for (column, sql) in [
+            ("nextval", "SELECT q.\"nextval\" AS ID FROM APP.T q"),
+            ("NEXTVAL", "SELECT q.NEXTVAL AS ID FROM APP.T q"),
+            ("CURRVAL", "SELECT q.\"CURRVAL\" AS ID FROM APP.T q"),
+        ] {
+            let graph = run(column, sql);
+            let read = format!("APP.T.{column}");
+            assert_eq!(edges(&graph, "APP.V"), ["Reads APP.T"], "{dialect} {sql}");
+            assert_eq!(
+                column_reads(&graph, "APP.V"),
+                std::slice::from_ref(&read),
+                "{dialect} {sql}"
+            );
+            assert!(
+                graph
+                    .outgoing(&VertexId::from_raw("APP.V.ID"))
+                    .iter()
+                    .any(|edge| edge.to.as_str() == read),
+                "{dialect} {sql}: no lineage"
+            );
+            assert_eq!(
+                state(&graph, "APP.V"),
+                AnalysisState::Complete,
+                "{dialect} {sql}"
+            );
+            assert!(
+                !edges(&graph, "APP.P").contains(&"UsesSequence APP.Q".to_owned()),
+                "{dialect} {sql}: {:?}",
+                edges(&graph, "APP.P")
+            );
+            assert!(
+                column_reads(&graph, "APP.P").contains(&read),
+                "{dialect} {sql}"
+            );
+        }
+        // 실제 의사 열은 한정 방식과 인용 철자에 관계없이 시퀀스 사용이다.
+        for sql in [
+            "SELECT Q.NEXTVAL AS ID FROM APP.T",
+            "SELECT app.q.nextval AS ID FROM APP.T q",
+            "SELECT \"APP\".\"Q\".\"NEXTVAL\" AS ID FROM APP.T",
+            "SELECT q.NEXTVAL AS ID FROM APP.T q",
+        ] {
+            let graph = run("ID", sql);
+            for owner in ["APP.V", "APP.P"] {
+                assert!(
+                    edges(&graph, owner).contains(&"UsesSequence APP.Q".to_owned()),
+                    "{dialect} {owner} {sql}: {:?}",
+                    edges(&graph, owner)
+                );
+            }
+        }
+    }
+}
+
+/// `cursor` 같은 단어가 테이블이나 컬럼 이름이면 몸체를 절차형으로 돌리지 않는다.
+#[test]
+fn a_table_named_cursor_is_not_a_cursor_declaration() {
+    let trigger = |dialect: &str, sql: &str| {
+        let mut owner = object("inp", "table", &["id"]);
+        owner["triggers"] = json!([{
+            "name": "t", "timing": "AFTER", "events": ["INSERT"], "enabled": true, "body": sql
+        }]);
+        Fixture::new(dialect)
+            .schema(
+                "main",
+                ["cursor", "execute", "declare"]
+                    .iter()
+                    .map(|name| object(name, "table", &["id", "cursor"]))
+                    .chain([owner])
+                    .collect(),
+                vec![],
+            )
+            .graph()
+    };
+    for (sql, target) in [
+        ("INSERT INTO cursor(id) VALUES (NEW.id);", "cursor"),
+        ("UPDATE cursor SET cursor = NEW.id;", "cursor"),
+        ("INSERT INTO execute(id) VALUES (NEW.id);", "execute"),
+        ("DELETE FROM declare WHERE cursor = NEW.id;", "declare"),
+    ] {
+        let sql = format!("CREATE TRIGGER t AFTER INSERT ON inp BEGIN {sql} END");
+        let graph = trigger("sqlite", &sql);
+        assert!(
+            edges(&graph, "main.inp.t").contains(&format!("Writes main.{target}")),
+            "{sql}: {:?}",
+            edges(&graph, "main.inp.t")
+        );
+        assert_eq!(
+            state(&graph, "main.inp.t"),
+            AnalysisState::Complete,
+            "{sql}"
+        );
+    }
+    let graph = body(
+        "postgres",
+        "s",
+        &["cursor", "t"],
+        "p",
+        "INSERT INTO cursor(id) SELECT id FROM t",
+    );
+    assert_eq!(edges(&graph, "s.p"), ["Reads s.t", "Writes s.cursor"]);
+    assert_eq!(state(&graph, "s.p"), AnalysisState::Complete);
+}
+
+/// FROM의 이름은 같은 이름의 시퀀스가 있어도 테이블이다.
+#[test]
+fn a_relation_position_prefers_the_table_over_a_sequence() {
+    let run = |objects: Vec<Value>, sql: &str| {
+        let mut v = object("V", "view", &["ID"]);
+        v["body"] = json!(sql);
+        let mut objects = objects;
+        objects.push(v);
+        Fixture::new("db2").schema("S", objects, vec![]).graph()
+    };
+    for kind in ["table", "view", "materialized-view"] {
+        for reversed in [false, true] {
+            let mut objects = vec![object("Q", kind, &["ID"]), sequence("Q")];
+            if reversed {
+                objects.reverse();
+            }
+            let graph = run(objects, "SELECT ID FROM S.Q");
+            assert_eq!(edges(&graph, "S.V"), ["Reads S.Q"], "{kind}");
+            assert_eq!(column_reads(&graph, "S.V"), ["S.Q.ID"], "{kind}");
+            assert_eq!(state(&graph, "S.V"), AnalysisState::Complete, "{kind}");
+        }
+    }
+    // 시퀀스만 있으면 예전처럼 그 시퀀스를 읽는다.
+    let graph = run(vec![sequence("Q")], "SELECT * FROM S.Q");
+    assert_eq!(edges(&graph, "S.V"), ["Reads S.Q"]);
+}

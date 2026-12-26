@@ -13,8 +13,8 @@ use sqlparser::dialect::Dialect;
 use super::identifiers::Folding;
 use super::sequences::{is_rewritten, sequence_use, SequenceUse};
 use super::{
-    is_builtin_function, parse_limits, resolve_member, resolve_routine, resolve_sequence, scope,
-    RoutineHit,
+    builtins::is_builtin_function, parse_limits, resolve_member, resolve_routine, resolve_sequence,
+    scope, RoutineHit,
 };
 
 /// 컬럼마다 DEFAULT 식을 읽어 간선을 만들고, 확정하지 못한 참조는 note로 남긴다.

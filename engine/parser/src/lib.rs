@@ -23,6 +23,7 @@ use sqlparser::dialect::{
 };
 
 mod body_relations;
+mod builtins;
 mod cache;
 mod constant_sql;
 mod cte_target;
@@ -943,6 +944,8 @@ struct ParsedTrigger {
     fired_columns: Vec<String>,
     /// EXECUTE FUNCTION/PROCEDURE로 부르는 routine (스키마?, 이름).
     calls: Vec<(Option<String>, String)>,
+    /// 내장 함수와 이름이 같은 한 부분 호출. 사용자 routine인지는 카탈로그가 있는 적용 단계에서 가른다.
+    builtin_calls: Vec<builtins::BuiltinCall>,
     /// database qualifier가 있어 local catalog로 귀속하지 않은 관계.
     ignored_relations: BTreeSet<String>,
     /// database.schema.table 3부분 관계. 적용 시 수집 context.database와
@@ -967,6 +970,8 @@ struct ParsedTrigger {
     unsettled_names: BTreeSet<String>,
     /// 이름이 확정된 시퀀스 사용 (스키마?, 이름).
     sequences: Vec<(Option<String>, String)>,
+    /// 같은 문장의 FROM 별칭으로 한정해, 시퀀스가 아니라 그 관계의 컬럼일 수 있는 의사 열.
+    aliased_sequences: Vec<sequences::AliasedSequence>,
     /// 이름이 실행 때 정해지는 시퀀스 사용 수.
     dynamic_sequences: usize,
     /// DML 컬럼 계보가 보수적으로 부분 결과임을 알리는 구조화 진단.
@@ -989,6 +994,7 @@ impl ParsedTrigger {
             && self.reads.is_empty()
             && self.fired_columns.is_empty()
             && self.calls.is_empty()
+            && self.builtin_calls.is_empty()
             && self.ignored_relations.is_empty()
             && self.qualified_reads.is_empty()
             && self.qualified_writes.is_empty()
@@ -996,6 +1002,7 @@ impl ParsedTrigger {
             && self.shadowed.is_empty()
             && self.unsettled_names.is_empty()
             && self.sequences.is_empty()
+            && self.aliased_sequences.is_empty()
             && self.dynamic_sequences == 0)
     }
 
@@ -1025,6 +1032,27 @@ impl ParsedTrigger {
     fn record_call(&mut self, target: (Option<String>, String)) {
         if !target.1.is_empty() && !self.unsettles(&target) && !self.calls.contains(&target) {
             self.calls.push(target);
+        }
+    }
+
+    /// SQL이 이름으로 부르는 함수 하나를 모은다. `arguments`는 호출에 적은 인자 수다.
+    fn record_function(&mut self, name: &ObjectName, arguments: usize, rules: CollectRules) {
+        if let Some(target) = user_routine_call(name, rules) {
+            self.record_call(target);
+            return;
+        }
+        // 다른 방언은 한 부분 이름을 내장 함수로 먼저 해석한다. PostgreSQL만 search_path의 사용자 함수와
+        // 인자까지 비교해 고른다.
+        let postgres = rules.folding == identifiers::Folding::AsciiLower;
+        if let (true, (None, name)) = (postgres, object_name_parts(name)) {
+            let call = builtins::BuiltinCall {
+                name,
+                arguments,
+                path_changed: self.path_changed,
+            };
+            if !self.builtin_calls.contains(&call) {
+                self.builtin_calls.push(call);
+            }
         }
     }
 
@@ -1116,6 +1144,7 @@ fn parse_trigger_body(
         reads: Vec::new(),
         fired_columns: Vec::new(),
         calls,
+        builtin_calls: Vec::new(),
         ignored_relations: BTreeSet::new(),
         qualified_reads: Vec::new(),
         qualified_writes: Vec::new(),
@@ -1127,6 +1156,7 @@ fn parse_trigger_body(
         path_changed: false,
         unsettled_names: BTreeSet::new(),
         sequences: Vec::new(),
+        aliased_sequences: Vec::new(),
         dynamic_sequences: 0,
         diagnostics: Vec::new(),
         scalar_symbols: BTreeSet::new(),
@@ -1143,7 +1173,7 @@ fn parse_trigger_body(
             // 변수와 동적 SQL의 의미는 AST에 남기지 않는다. 그런 몸체는
             // 절차형 추출기로 다시 읽어야 한다. trigger의 EXECUTE FUNCTION은
             // 위에서 calls를 이미 채취했으므로 예외로 둔다.
-            if parsed.calls.is_empty() && needs_procedural_recovery(body) {
+            if parsed.calls.is_empty() && needs_procedural_recovery(dialect, body) {
                 return Err(
                     "procedural variables or dynamic SQL require statement extraction".to_owned(),
                 );
@@ -1263,17 +1293,44 @@ fn note_unparsed_after_end(parsed: &mut ParsedTrigger, error: &sqlparser::parser
 }
 
 /// AST 도매 파싱이 성공해도 변수·동적 실행을 잃는 표면 구문인지 확인한다.
-fn needs_procedural_recovery(body: &str) -> bool {
+///
+/// SQLite trigger에는 변수·동적 SQL·커서가 없고, 이 단어들은 예약어가 아니라 테이블이나 컬럼 이름이 된다.
+fn needs_procedural_recovery(dialect: &dyn Dialect, body: &str) -> bool {
+    if dialect.is::<SQLiteDialect>() {
+        return false;
+    }
     // PL/SQL 커서는 `BEGIN` 앞의 선언에 질의가 있어, 블록 안의 문장만 읽으면 그 읽기가 빠진다.
-    if ["DECLARE", "EXECUTE", "EXEC", "CURSOR"]
+    if ["DECLARE", "EXECUTE", "EXEC"]
         .iter()
         .any(|keyword| !find_all_keywords(body, keyword).is_empty())
+        || declares_cursor(body)
     {
         return true;
     }
     find_all_keywords(body, "SET")
         .into_iter()
         .any(|position| body[position + "SET".len()..].trim_start().starts_with('@'))
+}
+
+/// `CURSOR c [(p)] IS|RETURN …`(PL/SQL) 선언이 있는가. `c CURSOR FOR …`는 `DECLARE`가 먼저 알린다.
+///
+/// `cursor`는 여러 방언에서 예약어가 아니라 `INSERT INTO cursor(id) …`처럼 테이블이나 컬럼의 이름일 수
+/// 있다. 단어만 보고 절차형으로 읽으면 온전히 파싱한 몸체의 쓰기와 계보를 버린다.
+fn declares_cursor(body: &str) -> bool {
+    find_all_keywords(body, "CURSOR").into_iter().any(|start| {
+        let name = skip_ws_comments(&body[start + "CURSOR".len()..]);
+        let Some((_, after)) = identifiers::name_part(name, identifiers::Folding::Preserve) else {
+            return false;
+        };
+        let mut tail = skip_ws_comments(after);
+        if tail.starts_with('(') {
+            match find_parameter_list_end(tail) {
+                Some(end) => tail = skip_ws_comments(&tail[end..]),
+                None => return false,
+            }
+        }
+        starts_with_keyword(tail, "IS") || starts_with_keyword(tail, "RETURN")
+    })
 }
 
 /// routine 몸체 파싱 — CREATE FUNCTION 전문이 들어오면 AS 뒤의 몸체만
@@ -1335,6 +1392,7 @@ fn empty_parsed_trigger() -> ParsedTrigger {
         reads: Vec::new(),
         fired_columns: Vec::new(),
         calls: Vec::new(),
+        builtin_calls: Vec::new(),
         ignored_relations: BTreeSet::new(),
         qualified_reads: Vec::new(),
         qualified_writes: Vec::new(),
@@ -1346,6 +1404,7 @@ fn empty_parsed_trigger() -> ParsedTrigger {
         path_changed: false,
         unsettled_names: BTreeSet::new(),
         sequences: Vec::new(),
+        aliased_sequences: Vec::new(),
         dynamic_sequences: 0,
         diagnostics: Vec::new(),
         scalar_symbols: BTreeSet::new(),
@@ -2400,6 +2459,15 @@ impl ExtractionState {
         self.remove_variable(&normalize_variable_name(name));
     }
 
+    /// 출력 대상이 가리킬 수 있는 변수의 값을 모두 버리고, 이름을 읽었는지 돌려준다.
+    fn invalidate_target(&mut self, target: &str) -> bool {
+        let names = target_names(target);
+        for name in &names {
+            self.invalidate_variable(name);
+        }
+        !names.is_empty()
+    }
+
     fn evaluate(&self, expression: &str) -> Option<String> {
         let allow_format = !self.format_shadowed;
         if self.evaluation_enabled {
@@ -2455,6 +2523,7 @@ fn parse_procedural_body(
         reads: Vec::new(),
         fired_columns: Vec::new(),
         calls: Vec::new(),
+        builtin_calls: Vec::new(),
         ignored_relations: BTreeSet::new(),
         qualified_reads: Vec::new(),
         qualified_writes: Vec::new(),
@@ -2466,6 +2535,7 @@ fn parse_procedural_body(
         path_changed: false,
         unsettled_names: BTreeSet::new(),
         sequences: Vec::new(),
+        aliased_sequences: Vec::new(),
         dynamic_sequences: 0,
         diagnostics: Vec::new(),
         scalar_symbols: state.declared_symbols.clone(),
@@ -2955,18 +3025,20 @@ fn extract_procedural_statements(
                         } else if let Some(p) = find_top_level(rest, ":=", false) {
                             // 대입문 — 우변의 서브쿼리·함수 호출만 SELECT로 살린다.
                             let rhs = rest[p + 2..].trim();
-                            if let Some(name) = variable_name(&rest[..p]) {
-                                state.assign(name, rhs);
+                            match target_names(&rest[..p]).as_slice() {
+                                [name] => state.assign(name, rhs),
+                                // `blk.v := …`은 어느 변수의 대입인지 모른다(`target_names`).
+                                _ => {
+                                    state.invalidate_target(&rest[..p]);
+                                }
                             }
                             if may_depend(rhs) && !is_constant_text(rhs, state) {
                                 stmts.push(format!("SELECT {rhs}"));
                             }
                         } else {
-                            if tsql {
-                                // 버리는 텍스트의 `=` 대입도 따라가지 않으므로 그 이름의 값을 버린다(변수에 값을
-                                // 넣는 `RECEIVE`는 위 갈래가 따로 읽는다).
-                                invalidate_assigned_names(rest, state);
-                            }
+                            // 버리는 텍스트의 `=` 대입도 따라가지 않으므로 그 이름의 값을 버린다(변수에 값을
+                            // 넣는 T-SQL `RECEIVE`는 위 갈래가 따로 읽고, PL/pgSQL은 `v = …`도 대입이다).
+                            invalidate_assigned_names(rest, state);
                             if !bare_call(rest, &mut stmts, state) {
                                 unextracted += 1;
                             }
@@ -4226,11 +4298,8 @@ fn collect_dynamic_bindings(
         let mut arguments = Vec::new();
         for argument in split_top_level_commas(&expressions[..end]) {
             let (mode, value) = split_call_mode(argument.trim());
-            if into || mode.is_some_and(CallMode::writes) {
-                match variable_name(value) {
-                    Some(name) => state.invalidate_variable(name),
-                    None => state.invalidate_all_variables(),
-                }
+            if (into || mode.is_some_and(CallMode::writes)) && !state.invalidate_target(value) {
+                state.invalidate_all_variables();
             }
             arguments.push(value.trim());
         }
@@ -4490,9 +4559,7 @@ fn invalidate_variable_list(list: &str, state: &mut ExtractionState) {
         .min()
         .unwrap_or(list.len());
     for target in split_top_level_commas(&list[..end]) {
-        if let Some(name) = variable_name(target.trim()) {
-            state.invalidate_variable(name);
-        }
+        state.invalidate_target(target);
     }
 }
 
@@ -4529,9 +4596,7 @@ fn invalidate_call_arguments(rest: &str, state: &mut ExtractionState) {
     let arguments = parenthesized_arguments(rest).unwrap_or(rest);
     for argument in split_top_level_commas(arguments) {
         let (_, argument) = split_call_mode(argument.trim());
-        if let Some(name) = variable_name(argument) {
-            state.invalidate_variable(name);
-        }
+        state.invalidate_target(argument);
     }
 }
 
@@ -4740,6 +4805,30 @@ fn variable_name(fragment: &str) -> Option<&str> {
     (length > 0).then(|| &fragment[..sigil + length])
 }
 
+/// 출력 대상의 점으로 이은 이름 부분을 모두 돌려준다. 이름으로 시작하지 않으면 빈 목록이다.
+///
+/// `blk.sql_cmd`의 `blk`는 블록 레이블이나 routine 이름일 수도, 레코드 변수일 수도 있다. 선언 범위를
+/// 따라가지 않으므로 가르지 않고, 값이 바뀔 수 있는 이름을 전부 돌려줘 호출자가 모두 버리게 한다.
+fn target_names(fragment: &str) -> Vec<String> {
+    let fragment = skip_ws_comments(fragment);
+    if fragment.starts_with('@') {
+        return variable_name(fragment)
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+    }
+    let mut names = Vec::new();
+    let mut rest = fragment;
+    while let Some((name, after)) = identifiers::name_part(rest, identifiers::Folding::Preserve) {
+        names.push(name);
+        match skip_ws_comments(after).strip_prefix('.') {
+            Some(next) => rest = skip_ws_comments(next),
+            None => break,
+        }
+    }
+    names
+}
+
 /// 스칼라 식이 호출·하위 질의·시퀀스를 담을 수 있는가. 아니면 의존이 생기지 않아 꺼내지 않는다.
 fn may_depend(expression: &str) -> bool {
     expression.contains('(') || sequences::mentions_sequence(expression)
@@ -4777,6 +4866,19 @@ fn extract_decl_default(
         }
         return;
     }
+    // T-SQL `DECLARE @a int, @S nvarchar(99) = N'…'`은 변수 여럿을 선언한다. 첫 이름만 읽으면 뒤 변수의
+    // 철자와 초기값을 놓쳐, 대소문자만 다른 변수의 값이 그 자리에 들어간다.
+    let declarators = match state.dialect {
+        constant_sql::TextDialect::MsSql => split_top_level_commas(chunk),
+        _ => vec![chunk],
+    };
+    for declarator in declarators {
+        extract_variable_default(declarator, stmts, state);
+    }
+}
+
+/// 변수 선언 하나를 변수 환경에 등록하고 기본값의 의존을 꺼낸다.
+fn extract_variable_default(chunk: &str, stmts: &mut Vec<String>, state: &mut ExtractionState) {
     let rhs = find_top_level(chunk, ":=", false)
         .map(|p| &chunk[p + 2..])
         .or_else(|| find_top_level(chunk, "DEFAULT", true).map(|p| &chunk[p + "DEFAULT".len()..]))
@@ -5199,7 +5301,14 @@ fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: Co
     let mut changes_path = sets_search_path(stmt, rules);
     let _ = visit_expressions(stmt, |e| {
         if let Some(used) = sequences::sequence_use(rules.folding, e) {
-            parsed.record_sequence(used);
+            match sequences::aliased_sequence(stmt, rules.folding, e, &used) {
+                Some(aliased) => {
+                    if !parsed.aliased_sequences.contains(&aliased) {
+                        parsed.aliased_sequences.push(aliased);
+                    }
+                }
+                None => parsed.record_sequence(used),
+            }
             return ControlFlow::<()>::Continue(());
         }
         changes_path |= sets_search_path_by_function(e, rules);
@@ -5239,9 +5348,7 @@ fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: Co
                 if rules.sqlite_trigger && sqlite::raise_action(f).is_some() {
                     return ControlFlow::<()>::Continue(());
                 }
-                if let Some(target) = user_routine_call(&f.name) {
-                    parsed.record_call(target);
-                }
+                parsed.record_function(&f.name, builtins::argument_count(&f.args), rules);
             }
             _ => {}
         }
@@ -5280,7 +5387,7 @@ fn local_declaration(stmt: &Statement) -> Option<&ObjectName> {
 
 /// 내장 함수가 아닌 함수 이름이면 호출 대상이다. 인용 이름과, 시스템 스키마가 아닌 스키마로 한정한
 /// 이름은 내장 함수 목록으로 거르지 않는다 — `app.generate_series(1)`은 `app`의 사용자 함수다.
-fn user_routine_call(name: &ObjectName) -> Option<(Option<String>, String)> {
+fn user_routine_call(name: &ObjectName, rules: CollectRules) -> Option<(Option<String>, String)> {
     let target = object_name_parts(name);
     let quoted = name
         .0
@@ -5290,30 +5397,25 @@ fn user_routine_call(name: &ObjectName) -> Option<(Option<String>, String)> {
     let user_schema = target
         .0
         .as_deref()
-        .is_some_and(|schema| !is_builtin_schema(schema));
-    let user = quoted || user_schema || !is_builtin_function(&target.1);
+        .is_some_and(|schema| !builtins::is_builtin_schema(rules.folding, rules.mssql, schema));
+    let user = quoted || user_schema || !builtins::is_builtin_function(&target.1);
     (!target.1.is_empty() && user).then_some(target)
-}
-
-/// 서버가 내장 함수를 두는 스키마인가. 다른 스키마로 한정한 이름은 내장 함수를 가리키지 않는다.
-fn is_builtin_schema(schema: &str) -> bool {
-    ["pg_catalog", "sys", "sysibm", "sysfun"]
-        .iter()
-        .any(|builtin| schema.eq_ignore_ascii_case(builtin))
 }
 
 /// FROM 절의 테이블 함수 호출이면 그 이름이다.
 ///
+/// 인자 수를 함께 돌려준다.
+///
 /// `FROM f(1)`·`LATERAL f(x)`·`CROSS APPLY dbo.fn(x)`는 관계가 아니라 routine을 부른다. T-SQL의 옛
 /// 테이블 힌트 `FROM t (NOLOCK)`도 같은 AST라 인자가 모두 힌트 이름이면 테이블로 본다.
-fn table_function_name(factor: &TableFactor, mssql: bool) -> Option<&ObjectName> {
+fn table_function(factor: &TableFactor, mssql: bool) -> Option<(&ObjectName, usize)> {
     match factor {
         TableFactor::Table {
             name,
             args: Some(arguments),
             ..
-        } if !(mssql && is_table_hint_list(&arguments.args)) => Some(name),
-        TableFactor::Function { name, .. } => Some(name),
+        } if !(mssql && is_table_hint_list(&arguments.args)) => Some((name, arguments.args.len())),
+        TableFactor::Function { name, args, .. } => Some((name, args.len())),
         _ => None,
     }
 }
@@ -5470,66 +5572,6 @@ fn is_sqlserver_transition_relation(relation: &(Option<String>, String)) -> bool
     relation.0.is_none()
         && (relation.1.eq_ignore_ascii_case("inserted")
             || relation.1.eq_ignore_ascii_case("deleted"))
-}
-
-/// 내장 함수 이름 — 이 목록에 있으면 routine 해석·한계 보고 모두 건너뛴다.
-/// 빠진 내장 함수는 "카탈로그에 없음" notes로 가는데 그것이 정직하다:
-/// 실제로 그래프에 없는 호출이므로, 소비자가 내장 함수로 판별할 수 있다.
-fn is_builtin_function(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        // 집계·수학
-        "count" | "sum" | "avg" | "min" | "max" | "abs" | "ceil" | "ceiling" | "floor"
-            | "round" | "truncate" | "mod" | "power" | "pow" | "sqrt" | "exp" | "ln" | "log"
-            | "log2" | "log10" | "sign" | "pi" | "rand" | "random" | "greatest" | "least"
-            | "stddev" | "stddev_pop" | "stddev_samp" | "var_pop" | "var_samp" | "variance"
-            // 문자열
-            | "concat" | "concat_ws" | "substring" | "substr" | "position" | "length"
-            | "char_length" | "character_length" | "octet_length" | "upper" | "lower" | "ucase"
-            | "lcase" | "trim" | "ltrim" | "rtrim" | "btrim" | "replace" | "reverse" | "repeat"
-            | "left" | "right" | "lpad" | "rpad" | "instr" | "locate" | "ascii" | "chr" | "char"
-            | "ord" | "soundex" | "format" | "quote_ident" | "quote_literal" | "translate"
-            | "initcap" | "split_part" | "strpos" | "to_hex" | "md5" | "string_agg"
-            | "group_concat" | "array_agg" | "listagg"
-            // 널·조건
-            | "coalesce" | "nullif" | "ifnull" | "isnull" | "nvl" | "nvl2" | "if" | "iif"
-            | "decode" | "case" | "exists"
-            // 날짜·시각
-            | "now" | "curdate" | "curtime" | "current_date" | "current_time"
-            | "current_timestamp" | "localtime" | "localtimestamp" | "date_add" | "date_sub"
-            | "datediff" | "timestampdiff" | "timestampadd" | "date_format" | "str_to_date"
-            | "extract" | "year" | "month" | "day" | "hour" | "minute" | "second" | "week"
-            | "quarter" | "dayofyear" | "dayofmonth" | "dayofweek" | "weekday" | "last_day"
-            | "adddate" | "subdate" | "makedate" | "maketime" | "unix_timestamp"
-            | "from_unixtime" | "sec_to_time" | "time_to_sec" | "timediff" | "date_trunc"
-            | "age" | "make_date" | "make_time" | "make_timestamp" | "to_date"
-            | "to_timestamp" | "to_char" | "to_number" | "to_interval"
-            // 형변환·정체성·컨텍스트
-            | "cast" | "convert" | "current_user" | "session_user" | "system_user" | "user"
-            | "database" | "schema" | "version" | "uuid" | "typeof" | "pg_typeof"
-            | "current_schema" | "current_schemas" | "current_catalog" | "current_setting"
-            | "set_config" | "inet_client_addr" | "inet_server_addr" | "pg_backend_pid"
-            | "pg_postmaster_start_time" | "pg_conf_load_time" | "pg_is_in_recovery"
-            // JSON
-            | "json_extract" | "json_set" | "json_insert" | "json_replace" | "json_remove"
-            | "json_contains" | "json_valid" | "json_length" | "json_keys" | "json_array"
-            | "json_object" | "json_quote" | "json_unquote" | "json_search" | "json_value"
-            | "json_query" | "jsonb_build_object" | "jsonb_build_array" | "to_json"
-            | "to_jsonb" | "row_to_json" | "json_agg" | "jsonb_agg" | "json_extract_path"
-            | "json_extract_path_text" | "jsonb_extract_path" | "jsonb_extract_path_text"
-            // 윈도우·순위
-            | "row_number" | "rank" | "dense_rank" | "ntile" | "lag" | "lead" | "first_value"
-            | "last_value" | "nth_value" | "cume_dist" | "percent_rank"
-            // 기타 흔한 것
-            | "count_big" | "checksum_agg" | "grouping" | "grouping_id" | "sha1" | "sha2"
-            | "compress" | "uncompress" | "crc32" | "inet_aton" | "inet_ntoa" | "is_ipv4"
-            | "is_ipv6" | "name_const" | "sleep" | "get_lock" | "release_lock" | "pg_sleep"
-            | "generate_series" | "unnest" | "array_length" | "cardinality" | "string_to_array"
-            | "array_to_string" | "regexp_replace" | "regexp_matches" | "pg_get_userbyid"
-            | "pg_table_is_visible" | "pg_function_is_visible" | "has_table_privilege"
-            | "has_schema_privilege" | "pg_get_expr" | "format_type" | "obj_description"
-            | "col_description" | "shobj_description" | "txid_current" | "pg_current_xact_id"
-    )
 }
 
 /// 절차형 블록(IF/ELSEIF/ELSE, WHILE, CASE) 안에 중첩된 문장들.
@@ -6476,6 +6518,17 @@ fn apply_trigger(
         },
         &mut parsed.diagnostics,
     );
+    parsed.partial |= builtins::apply_builtin_calls(
+        g,
+        namespace,
+        trigger_id,
+        &parsed.builtin_calls,
+        CallNotes {
+            notes,
+            diagnostics: &mut parsed.diagnostics,
+        },
+        catalog,
+    );
     apply_call_edges(
         g,
         namespace,
@@ -6570,6 +6623,20 @@ fn apply_routine(
         },
         &mut parsed.diagnostics,
     );
+    parsed.partial |= builtins::apply_builtin_calls(
+        g,
+        Namespace {
+            schema,
+            search_path,
+        },
+        owner,
+        &parsed.builtin_calls,
+        CallNotes {
+            notes,
+            diagnostics: &mut parsed.diagnostics,
+        },
+        catalog,
+    );
     apply_call_edges(
         g,
         Namespace {
@@ -6629,6 +6696,7 @@ fn apply_dml_edges(
     settle_cte_writes(parsed, catalog.cte_context());
     apply_shadowed_relations(g, catalog, namespace, from, parsed, ci);
     note_unsettled_names(g, catalog, from, parsed, notes);
+    settle_aliased_sequences(g, catalog, namespace.schema, from, parsed, notes, ci);
     apply_sequence_edges(g, catalog, namespace, from, parsed, notes, ci);
     for (kind, targets) in [
         (EdgeKind::Writes, &parsed.writes),
@@ -6777,6 +6845,64 @@ fn note_unsettled_names(
                 .with_candidates(candidates),
         );
         notes.push(message);
+    }
+}
+
+/// FROM 별칭으로 한정한 의사 열이 그 관계의 컬럼인지 카탈로그로 가른다.
+///
+/// 컬럼이 있으면 컬럼 읽기라 시퀀스로 세지 않고(읽기는 컬럼 해석이 남긴다), 없으면 시퀀스 사용이다.
+/// 컬럼을 모르는 관계(파생 테이블·미수집·시노님)면 어느 쪽인지 알 수 없어 부분 분석으로 알린다.
+fn settle_aliased_sequences(
+    g: &Graph,
+    catalog: &scope::CatalogIndex<'_>,
+    schema: &str,
+    from: &VertexId,
+    parsed: &mut ParsedTrigger,
+    notes: &mut Vec<String>,
+    ci: bool,
+) {
+    for aliased in std::mem::take(&mut parsed.aliased_sequences) {
+        let lookup = catalog.lookup(ci);
+        let holds: BTreeSet<Option<bool>> = aliased
+            .relations
+            .iter()
+            .map(|relation| {
+                let (relation_schema, name) = relation.as_ref()?;
+                let relation_schema = relation_schema.as_deref().unwrap_or(schema);
+                let id = relation_hit(g, &VertexId::object(relation_schema, name), lookup)?;
+                let kind = g.vertex(&id)?.kind;
+                if kind == VertexKind::Synonym {
+                    return None;
+                }
+                let column = resolve_member(
+                    g,
+                    relation_schema,
+                    name,
+                    &aliased.column,
+                    VertexKind::Column,
+                    "column",
+                    lookup,
+                );
+                Some(column.is_some())
+            })
+            .collect();
+        match holds.iter().copied().collect::<Vec<_>>().as_slice() {
+            [Some(true)] => {}
+            [Some(false)] => parsed.record_sequence(aliased.used),
+            _ => {
+                let message = format!(
+                    "{from} uses {}, which may be a sequence value or a column of an aliased relation; no edge was recorded",
+                    aliased.text
+                );
+                parsed.partial = true;
+                parsed.diagnostics.push(schemagraph_core::Diagnostic::new(
+                    "SG_BODY_PARTIAL",
+                    message.clone(),
+                    None,
+                ));
+                notes.push(message);
+            }
+        }
     }
 }
 
