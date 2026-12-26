@@ -347,40 +347,63 @@ def check_closed_stderr(engine: Path, work: Path) -> None:
 
 
 def check_review(engine: Path, work: Path) -> None:
-    """review 준비 단계도 첫 catalog 입력 전에 핸들러를 설치하는지 검사한다."""
-    fifo = work / "blocked-before.json"
+    """review가 파이프 catalog를 기다리지 않고 거절하며, 출력에 막혀도 중단되는지 검사한다."""
+    fifo = work / "piped-before.json"
     after = work / "after.json"
     os.mkfifo(fifo)
     after.write_text(json.dumps(catalog_document(), sort_keys=True), encoding="utf-8")
-    process = subprocess.Popen(
-        [str(engine), "review", str(fifo), str(after)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    writer = -1
     try:
-        writer = open_fifo_writer(process, fifo)
-        os.kill(process.pid, signal.SIGINT)
-        wait_for_ack(process)
-        # catalog loader는 rewind를 요구하므로 FIFO를 유효한 입력으로 끝까지
-        # 읽어 review 분석을 검증할 수 없다. 준비 단계의 강제 종료만 확인한다.
-        os.kill(process.pid, signal.SIGINT)
-        try:
-            process.wait(timeout=DEADLINE)
-        except subprocess.TimeoutExpired:
-            fail("second SIGINT did not force blocked review preparation to exit")
-        if process.returncode != 130:
-            fail(f"blocked review preparation exited {process.returncode}, expected 130")
-    finally:
-        if writer >= 0:
-            os.close(writer)
-        if process.poll() is None:
-            process.terminate()
+        # catalog는 두 번 읽으므로 정규 파일이어야 한다. 쓰는 쪽이 없는 FIFO에서 기다리면 안 된다.
+        refused = subprocess.run(
+            [str(engine), "review", str(fifo), str(after)],
+            capture_output=True,
+            timeout=DEADLINE,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        fail("review waited on a catalog FIFO instead of rejecting it")
+    if refused.returncode != 2 or b"regular file" not in refused.stderr:
+        fail(f"review exited {refused.returncode} for a catalog FIFO: {refused.stderr!r}")
+
+    # stdout을 채워 두면 review는 결과를 쓰다 멈춘다. SIGINT를 무시한 채 시작하므로 handler를 설치하기
+    # 전의 신호는 사라질 뿐이고, 130은 review가 설치한 handler만 만들 수 있다.
+    read_output, write_output = os.pipe()
+    process = None
+    try:
+        fill_pipe(write_output)
+        process = subprocess.Popen(
+            [str(engine), "review", str(after), str(after)],
+            stdout=write_output,
+            stderr=subprocess.DEVNULL,
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN),
+        )
+        end = deadline()
+        while process.poll() is None and time.monotonic() < end:
             try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+                os.kill(process.pid, signal.SIGINT)
+            except ProcessLookupError:
+                break
+            wait_slice(end)
+        if process.poll() is None:
+            fail("interrupts did not stop a review blocked on its output")
+        if process.returncode != 130:
+            fail(f"interrupted review exited {process.returncode}, expected 130")
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(read_output)
+        os.close(write_output)
+
+
+def fill_pipe(descriptor: int) -> None:
+    """읽는 쪽이 없는 파이프를 가득 채워 다음 쓰기가 막히게 한다."""
+    os.set_blocking(descriptor, False)
+    try:
+        while True:
+            os.write(descriptor, b"x" * 4096)
+    except BlockingIOError:
+        os.set_blocking(descriptor, True)
 
 
 def check_blocked_stderr(engine: Path, work: Path) -> None:
@@ -391,12 +414,7 @@ def check_blocked_stderr(engine: Path, work: Path) -> None:
     process = None
     writer = -1
     try:
-        os.set_blocking(write_error, False)
-        try:
-            while True:
-                os.write(write_error, b"x" * 4096)
-        except BlockingIOError:
-            os.set_blocking(write_error, True)
+        fill_pipe(write_error)
         process = subprocess.Popen(
             [str(engine), "impact", ROOT, "--graph", str(fifo)],
             stdout=subprocess.PIPE,

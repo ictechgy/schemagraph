@@ -726,9 +726,9 @@ pub fn read_bounded_regular_file(path: &Path, limit: u64) -> io::Result<(Vec<u8>
     read_regular(fs::File::from(file), limit).map_err(|failure| failure.into_io_error(limit))
 }
 
-/// 도구가 찾아낸 파일을 상한과 함께 정규 파일로만 연다. 링크는 따라간다.
+/// 되감거나 다시 열어야 하는 입력을 상한과 함께 정규 파일로만 연다. 링크는 따라간다.
 ///
-/// 사용자가 경로를 하나씩 준 것이 아니므로 FIFO·장치에서 끝없이 기다리지 않게 거절한다. 상한은 여는 시점의 크기와 실제로 읽은 바이트 양쪽에 건다 — 읽는 동안
+/// FIFO·장치는 다시 읽을 수 없고 열기만 해도 끝없이 기다릴 수 있어 거절한다. 상한은 여는 시점의 크기와 실제로 읽은 바이트 양쪽에 건다 — 읽는 동안
 /// 자라는 파일이 조용히 잘린 정상 입력으로 보이지 않게 넘으면 오류다.
 pub fn open_regular_file(path: &Path, limit: u64) -> io::Result<BoundedFile> {
     #[cfg(unix)]

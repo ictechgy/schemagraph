@@ -1428,14 +1428,9 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 /// 자동으로 구분하고, 버전이 다르면 명확히 거절한다 — 조용히 읽으면 스키마가
 /// 어긋난 채 그래프가 나와 소비자가 모른다.
 fn load_document(path: &std::path::Path) -> Result<source::CatalogDocument> {
-    let mut reader = open_reader(path)?;
+    let mut reader = open_catalog(path)?;
     let probe = SnapshotProbe::deserialize(&mut serde_json::Deserializer::from_reader(&mut reader));
-    reader.rewind().with_context(|| {
-        format!(
-            "cannot read catalog document {} twice; save it as a regular file instead of a pipe",
-            path.display()
-        )
-    })?;
+    reader.rewind().context("cannot rewind catalog input")?;
     // 잘못된 입력은 아래 실제 리더가 상세 오류를 내므로 형식 탐색 실패를 여기서 확정하지 않는다.
     if probe.is_ok_and(|probe| probe.kind.as_deref() == Some("document")) {
         return source::ndjson::document_from_reader(reader)
@@ -2020,7 +2015,7 @@ fn stats(path: &std::path::Path) -> Result<i32> {
 /// 두 산출물은 계약이 달라 같은 명령으로 비교할 수 없다.
 fn snapshot_kind(path: &std::path::Path) -> Result<SnapshotKind> {
     let probe = SnapshotProbe::deserialize(&mut serde_json::Deserializer::from_reader(
-        open_reader(path)?,
+        open_catalog(path)?,
     ))
     .with_context(|| format!("invalid snapshot {}", path.display()))?;
     if probe.kind.as_deref() == Some("document") {
@@ -2057,7 +2052,19 @@ struct SnapshotProbe {
 /// 메모리를 다 쓰기 전에 멈추는 역할만 한다.
 const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// 명령행에 직접 준 스냅샷을 연다. 셸의 `<(…)`나 FIFO로 넘긴 그래프도 받고, 크기 상한은 똑같이 지킨다.
+/// 형식을 가린 뒤 다시 읽어야 하는 스냅샷을 연다. 파이프는 되감거나 다시 열 수 없어, 받아 두면 쓰는
+/// 쪽을 끝없이 기다리거나 앞부분을 잃은 채 읽는다. 그래서 정규 파일만 받는다.
+fn open_catalog(path: &std::path::Path) -> Result<BufReader<source::imports::BoundedFile>> {
+    let file = source::imports::open_regular_file(path, MAX_SNAPSHOT_BYTES).with_context(|| {
+        format!(
+            "cannot open input {}; pass a readable regular file, because it is read twice",
+            path.display()
+        )
+    })?;
+    Ok(BufReader::new(file))
+}
+
+/// 한 번만 읽는 그래프를 연다. 셸의 `<(…)`나 FIFO로 넘긴 그래프도 받고, 크기 상한은 똑같이 지킨다.
 fn open_reader(path: &std::path::Path) -> Result<BufReader<source::imports::BoundedFile>> {
     let file =
         source::imports::open_bounded_stream(path, MAX_SNAPSHOT_BYTES).with_context(|| {
