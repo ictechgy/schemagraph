@@ -62,3 +62,10 @@ CREATE TABLE shared_uses (
     FOREIGN KEY (x) REFERENCES accounts(id),
     CONSTRAINT shared_uses_invoice FOREIGN KEY (x) REFERENCES invoices(id)
 );
+
+-- 기본값 문자열 속의 선언 문구는 FK가 아니다. 진짜 선언의 이름이 그대로 남아야 이름 변경이 드러난다.
+CREATE TABLE quoted_uses (
+    x INTEGER,
+    hint TEXT DEFAULT 'FOREIGN KEY (x) REFERENCES accounts(id)',
+    CONSTRAINT quoted_uses_account FOREIGN KEY (x) REFERENCES accounts(id)
+);

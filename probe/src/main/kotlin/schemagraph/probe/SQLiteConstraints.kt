@@ -3,6 +3,7 @@ package schemagraph.probe
 import java.sql.Connection
 import java.sql.DatabaseMetaData
 import java.sql.SQLException
+import java.util.TreeMap
 import java.util.regex.Pattern
 
 // sqlite-jdbc의 getPrimaryKeys·getImportedKeys는 호출마다 sqlite_schema 전체를 lower(name)으로
@@ -36,7 +37,7 @@ private val PK_NAMED = Pattern.compile(
  * 그 범위 밖인 선언도 순서를 맞추기 위해 찾는다. 대상 컬럼 목록은 생략할 수 있다.
  */
 private val FK_DECLARATION = Pattern.compile(
-    "(?:CONSTRAINT\\s*\"?([A-Za-z_][A-Za-z\\d_]*)?\"?\\s*)?FOREIGN\\s+KEY\\s*\\((.*?)\\)" +
+    "(?<![A-Za-z\\d_$])(?:CONSTRAINT\\s*\"?([A-Za-z_][A-Za-z\\d_]*)?\"?\\s*)?FOREIGN\\s+KEY\\s*\\((.*?)\\)" +
         "\\s*REFERENCES\\s*(\"[^\"]*\"|`[^`]*`|\\[[^\\]]*\\]|[^\\s(),;]+)(?:\\s*\\((.*?)\\))?",
     Pattern.CASE_INSENSITIVE or Pattern.DOTALL)
 
@@ -223,29 +224,59 @@ private fun foreignKeyNames(sql: String, keys: Map<Int, List<ForeignKeyPart>>): 
 }
 
 private fun declaredForeignKeys(sql: String): List<DeclaredForeignKey> = buildList {
-    val matcher = FK_DECLARATION.matcher(withoutComments(sql))
-    while (matcher.find()) {
+    val ddl = ScannedDdl(sql)
+    val matcher = FK_DECLARATION.matcher(ddl.text)
+    var from = 0
+    while (from <= ddl.text.length && matcher.find(from)) {
+        // `DEFAULT 'FOREIGN KEY(x) REFERENCES p(a)'`는 문자열이다. 선언으로 읽으면 진짜 선언의 FK를 차지한다.
+        val quotedEnd = ddl.quotedEnd(matcher.start())
+        if (quotedEnd != null) {
+            from = quotedEnd
+            continue
+        }
+        from = matcher.end()
         val referenced = matcher.group(4)?.let(::splitColumns).orEmpty()
         add(DeclaredForeignKey(
             matcher.group(1), splitColumns(matcher.group(2)), unquoteIdentifier(matcher.group(3)), referenced))
     }
 }
 
-/** 주석을 빈칸으로 바꾼다. 주석 속 선언은 FK가 아니고, 토큰 사이의 주석은 선언을 끊지 않는다. */
-private fun withoutComments(sql: String): String = buildString(sql.length) {
-    var index = 0
-    while (index < sql.length) {
-        val char = sql[index]
-        val end = when {
-            sql.startsWith("--", index) -> sql.indexOf('\n', index)
-            sql.startsWith("/*", index) -> sql.indexOf("*/", index + 2).let { if (it < 0) it else it + 2 }
-            char in "'\"`" -> sql.indexOf(char, index + 1).let { if (it < 0) it else it + 1 }
-            char == '[' -> sql.indexOf(']', index).let { if (it < 0) it else it + 1 }
-            else -> index + 1
-        }.let { if (it < 0) sql.length else it }
-        if (end - index > 1 && char in "-/") append(' ') else append(sql, index, end)
-        index = end
+/**
+ * 주석을 빈칸으로 바꾼 DDL. 주석 속 선언은 FK가 아니고, 토큰 사이의 주석은 선언을 끊지 않는다.
+ *
+ * 문자열과 인용 이름은 지우지 않고 자리만 기억한다. 선언의 컬럼과 대상 이름도 인용할 수 있어 지우면 읽지 못한다.
+ */
+private class ScannedDdl(sql: String) {
+    val text: String
+
+    /** [text]에서 인용한 구간의 시작 → 끝(포함하지 않음). 두 겹 따옴표(`''`)는 붙어 있는 두 구간이 된다. */
+    private val quoted = TreeMap<Int, Int>()
+
+    init {
+        val output = StringBuilder(sql.length)
+        var index = 0
+        while (index < sql.length) {
+            val char = sql[index]
+            val end = when {
+                sql.startsWith("--", index) -> sql.indexOf('\n', index)
+                sql.startsWith("/*", index) -> sql.indexOf("*/", index + 2).let { if (it < 0) it else it + 2 }
+                char in "'\"`" -> sql.indexOf(char, index + 1).let { if (it < 0) it else it + 1 }
+                char == '[' -> sql.indexOf(']', index).let { if (it < 0) it else it + 1 }
+                else -> index + 1
+            }.let { if (it < 0) sql.length else it }
+            if (end - index > 1 && char in "-/") {
+                output.append(' ')
+            } else {
+                if (char in "'\"`[") quoted[output.length] = output.length + (end - index)
+                output.append(sql, index, end)
+            }
+            index = end
+        }
+        text = output.toString()
     }
+
+    /** [position]이 인용한 구간 안이면 그 구간의 끝이다. */
+    fun quotedEnd(position: Int): Int? = quoted.floorEntry(position)?.value?.takeIf { position < it }
 }
 
 /**

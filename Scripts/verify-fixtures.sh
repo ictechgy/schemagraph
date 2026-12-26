@@ -662,16 +662,18 @@ expected = {"main.accounts.pk_accounts", "main.Regions.pk_Regions", "main.invoic
             "main.pairs.pairs_pk", *(f"main.pair_uses.pair_uses_fk_{number}" for number in range(4)),
             # 선언한 이름과 겹치는 자동 이름은 비켜난다.
             "main.reserved_uses.reserved_uses_fk_0", "main.reserved_uses.reserved_uses_fk_1",
-            "main.shared_uses.shared_uses_invoice", "main.shared_uses.shared_uses_fk_1"}
+            "main.shared_uses.shared_uses_invoice", "main.shared_uses.shared_uses_fk_1",
+            "main.quoted_uses.quoted_uses_account"}
 if jdbc[0] != expected:
     sys.exit(f"probe(SQLite named constraints) JDBC 제약 이름이 바뀌었다 — only-actual: "
              f"{sorted(jdbc[0] - expected)} only-expected: {sorted(expected - jdbc[0])}")
 EOF
 
-    # JDBC 이름이 다른 FK에 붙거나 겹치면 대상 교체가 변경 0건으로 지나간다. FK 하나의 대상만 바꾼 두
+    # JDBC 이름이 다른 FK에 붙거나 겹치면 대상 교체가 변경 0건으로 지나간다. FK 하나의 대상이나 이름만 바꾼 두
     # DB를 비교해 그 변경이 드러나는지 본다.
     for change in 's/FOREIGN KEY (u, v) REFERENCES "pairs"$/FOREIGN KEY (u, v) REFERENCES "Regions"/' \
-        's/shared_uses_invoice FOREIGN KEY (x) REFERENCES invoices/shared_uses_invoice FOREIGN KEY (x) REFERENCES accounts/'; do
+        's/shared_uses_invoice FOREIGN KEY (x) REFERENCES invoices/shared_uses_invoice FOREIGN KEY (x) REFERENCES accounts/' \
+        's/CONSTRAINT quoted_uses_account/CONSTRAINT quoted_uses_renamed/'; do
         rm -f "$tmp/retarget.db"
         sed "$change" "$FIX/named-constraints.sql" > "$tmp/retarget.sql"
         if cmp -s "$tmp/retarget.sql" "$FIX/named-constraints.sql"; then

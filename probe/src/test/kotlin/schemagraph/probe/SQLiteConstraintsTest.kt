@@ -315,6 +315,29 @@ class SQLiteConstraintsTest {
         }
     }
 
+    /** 문자열이나 인용 이름 속의 선언 문구는 진짜 선언의 FK를 차지하지 않는다. */
+    @Test
+    fun quotedTextIsNotADeclaration() {
+        val parents = "CREATE TABLE p (a INTEGER PRIMARY KEY); "
+        val decoys = listOf(
+            "hint TEXT DEFAULT 'FOREIGN KEY(x) REFERENCES p(a)'",
+            "hint TEXT DEFAULT 'it''s CONSTRAINT ghost FOREIGN KEY(x) REFERENCES p(a)'",
+            "hint TEXT CHECK (hint <> 'FOREIGN KEY(x) REFERENCES p(a)')",
+            "\"FOREIGN KEY(x) REFERENCES p(a)\" TEXT",
+            "`CONSTRAINT ghost FOREIGN KEY(x) REFERENCES p(a)` TEXT",
+            "[FOREIGN KEY(x) REFERENCES p(a)] TEXT",
+        )
+        for (decoy in decoys) {
+            for (name in listOf("real_a", "real_b")) {
+                val script = "${parents}CREATE TABLE c (x INTEGER, $decoy, CONSTRAINT $name FOREIGN KEY(x) REFERENCES p(a));"
+                assertEquals(listOf("$name[x]->p[a]"), foreignKeys(script, "c"), decoy)
+            }
+        }
+        // 선언 자체의 이름과 컬럼은 인용할 수 있다.
+        val quoted = "CREATE TABLE c (\"x\" INTEGER DEFAULT '(', CONSTRAINT \"real\" FOREIGN KEY(\"x\") REFERENCES [p](`a`));"
+        assertEquals(listOf("real[x]->p[a]"), foreignKeys(parents + quoted, "c"))
+    }
+
     @Test
     fun syntheticNamesNeverReuseADeclaredName() {
         fun script(parent: String) = """
