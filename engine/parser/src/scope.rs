@@ -328,10 +328,13 @@ struct FootprintIndex<'a> {
     routines: BTreeMap<(String, String), Vec<(&'a str, &'a RoutineDoc)>>,
     /// 모든 routine overload 모양을 정렬해 한 번만 계산한 해시.
     overloads: String,
+    /// 이름이 겹쳐 `@kind`로 갈라진 정점 전체의 해시. `s.q`가 시퀀스에서 테이블로 바뀌고 시퀀스가
+    /// `s.q@sequence`로 옮겨 가면, 이름은 그대로여도 저장한 간선의 대상 id가 다른 객체를 가리킨다.
+    split_ids: String,
 }
 
 impl<'a> FootprintIndex<'a> {
-    fn new(doc: &'a CatalogDocument) -> Self {
+    fn new(doc: &'a CatalogDocument, graph: &Graph) -> Self {
         #[cfg(test)]
         count_cache_key(|counters| counters.document_passes += 1);
         let mut index = Self {
@@ -339,6 +342,7 @@ impl<'a> FootprintIndex<'a> {
             object_ids: BTreeMap::new(),
             routines: BTreeMap::new(),
             overloads: String::new(),
+            split_ids: String::new(),
         };
         let mut overloads = Vec::new();
         for schema in &doc.schemas {
@@ -371,6 +375,13 @@ impl<'a> FootprintIndex<'a> {
         }
         overloads.sort();
         index.overloads = digest_items(&overloads);
+        let mut split_ids: Vec<String> = graph
+            .vertices()
+            .filter(|vertex| vertex.id.as_str().contains('@'))
+            .map(|vertex| format!("{}:{:?}", vertex.id, vertex.kind))
+            .collect();
+        split_ids.sort();
+        index.split_ids = digest_items(&split_ids);
         index
     }
 
@@ -478,7 +489,7 @@ impl<'a> CatalogIndex<'a> {
         let index = self
             .cache_keys
             .footprint
-            .get_or_init(|| FootprintIndex::new(self.doc));
+            .get_or_init(|| FootprintIndex::new(self.doc, graph));
         let mut footprint = vec![
             format!("dialect={}", self.doc.dialect),
             format!("owner={}", owner),
@@ -499,6 +510,7 @@ impl<'a> CatalogIndex<'a> {
         // routine 호출의 한정 방식은 방언마다 다르다. 모든 스키마의 overload
         // 모양을 포함해 불완전한 호출 문맥으로 signature를 고정하지 않는다.
         footprint.push(format!("routines={}", index.overloads));
+        footprint.push(format!("split-ids={}", index.split_ids));
         if uses_sequence(self.dialect, statements) {
             footprint.push(format!("sequences={:?}", self.sequences()));
         }
@@ -589,12 +601,19 @@ impl<'a> CatalogIndex<'a> {
                 continue;
             };
             // PostgreSQL 몸체의 한정하지 않은 이름은 search_path를 모르면 모든 수집 스키마에서
-            // 후보를 찾는다(`SearchPath::undeclared`). 다른 스키마에 같은 이름이 생기면 답이 바뀐다.
+            // 후보를 찾는다(`SearchPath::undeclared`). 다른 스키마에 같은 이름이 생기면 답이 바뀌고,
+            // 후보가 하나뿐이면 그 컬럼 구성이 결과를 정한다.
             if parts.len() == 1 && matches!(self.dialect, "postgres" | "postgresql") {
                 for schema in self.doc.schemas.iter().filter(|s| s.name != ref_schema) {
                     let elsewhere = self.relation_candidates(index, &schema.name, &ref_name);
                     footprint.extend(elsewhere.into_iter().map(|(schema, object)| {
-                        format!("elsewhere={}.{}:{:?}", schema, object.name, object.kind)
+                        format!(
+                            "elsewhere={}.{}:{:?}:{}",
+                            schema,
+                            object.name,
+                            object.kind,
+                            object_shape(object)
+                        )
                     }));
                 }
             }
@@ -1005,8 +1024,7 @@ impl Binder<'_, '_> {
         if !known
             && builtin_spelling
             && super::is_builtin_function(&routine)
-            && (parts.len() == 1
-                || matches!(schema.as_str(), "pg_catalog" | "SYS" | "SYSIBM" | "SYSFUN"))
+            && (parts.len() == 1 || super::is_builtin_schema(&schema))
         {
             return;
         }
@@ -2378,7 +2396,11 @@ impl DmlAnalyzer<'_, '_> {
             }
             Statement::Query(query) => match super::query_dml_statement(query) {
                 Some(dml) => self.with_statement(query, dml),
-                None => self.select_into(query),
+                None if super::query_select_into(query).is_some() => self.select_into(query),
+                // 읽기만 하는 질의는 trigger의 `WHEN` 조건뿐이다. 출력은 아무 데도 쓰이지 않는다.
+                None => {
+                    self.binder.query(query, &Ctes::new(), None);
+                }
             },
             Statement::Copy {
                 source:

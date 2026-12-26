@@ -11,10 +11,10 @@ use sqlparser::ast::{visit_expressions, Expr, Function};
 use sqlparser::dialect::Dialect;
 
 use super::identifiers::Folding;
-use super::sequences::{sequence_use, SequenceUse};
+use super::sequences::{is_rewritten, sequence_use, SequenceUse};
 use super::{
-    is_builtin_function, parse_limits, reference_lookup, resolve_member, resolve_routine,
-    resolve_sequence, scope, RoutineHit,
+    is_builtin_function, parse_limits, resolve_member, resolve_routine, resolve_sequence, scope,
+    RoutineHit,
 };
 
 /// 컬럼마다 DEFAULT 식을 읽어 간선을 만들고, 확정하지 못한 참조는 note로 남긴다.
@@ -91,7 +91,7 @@ impl DefaultReader<'_, '_> {
         if let Some(sequence) = sequence_use(Folding::for_dialect(self.dialect), expression) {
             // PG의 비한정 이름은 사용자 함수가 내장을 가릴 수 있으나, 카탈로그 DEFAULT의
             // `nextval`은 서버가 내장으로 해석한 결과다. 같은 이름의 사용자 routine이 있을 때만 호출로 본다.
-            if !self.names_user_routine(expression) {
+            if is_rewritten(expression) || !self.names_user_routine(expression) {
                 self.sequence(sequence);
                 return;
             }
@@ -134,7 +134,7 @@ impl DefaultReader<'_, '_> {
             // `lastval()`은 어떤 시퀀스인지 적지 않고 의존도 만들지 않는다.
             SequenceUse::Session => return,
         };
-        let lookup = reference_lookup(self.catalog, self.ci, Some(&schema), &name);
+        let lookup = self.catalog.lookup(self.ci);
         match resolve_sequence(self.graph, &schema, &name, lookup) {
             Some(target) => self.link(target, EdgeKind::UsesSequence, "uses sequence"),
             None => self.notes.push(format!(

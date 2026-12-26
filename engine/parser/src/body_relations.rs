@@ -12,9 +12,10 @@ use schemagraph_core::EdgeKind;
 
 use super::identifiers::Folding;
 use super::{
-    copy_to_table, is_rejected_delete, is_sqlserver_transition_relation, qualified_write_targets,
-    read_exclusions, relation_name_key, relation_name_parts, table_function_name,
-    user_routine_call, using_alias_references, write_targets_shallow, CollectRules, ParsedTrigger,
+    copy_to_table, created_relation, is_rejected_delete, is_sqlserver_transition_relation,
+    qualified_write_targets, read_exclusions, relation_name_key, relation_name_parts,
+    table_function_name, user_routine_call, using_alias_references, write_targets_shallow,
+    CollectRules, ParsedTrigger,
 };
 
 /// 컬럼 해석과 같은 인용 규칙을 본문의 관계·호출 이름에도 적용한다.
@@ -93,7 +94,6 @@ pub(super) fn collect_reads(
     statement: &Statement,
     parsed: &mut ParsedTrigger,
     rules: CollectRules,
-    declared: Option<&ObjectName>,
 ) {
     struct Relations<'a> {
         parsed: &'a mut ParsedTrigger,
@@ -101,13 +101,11 @@ pub(super) fn collect_reads(
         ctes: Vec<BTreeSet<String>>,
         definitions: BTreeMap<usize, BTreeSet<String>>,
         exclusions: Vec<Vec<(Option<String>, String)>>,
-        /// 문장마다 읽기로 세지 않을 이름 노드의 주소(MySQL USING 형식의 FROM 목록).
+        /// 문장마다 읽기로 세지 않을 이름 노드의 주소(MySQL USING 형식의 FROM 목록, 새로 만드는 관계).
         alias_references: Vec<Vec<*const ObjectName>>,
         /// 문장마다, MySQL이 거절해 실행되지 않는 DELETE 안인가(`is_rejected_delete`).
         rejected: Vec<bool>,
         qualified_writes: Vec<Vec<ObjectName>>,
-        /// 이 문장이 만드는 임시 relation의 이름 노드. 선언이지 읽기가 아니다.
-        declared: Option<*const ObjectName>,
         /// 관계가 아니라 호출로 모은 테이블 함수의 이름 노드.
         called: BTreeSet<*const ObjectName>,
     }
@@ -132,8 +130,9 @@ pub(super) fn collect_reads(
                 statement,
                 &write_targets_shallow(statement, self.rules),
             ));
-            self.alias_references
-                .push(using_alias_references(statement, self.rules));
+            let mut references = using_alias_references(statement, self.rules);
+            references.extend(created_relation(statement).map(|name| name as *const ObjectName));
+            self.alias_references.push(references);
             let inside_rejected = self.rejected.last().copied().unwrap_or(false);
             self.rejected
                 .push(inside_rejected || is_rejected_delete(statement, self.rules));
@@ -197,10 +196,7 @@ pub(super) fn collect_reads(
         }
         fn pre_visit_relation(&mut self, name: &ObjectName) -> ControlFlow<()> {
             let node = name as *const ObjectName;
-            if self.rejected.last().copied().unwrap_or(false)
-                || self.declared == Some(node)
-                || self.called.contains(&node)
-            {
+            if self.rejected.last().copied().unwrap_or(false) || self.called.contains(&node) {
                 return ControlFlow::Continue(());
             }
             if self
@@ -258,7 +254,6 @@ pub(super) fn collect_reads(
             alias_references: Vec::new(),
             rejected: Vec::new(),
             qualified_writes: Vec::new(),
-            declared: declared.map(|name| name as *const ObjectName),
             called: BTreeSet::new(),
         },
     );

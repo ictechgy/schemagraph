@@ -11,8 +11,13 @@ use super::identifiers::{split_name, Folding};
 
 /// `NEXT VALUE FOR`를 바꿔 쓰는 함수 이름. sqlparser 0.58은 그 표준 구문을 읽지 못한다.
 ///
-/// `NEXT VALUE FOR a.b`와 `sg_next_val('a.b')`는 바이트 길이가 같아 AST 위치가 어긋나지 않는다.
-const NEXT_VALUE_MARKER: &str = "sg_next_val";
+/// 이름만으로 알아보면 사용자가 만든 같은 이름의 함수가 시퀀스 사용이 된다. 그래서 인자 첫 글자에
+/// [`REWRITTEN`]을 넣고, 원문의 그 글자는 미리 지워 바꿔 쓴 호출만 이 꼴을 갖게 한다.
+/// `NEXT VALUE FOR a.b`와 바꾼 호출은 바이트 길이가 같아 AST 위치가 어긋나지 않는다.
+const NEXT_VALUE_MARKER: &str = "sg_next_va";
+
+/// 바꿔 쓴 호출의 인자 앞에 붙이는 제어 문자(U+0001).
+const REWRITTEN: char = '\u{1}';
 
 /// 시퀀스 식 하나가 가리키는 대상.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +33,14 @@ pub(crate) enum SequenceUse {
 /// 식이 시퀀스 사용이면 그 대상이다. 하위 식은 보지 않는다.
 pub(crate) fn sequence_use(folding: Folding, expr: &Expr) -> Option<SequenceUse> {
     match expr {
+        Expr::Function(function) if is_rewritten(expr) => Some(
+            literal_argument(&function.args).map_or(SequenceUse::Dynamic, |literal| {
+                named(split_name(
+                    literal.trim_start_matches(REWRITTEN).trim(),
+                    folding,
+                ))
+            }),
+        ),
         Expr::Function(function) => {
             let parts: Vec<String> = function
                 .name
@@ -43,7 +56,6 @@ pub(crate) fn sequence_use(folding: Folding, expr: &Expr) -> Option<SequenceUse>
             };
             let postgres = folding == Folding::AsciiLower;
             match name {
-                _ if name.eq_ignore_ascii_case(NEXT_VALUE_MARKER) => {}
                 "nextval" | "currval" | "setval" if postgres => {}
                 "lastval" if postgres => return Some(SequenceUse::Session),
                 _ => return None,
@@ -74,6 +86,14 @@ pub(crate) fn sequence_use(folding: Folding, expr: &Expr) -> Option<SequenceUse>
         }
         _ => None,
     }
+}
+
+/// [`rewrite_next_value`]가 만든 호출인가. 원문에 적힌 함수 호출은 이 꼴이 될 수 없다.
+pub(crate) fn is_rewritten(expr: &Expr) -> bool {
+    let Expr::Function(function) = expr else {
+        return false;
+    };
+    literal_argument(&function.args).is_some_and(|literal| literal.starts_with(REWRITTEN))
 }
 
 /// 문자열 안의 이름을 (스키마?, 이름)으로 바꾼다. 이름 뒤에 다른 텍스트가 있으면 확정하지 않는다.
@@ -115,6 +135,11 @@ pub(crate) fn literal_argument(arguments: &FunctionArguments) -> Option<&str> {
 ///
 /// 읽지 못하면 그 문장의 테이블 쓰기까지 함께 잃는다(`INSERT INTO t VALUES (NEXT VALUE FOR s)`).
 pub(crate) fn rewrite_next_value(sql: &str) -> Cow<'_, str> {
+    if sql.contains(REWRITTEN) {
+        // 이 글자는 SQL의 뜻에 쓰이지 않는다. 같은 길이의 빈칸으로 바꿔 표식과 섞이지 않게 한다.
+        let cleaned = sql.replace(REWRITTEN, " ");
+        return Cow::Owned(rewrite_next_value(&cleaned).into_owned());
+    }
     let mut output = String::new();
     let mut copied = 0;
     for start in super::find_all_keywords(sql, "NEXT") {
@@ -126,7 +151,7 @@ pub(crate) fn rewrite_next_value(sql: &str) -> Cow<'_, str> {
             continue;
         }
         output.push_str(&sql[copied..start]);
-        let call = format!("{NEXT_VALUE_MARKER}('{name}')");
+        let call = format!("{NEXT_VALUE_MARKER}('{REWRITTEN}{name}')");
         // 줄 수와 바이트 길이를 지켜 뒤 토큰의 위치를 원문과 맞춘다.
         let head = &sql[start..name_start];
         let newlines = head.matches('\n').count();
@@ -239,7 +264,7 @@ mod tests {
         let rewritten = rewrite_next_value(source);
         assert_eq!(rewritten.len(), source.len());
         assert_eq!(rewritten.matches('\n').count(), 1);
-        assert!(rewritten.contains("sg_next_val('dbo.q')"));
+        assert!(rewritten.contains("sg_next_va('\u{1}dbo.q')"));
         assert!(rewritten.contains("'NEXT VALUE FOR z'"));
         assert!(matches!(
             rewrite_next_value("SELECT next FROM t"),

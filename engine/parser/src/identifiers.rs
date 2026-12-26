@@ -83,7 +83,7 @@ pub(crate) fn split_name(text: &str, folding: Folding) -> Option<(Vec<String>, &
 }
 
 /// 이름 부분 하나와 그 뒤 나머지.
-fn name_part(text: &str, folding: Folding) -> Option<(String, &str)> {
+pub(crate) fn name_part(text: &str, folding: Folding) -> Option<(String, &str)> {
     let open = text.chars().next()?;
     let close = match open {
         '"' | '`' => open,

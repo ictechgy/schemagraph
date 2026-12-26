@@ -813,12 +813,12 @@ fn dialect_for(dialect: &str) -> Box<dyn Dialect> {
 /// 몸체의 관계 이름을 카탈로그와 대소문자 무시로 맞춰도 되는 문서인가.
 ///
 /// 정확 일치가 먼저이고, 없을 때 대소문자만 다른 후보가 하나일 때만 잇는다.
-/// Oracle·DB2는 미인용 식별자를 대문자로 접고, SQLite는 인용 여부와 무관하게
-/// ASCII 대소문자를 구분하지 않는다. 대소문자를 구분할 수 있는 방언(PG, 설정에 따른
-/// MySQL·SQL Server)에 켜면 다른 객체를 가리킬 수 있어 근거가 있을 때만 켠다.
+/// SQLite는 인용 여부와 무관하게 ASCII 대소문자를 구분하지 않는다. 대소문자를 구분할 수 있는
+/// 방언(PG, 설정에 따른 MySQL·SQL Server)에 켜면 다른 객체를 가리킬 수 있어 근거가 있을 때만 켠다.
+/// Oracle·Db2의 이름 비교는 정확 일치다 — 미인용 이름은 AST에서 이미 대문자로 접었으므로, 여기서 다시
+/// 대소문자를 무시하면 `ORDERS`가 인용으로 만든 다른 객체 `"orders"`에 붙는다.
 pub(crate) fn relation_names_fold_case(doc: &CatalogDocument) -> bool {
-    matches!(doc.dialect.as_str(), "oracle" | "db2")
-        || NameCase::of_relations(doc) != NameCase::Exact
+    NameCase::of_relations(doc) != NameCase::Exact
 }
 
 /// routine 이름을 대소문자 무시로 비교하는 방언인가. MySQL·MariaDB의 stored
@@ -1196,11 +1196,18 @@ fn collect_trigger_condition(
     let Some(when) = find_top_level(header, "WHEN", true) else {
         return;
     };
-    let condition = &header[when + "WHEN".len()..];
-    match parse_limits::parse_sql(dialect, &format!("SELECT {condition}")) {
+    match parse_limits::parse_sql(dialect, &condition_query(header, when + "WHEN".len())) {
         Ok(statements) => {
             for statement in statements {
-                collect_trigger_stmt(statement, parsed, rules);
+                collect_trigger_facts(&statement, parsed, rules);
+                // 하위 질의가 읽는 컬럼은 NEW·OLD가 묶인 컬럼 분석이 찾는다. 하위 질의가 없으면
+                // NEW·OLD 컬럼뿐이고, 그 읽기는 위에서 이미 모았다.
+                let reads_relations =
+                    sqlparser::ast::visit_relations(&statement, |_| ControlFlow::Break(()))
+                        .is_break();
+                if reads_relations {
+                    parsed.retain_dml_statement(statement);
+                }
             }
         }
         Err(error) => {
@@ -1214,6 +1221,29 @@ fn collect_trigger_condition(
             ));
         }
     }
+}
+
+/// trigger 머리의 `condition` 바이트부터를 `SELECT <식>`으로 바꾼다.
+///
+/// 앞부분은 줄바꿈만 남기고 빈칸으로 덮어, 식의 줄·글자 위치가 원문과 같게 한다.
+fn condition_query(header: &str, condition: usize) -> String {
+    let blank = |text: &str| -> String {
+        text.chars()
+            .map(|c| if c == '\n' { '\n' } else { ' ' })
+            .collect()
+    };
+    let head = &header[..condition];
+    // `CREATE`와 `SELECT`는 글자 수가 같다. 머리가 다른 꼴이면 위치 대신 뜻만 지킨다.
+    let (before, after) = match find_all_keywords(head, "CREATE").first() {
+        Some(&create) => (&head[..create], &head[create + "CREATE".len()..]),
+        None => ("", head),
+    };
+    format!(
+        "{}SELECT{}{}",
+        blank(before),
+        blank(after),
+        &header[condition..]
+    )
 }
 
 /// 최상위 `END` 뒤를 파싱하지 못한 몸체를 부분 분석으로 표시한다(`parse_limits::parse_sql_prefix`).
@@ -1234,7 +1264,8 @@ fn note_unparsed_after_end(parsed: &mut ParsedTrigger, error: &sqlparser::parser
 
 /// AST 도매 파싱이 성공해도 변수·동적 실행을 잃는 표면 구문인지 확인한다.
 fn needs_procedural_recovery(body: &str) -> bool {
-    if ["DECLARE", "EXECUTE", "EXEC"]
+    // PL/SQL 커서는 `BEGIN` 앞의 선언에 질의가 있어, 블록 안의 문장만 읽으면 그 읽기가 빠진다.
+    if ["DECLARE", "EXECUTE", "EXEC", "CURSOR"]
         .iter()
         .any(|keyword| !find_all_keywords(body, keyword).is_empty())
     {
@@ -1259,9 +1290,10 @@ fn parse_routine_body(
     if dialect.is::<MsSqlDialect>() && tsql_text_outside_block(&inner) {
         note_text_outside_block(&mut parsed);
     }
-    parsed
-        .scalar_symbols
-        .extend(routine_parameter_symbols(body));
+    parsed.scalar_symbols.extend(routine_parameter_symbols(
+        body,
+        dialect.is::<MsSqlDialect>(),
+    ));
     if transformed {
         parsed.locations_trusted = false;
     }
@@ -2298,7 +2330,9 @@ impl ExtractionState {
             .variables
             .get(&key)
             .map_or(0, |old| key.len() + old.len());
-        let Some(value) = value.filter(|_| self.evaluation_enabled) else {
+        // ASCII 밖 이름의 대소문자 규칙은 서버마다 달라 같은 변수인지 증명하지 못한다.
+        let trackable = self.evaluation_enabled && key.is_ascii();
+        let Some(value) = value.filter(|_| trackable) else {
             self.remove_variable(&key);
             return;
         };
@@ -2341,7 +2375,7 @@ impl ExtractionState {
         }
     }
 
-    /// T-SQL 변수 선언의 철자를 기억하고, 대소문자만 다른 선언이 이미 있으면 그 키의 값을 더는
+    /// T-SQL 변수·매개변수 선언의 철자를 기억하고, 대소문자만 다른 선언이 이미 있으면 그 키의 값을 더는
     /// 추적하지 않는다. 문서로는 서버 collation을 증명할 수 없어 둘을 한 변수로 접지 않는다.
     fn observe_spelling(&mut self, name: &str, key: &str) {
         if self.dialect != constant_sql::TextDialect::MsSql {
@@ -2406,9 +2440,13 @@ fn parse_procedural_body(
         .is_some_and(|inner| !starts_with_keyword(skip_ws_comments(inner), "BEGIN"));
     let inner = extracted.unwrap_or(std::borrow::Cow::Borrowed(body));
     let mut state = ExtractionState::new(text_dialect, format_shadowed);
-    state
-        .declared_symbols
-        .extend(routine_parameter_symbols(body));
+    for name in routine_parameter_names(body, dialect.is::<MsSqlDialect>()) {
+        let key = normalize_variable_name(name);
+        // 매개변수의 값은 모른다. 철자를 지역 선언보다 먼저 기억해야 대소문자만 다른 `DECLARE @s`의
+        // 값이 매개변수 `@S`의 값으로 접히지 않는다.
+        state.observe_spelling(name, &key);
+        state.declared_symbols.insert(key);
+    }
     let (stmts, mut unextracted) =
         extract_procedural_statements(&inner, &mut state, starts_in_declare);
     let mut parsed = ParsedTrigger {
@@ -4546,7 +4584,10 @@ impl CallMode {
 /// `IN`·`OUT`·`IN OUT`·`INOUT`·`OUTPUT` 접두를 식에서 떼어 낸다.
 ///
 /// 방향 단어 뒤에 식이 없으면(`p(out)`) 이름이 그 단어인 변수이므로 떼지 않는다.
+///
+/// 방향 앞의 주석은 건너뛴다. 주석을 식의 일부로 보면 `/* 결과 */ OUT v`의 대입을 놓친다.
 fn split_call_mode(argument: &str) -> (Option<CallMode>, &str) {
+    let argument = skip_ws_comments(argument);
     let (word, length) = head_word(argument);
     let rest = skip_ws_comments(&argument[length..]);
     let mode = match word.to_ascii_uppercase().as_str() {
@@ -4563,7 +4604,8 @@ fn split_call_mode(argument: &str) -> (Option<CallMode>, &str) {
         _ => return (None, argument),
     };
     // `OUT.x`·`OUT(1)`처럼 단어가 식의 일부이거나 뒤에 식이 없으면 방향이 아니다.
-    let continues = argument[length..].starts_with(['.', '(']);
+    let continues = argument[length..]
+        .starts_with(|next: char| matches!(next, '.' | '(') || next.is_alphanumeric());
     if rest.is_empty() || continues {
         (None, argument)
     } else {
@@ -4601,10 +4643,20 @@ fn normalize_variable_name(name: &str) -> String {
     name.trim().trim_start_matches('@').to_ascii_lowercase()
 }
 
-/// routine header의 parameter 이름만 수집한다. 몸체에 우연히 등장한 identifier는
+/// routine header의 parameter 이름을 비교 키로 모은다.
+fn routine_parameter_symbols(body: &str, mssql: bool) -> BTreeSet<String> {
+    routine_parameter_names(body, mssql)
+        .into_iter()
+        .map(normalize_variable_name)
+        .collect()
+}
+
+/// routine header의 parameter 이름만 적힌 철자대로 수집한다. 몸체에 우연히 등장한 identifier는
 /// symbol로 승격하지 않아 SQL 컬럼 오타를 숨기지 않는다.
-fn routine_parameter_symbols(body: &str) -> BTreeSet<String> {
-    let routine = ["PROCEDURE", "FUNCTION"]
+fn routine_parameter_names(body: &str, mssql: bool) -> Vec<&str> {
+    // T-SQL은 `CREATE PROC`도 받는다.
+    let keywords = ["PROCEDURE", "FUNCTION", "PROC"];
+    let routine = keywords[..if mssql { 3 } else { 2 }]
         .iter()
         .flat_map(|keyword| {
             find_all_keywords(body, keyword)
@@ -4613,38 +4665,47 @@ fn routine_parameter_symbols(body: &str) -> BTreeSet<String> {
         })
         .min_by_key(|(position, _)| *position);
     let Some((position, keyword)) = routine else {
-        return BTreeSet::new();
+        return Vec::new();
     };
-    let mut tail = skip_ws_comments(&body[position + keyword.len()..]);
-    let name_len = dotted_name_len(tail);
-    if name_len == 0 {
-        return BTreeSet::new();
-    }
-    tail = skip_ws_comments(&tail[name_len..]);
+    let after = skip_ws_comments(&body[position + keyword.len()..]);
+    // 인용한 이름(`[dbo].[p x]`)에서 멈추면 매개변수를 통째로 놓친다.
+    let Some((_, tail)) = identifiers::split_name(after, identifiers::Folding::Preserve) else {
+        return Vec::new();
+    };
+    let tail = skip_ws_comments(tail);
     if tail.starts_with('(') {
         let Some(end) = find_parameter_list_end(tail) else {
-            return BTreeSet::new();
+            return Vec::new();
         };
-        let parameters = &tail[1..end - 1];
-        return split_top_level_commas(parameters)
+        return split_top_level_commas(&tail[1..end - 1])
             .into_iter()
             .filter_map(variable_name)
-            .map(normalize_variable_name)
-            .filter(|name| !name.is_empty())
             .collect();
     }
-
-    let header_end = find_top_level(tail, "AS", true)
-        .into_iter()
-        .chain(find_top_level(tail, "IS", true))
-        .min()
-        .unwrap_or(tail.len());
-    declared_at_names(&tail[..header_end])
+    declared_at_names(&tail[..parameter_header_end(tail)])
 }
 
-fn declared_at_names(text: &str) -> BTreeSet<String> {
+/// 괄호 없는 매개변수 목록이 끝나는 `AS`·`IS`의 위치. T-SQL `@p AS int`의 `AS`는 타입 앞의 것이다.
+fn parameter_header_end(tail: &str) -> usize {
+    let mut from = 0;
+    while let Some((position, keyword)) = find_first_top_level(&tail[from..], &["AS", "IS"], true) {
+        let position = from + position;
+        let before = tail[..position].trim_end();
+        let name = before
+            .rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '#')))
+            .filter(|&at| at + 1 < before.len());
+        if !name.is_some_and(|at| before[at..].starts_with('@')) {
+            return position;
+        }
+        from = position + keyword.len();
+    }
+    tail.len()
+}
+
+/// 인용과 주석 밖의 `@이름`을 적힌 철자대로 모은다. `@@ROWCOUNT` 같은 시스템 값은 뺀다.
+fn declared_at_names(text: &str) -> Vec<&str> {
     let quotes = QuoteScanner::new(text);
-    let mut names = BTreeSet::new();
+    let mut names = Vec::new();
     let mut index = 0usize;
     while index < text.len() {
         if let Some(end) = quotes.end(index) {
@@ -4656,7 +4717,7 @@ fn declared_at_names(text: &str) -> BTreeSet<String> {
             && (index == 0 || text.as_bytes()[index - 1] != b'@')
         {
             if let Some(name) = variable_name(&text[index..]) {
-                names.insert(normalize_variable_name(name));
+                names.push(name);
                 index += name.len();
                 continue;
             }
@@ -4667,25 +4728,16 @@ fn declared_at_names(text: &str) -> BTreeSet<String> {
 }
 
 /// 대입 왼쪽 또는 선언 시작에서 단순 변수 이름을 꺼낸다. 선언의 나머지
-/// 타입 정보는 호출자가 따로 해석하지 않으므로 첫 이름 뒤는 무시한다.
+/// 타입 정보는 호출자가 따로 해석하지 않으므로 첫 이름 뒤는 무시한다. ASCII 밖 글자에서 끊으면
+/// `@aé`가 다른 변수 `@a`로 읽히므로 이름 전체를 돌려준다.
 fn variable_name(fragment: &str) -> Option<&str> {
     let fragment = skip_ws_comments(fragment);
-    let bytes = fragment.as_bytes();
-    let mut end = 0;
-    if bytes.get(end) == Some(&b'@') {
-        end += 1;
-    }
-    while bytes
-        .get(end)
-        .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'#'))
-    {
-        end += 1;
-    }
-    if end == 0 || (end == 1 && bytes[0] == b'@') {
-        None
-    } else {
-        Some(&fragment[..end])
-    }
+    let sigil = usize::from(fragment.starts_with('@'));
+    let name = &fragment[sigil..];
+    let length = name
+        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '#')))
+        .unwrap_or(name.len());
+    (length > 0).then(|| &fragment[..sigil + length])
 }
 
 /// 스칼라 식이 호출·하위 질의·시퀀스를 담을 수 있는가. 아니면 의존이 생기지 않아 꺼내지 않는다.
@@ -4778,24 +4830,25 @@ enum CursorQuery<'a> {
 /// 소리 없이 빠진 채 완전 분석이 된다. 질의의 `=`가 기본값으로 오인되지 않게 기본값보다 먼저 본다.
 fn cursor_declaration(chunk: &str) -> Option<CursorDeclaration<'_>> {
     let text = skip_ws_comments(chunk);
-    let (first, length) = head_word(text);
-    let after_first = skip_ws_comments(&text[length..]);
-    let plsql = first.eq_ignore_ascii_case("CURSOR");
+    // 커서 이름은 인용하거나 ASCII 밖 글자로 지을 수 있다. ASCII 단어만 읽으면 그 선언의 질의를 놓친다.
+    let (first, after) = identifiers::name_part(text, identifiers::Folding::Preserve)?;
+    let after_first = skip_ws_comments(after);
+    let plsql = first.eq_ignore_ascii_case("CURSOR") && !text.starts_with(['"', '`', '[']);
     let tail = if plsql {
         // 이름 뒤로 옮긴다. `cursor CURSOR FOR …`처럼 이름이 cursor인 선언은 아래 갈래와 같다.
-        let (name, name_length) = head_word(after_first);
-        if name_length == 0 {
-            return None;
-        }
-        if name.eq_ignore_ascii_case("CURSOR") {
-            after_first
-        } else {
-            &after_first[name_length..]
+        match identifiers::name_part(after_first, identifiers::Folding::Preserve) {
+            Some((name, _)) if name.eq_ignore_ascii_case("CURSOR") => after_first,
+            Some((_, after_name)) => after_name,
+            // `cursor := …`은 이름이 cursor인 변수의 대입이다.
+            None if after_first.is_empty() || after_first.starts_with([':', '=']) => return None,
+            None => {
+                return Some(CursorDeclaration {
+                    parameters: Vec::new(),
+                    query: CursorQuery::Unreadable,
+                })
+            }
         }
     } else {
-        if length == 0 {
-            return None;
-        }
         let mut words = after_first;
         for option in ["INSENSITIVE", "ASENSITIVE", "NO", "SCROLL"] {
             if starts_with_keyword(words, option) {
@@ -4830,7 +4883,17 @@ fn cursor_declaration(chunk: &str) -> Option<CursorDeclaration<'_>> {
                 CursorQuery::Unreadable
             }
         }
-        None if plsql => CursorQuery::Absent,
+        None if plsql => {
+            let rest = skip_ws_comments(tail);
+            if rest.trim_end().is_empty() || starts_with_keyword(rest, "RETURN") {
+                CursorQuery::Absent
+            } else if find_first_top_level(rest, &[":=", "="], false).is_some() {
+                // `cursor text := …`은 이름이 cursor인 변수 선언이다(PL/pgSQL).
+                return None;
+            } else {
+                CursorQuery::Unreadable
+            }
+        }
         None => CursorQuery::Unreadable,
     };
     Some(CursorDeclaration { parameters, query })
@@ -5058,8 +5121,7 @@ fn collect_trigger_stmt(stmt: Statement, parsed: &mut ParsedTrigger, rules: Coll
 fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: CollectRules) {
     // 임시 relation은 만든 문장 뒤에서만 같은 이름의 실제 테이블을 가린다. 만드는 문장의 원천
     // (`CREATE TEMP TABLE t AS SELECT … FROM t`)은 아직 실제 테이블이므로 끝에서 등록한다.
-    let declared = local_declaration(stmt);
-    let own_target = declared.and_then(relation_name_parts);
+    let own_target = local_declaration(stmt).and_then(relation_name_parts);
     if matches!(
         stmt,
         Statement::If(_) | Statement::While(_) | Statement::Case(_)
@@ -5133,7 +5195,7 @@ fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: Co
             parsed.record_relation(EdgeKind::Writes, target);
         }
     }
-    body_relations::collect_reads(stmt, parsed, rules, declared);
+    body_relations::collect_reads(stmt, parsed, rules);
     let mut changes_path = sets_search_path(stmt, rules);
     let _ = visit_expressions(stmt, |e| {
         if let Some(used) = sequences::sequence_use(rules.folding, e) {
@@ -5145,7 +5207,7 @@ fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: Co
             Expr::CompoundIdentifier(parts) => {
                 if parts.len() == 2 {
                     let q = parts[0].value.to_ascii_lowercase();
-                    let col = parts[1].value.clone();
+                    let col = rules.folding.ident(&parts[1]);
                     if (q == "new" || q == "old") && !parsed.fired_columns.contains(&col) {
                         parsed.fired_columns.push(col);
                     }
@@ -5159,11 +5221,12 @@ fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: Co
                 {
                     if let sqlparser::ast::Value::Placeholder(pseudo) = &value.value {
                         let pseudo = pseudo.trim_start_matches(':');
+                        let column = rules.folding.ident(column);
                         if (pseudo.eq_ignore_ascii_case("new")
                             || pseudo.eq_ignore_ascii_case("old"))
-                            && !parsed.fired_columns.contains(&column.value)
+                            && !parsed.fired_columns.contains(&column)
                         {
-                            parsed.fired_columns.push(column.value.clone());
+                            parsed.fired_columns.push(column);
                         }
                     }
                 }
@@ -5192,6 +5255,17 @@ fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: Co
     parsed.path_changed |= changes_path;
 }
 
+/// 문장이 새로 만드는 relation의 이름 노드 — `CREATE TABLE`·`SELECT … INTO`.
+///
+/// 이름을 적는 자리일 뿐 읽기가 아니다. 같은 철자를 문장 전체에서 빼면 `CREATE TEMP TABLE t AS SELECT *
+/// FROM t`가 아직 가려지지 않은 실제 `t`를 읽는다는 사실까지 사라지므로 노드로 가린다.
+fn created_relation(stmt: &Statement) -> Option<&ObjectName> {
+    match stmt {
+        Statement::CreateTable(create) => Some(&create.name),
+        _ => select_into(stmt).map(|into| &into.name),
+    }
+}
+
 /// 문장이 만드는 임시 relation의 이름 — `CREATE TEMP TABLE`·`CREATE TABLE #t`·`SELECT … INTO #t`.
 fn local_declaration(stmt: &Statement) -> Option<&ObjectName> {
     let (name, temporary) = match stmt {
@@ -5204,7 +5278,8 @@ fn local_declaration(stmt: &Statement) -> Option<&ObjectName> {
     (temporary || ddl::is_hash_temporary(name)).then_some(name)
 }
 
-/// 내장 함수가 아닌 함수 이름이면 호출 대상이다. 인용 이름은 내장 함수 목록으로 거르지 않는다.
+/// 내장 함수가 아닌 함수 이름이면 호출 대상이다. 인용 이름과, 시스템 스키마가 아닌 스키마로 한정한
+/// 이름은 내장 함수 목록으로 거르지 않는다 — `app.generate_series(1)`은 `app`의 사용자 함수다.
 fn user_routine_call(name: &ObjectName) -> Option<(Option<String>, String)> {
     let target = object_name_parts(name);
     let quoted = name
@@ -5212,7 +5287,19 @@ fn user_routine_call(name: &ObjectName) -> Option<(Option<String>, String)> {
         .last()
         .and_then(|part| part.as_ident())
         .is_some_and(|ident| ident.quote_style.is_some());
-    (!target.1.is_empty() && (quoted || !is_builtin_function(&target.1))).then_some(target)
+    let user_schema = target
+        .0
+        .as_deref()
+        .is_some_and(|schema| !is_builtin_schema(schema));
+    let user = quoted || user_schema || !is_builtin_function(&target.1);
+    (!target.1.is_empty() && user).then_some(target)
+}
+
+/// 서버가 내장 함수를 두는 스키마인가. 다른 스키마로 한정한 이름은 내장 함수를 가리키지 않는다.
+fn is_builtin_schema(schema: &str) -> bool {
+    ["pg_catalog", "sys", "sysibm", "sysfun"]
+        .iter()
+        .any(|builtin| schema.eq_ignore_ascii_case(builtin))
 }
 
 /// FROM 절의 테이블 함수 호출이면 그 이름이다.
@@ -5767,6 +5854,10 @@ fn read_exclusions(
     stmt: &Statement,
     write_targets: &[(Option<String>, String)],
 ) -> Vec<(Option<String>, String)> {
+    // 만드는 관계는 이름 노드로 가린다(`created_relation`). 원천의 같은 이름은 실제 읽기다.
+    if created_relation(stmt).is_some() {
+        return Vec::new();
+    }
     let mut exclusions = write_targets.to_vec();
     if let Statement::Update { table, .. } = stmt {
         if let Some(target) = table_factor_name(&table.relation) {
@@ -6219,23 +6310,6 @@ fn vertex_hit(g: &Graph, id: &VertexId, lookup: Lookup<'_>) -> Option<VertexId> 
     }
 }
 
-/// 몸체가 적은 이름 하나를 카탈로그에서 찾는 방식이다.
-///
-/// Oracle·Db2 이름은 AST에서 이미 대문자로 접혔다. 접은 뒤에도 소문자가 남은 이름은 인용한 이름이라
-/// 철자가 같은 객체만 가리킨다 — 대소문자를 다시 무시하면 `"orders"`가 다른 테이블 `ORDERS`에 붙는다.
-fn reference_lookup<'a>(
-    catalog: &'a scope::CatalogIndex<'_>,
-    ci: bool,
-    schema: Option<&str>,
-    name: &str,
-) -> Lookup<'a> {
-    let folding = identifiers::Folding::for_dialect(catalog.dialect());
-    let folded = |value: &str| folding.fold(value) == value;
-    let exact_only =
-        folding == identifiers::Folding::Upper && !(folded(name) && schema.is_none_or(folded));
-    catalog.lookup(ci && !exact_only)
-}
-
 /// 관계로 읽거나 쓸 수 있는 정점만 찾는다.
 ///
 /// 인자 없는 함수 `s.t()`와 타입의 정점 id도 `s.t`다. 종류를 보지 않으면 함수가 뒤 스키마의 테이블을
@@ -6561,7 +6635,7 @@ fn apply_dml_edges(
         (EdgeKind::Reads, &parsed.reads),
     ] {
         for (ref_schema, table) in targets {
-            let lookup = reference_lookup(catalog, ci, ref_schema.as_deref(), table);
+            let lookup = catalog.lookup(ci);
             let target_schema = match ref_schema {
                 Some(schema) => schema.clone(),
                 // 경로에 수집한 스키마가 없으면 SearchPath::notes가 한 번에 알린다.
@@ -6613,7 +6687,7 @@ fn apply_dml_edges(
                 }
             };
             let target_id = VertexId::object(&target_schema, &table);
-            let lookup = reference_lookup(catalog, ci, Some(&target_schema), &table);
+            let lookup = catalog.lookup(ci);
             let Some(target) = relation_hit(g, &target_id, lookup) else {
                 notes.push(format!(
                     "{from} references {target_schema}.{table}, which is missing from the catalog"
@@ -6650,7 +6724,7 @@ fn apply_shadowed_relations(
     }
     let mut kept = BTreeSet::new();
     for (kind, (ref_schema, table)) in &parsed.shadowed {
-        let lookup = reference_lookup(catalog, ci, ref_schema.as_deref(), table);
+        let lookup = catalog.lookup(ci);
         let holds =
             |schema: &str| relation_hit(g, &VertexId::object(schema, table), lookup).is_some();
         let Some(schema) = ref_schema
@@ -6717,7 +6791,7 @@ fn apply_sequence_edges(
     ci: bool,
 ) {
     for (ref_schema, name) in &parsed.sequences {
-        let lookup = reference_lookup(catalog, ci, ref_schema.as_deref(), name);
+        let lookup = catalog.lookup(ci);
         let hit = |schema: &str| resolve_sequence(g, schema, name, lookup);
         let Some(schema) = ref_schema
             .clone()
@@ -6780,7 +6854,7 @@ fn apply_call_edges(
     let CallNotes { notes, diagnostics } = out;
     let schema = namespace.schema;
     for (ref_schema, name) in calls {
-        let lookup = reference_lookup(catalog, ci, ref_schema.as_deref(), name).for_routines();
+        let lookup = catalog.lookup(ci).for_routines();
         let (target, hit) = match (ref_schema, namespace.search_path) {
             // 선언된 search_path는 경로의 모든 수집 스키마에서 후보를 모은다. 수집한 스키마가
             // 없으면 SearchPath::notes가 한 번에 알린다.
@@ -6885,6 +6959,24 @@ mod tests {
             triggers: vec![],
             body: None,
             usage: None,
+        }
+    }
+
+    /// 문서의 방언을 바꾸고, 인용 없이 만든 이름을 대문자로 저장하는 서버면 관계·컬럼 철자도 맞춘다.
+    fn set_dialect(doc: &mut CatalogDocument, dialect: &str) {
+        doc.dialect = dialect.into();
+        if !matches!(dialect, "oracle" | "db2") {
+            return;
+        }
+        for object in doc
+            .schemas
+            .iter_mut()
+            .flat_map(|schema| &mut schema.objects)
+        {
+            object.name = object.name.to_uppercase();
+            for column in &mut object.columns {
+                column.name = column.name.to_uppercase();
+            }
         }
     }
 
@@ -7703,7 +7795,7 @@ mod tests {
                 )],
                 "",
             );
-            doc.dialect = dialect.into();
+            set_dialect(&mut doc, dialect);
             let (graph, notes) = build(&doc);
             assert!(notes.is_empty(), "{dialect}: {notes:?}");
             assert!(graph
@@ -7711,7 +7803,7 @@ mod tests {
                 .iter()
                 .any(|edge| edge.kind == EdgeKind::Writes
                     && edge.from.as_str() == "public.dynamic_cleanup"
-                    && edge.to.as_str() == "public.customers"));
+                    && edge.to.as_str().eq_ignore_ascii_case("public.customers")));
         }
     }
 
@@ -8116,7 +8208,7 @@ mod tests {
                 )],
                 "",
             );
-            doc.dialect = dialect.into();
+            set_dialect(&mut doc, dialect);
             let (graph, notes) = build(&doc);
             assert!(notes.is_empty(), "{dialect}: {command}: {notes:?}");
             assert!(
@@ -8125,7 +8217,7 @@ mod tests {
                     .iter()
                     .any(|edge| edge.kind == EdgeKind::Writes
                         && edge.from.as_str() == "public.dynamic_touch"
-                        && edge.to.as_str() == "public.customers"),
+                        && edge.to.as_str().eq_ignore_ascii_case("public.customers")),
                 "{dialect}: {command}"
             );
         }
@@ -8786,13 +8878,13 @@ mod tests {
         );
         routine.kind = "procedure".into();
         let mut doc = doc_with_routine(vec![routine], "");
-        doc.dialect = "db2".into();
+        set_dialect(&mut doc, "db2");
         let (graph, notes) = build(&doc);
         assert!(
             graph.edges().iter().any(|edge| {
                 edge.kind == EdgeKind::Writes
                     && edge.from.as_str() == "public.touch_customer"
-                    && edge.to.as_str() == "public.customers"
+                    && edge.to.as_str() == "public.CUSTOMERS"
             }),
             "edges: {:?}, notes: {:?}",
             graph.edges(),
@@ -8814,13 +8906,13 @@ mod tests {
         );
         routine.kind = "procedure".into();
         let mut doc = doc_with_routine(vec![routine], "");
-        doc.dialect = "db2".into();
+        set_dialect(&mut doc, "db2");
         let (graph, notes) = build(&doc);
         assert!(
             graph.edges().iter().any(|edge| {
                 edge.kind == EdgeKind::Writes
                     && edge.from.as_str() == "public.touch_customer"
-                    && edge.to.as_str() == "public.customers"
+                    && edge.to.as_str() == "public.CUSTOMERS"
             }),
             "edges: {:?}, notes: {:?}",
             graph.edges(),
@@ -9010,12 +9102,12 @@ mod tests {
              -- UPDATE ghost_table SET value = 1;\n\
              UPDATE customers SET name = 'observed' WHERE id = n.customer_id",
         );
-        doc.dialect = "db2".into();
+        set_dialect(&mut doc, "db2");
         let (graph, notes) = build(&doc);
         assert!(graph.edges().iter().any(|edge| {
             edge.kind == EdgeKind::Writes
-                && edge.from.as_str() == "main.orders.trg_touch"
-                && edge.to.as_str() == "main.customers"
+                && edge.from.as_str() == "main.ORDERS.trg_touch"
+                && edge.to.as_str() == "main.CUSTOMERS"
         }));
         assert!(notes.is_empty(), "notes: {notes:?}");
     }
