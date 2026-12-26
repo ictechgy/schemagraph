@@ -9,7 +9,7 @@ use sqlx::mysql::{
     MySqlConnectOptions, MySqlConnection, MySqlPool, MySqlPoolOptions, MySqlSslMode,
 };
 use sqlx::Row;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
@@ -490,36 +490,65 @@ async fn read_constraints(
         .await
         .map_err(SourceError::Query)?;
 
-        let columns: Vec<String> = cols.iter().map(|c| c.get("name")).collect();
-        let referenced = if con_type == "FOREIGN KEY" {
-            let first = cols.first();
-            first.map(|c| ReferencedDoc {
-                schema: c.get::<Option<String>, _>("ref_schema"),
-                table: c.get::<String, _>("ref_table"),
-                columns: cols
-                    .iter()
-                    .map(|c| c.get::<Option<String>, _>("ref_column"))
-                    .collect::<Option<Vec<String>>>()
-                    .unwrap_or_default(),
+        let keys: Vec<KeyColumn> = cols
+            .iter()
+            .map(|c| KeyColumn {
+                name: c.get("name"),
+                ref_schema: c.get("ref_schema"),
+                ref_table: c.get("ref_table"),
+                ref_column: c.get("ref_column"),
             })
-        } else {
-            None
-        };
-
-        constraints.push(ConstraintDoc {
-            name: con_name.clone(),
-            kind: match con_type.as_str() {
-                "PRIMARY KEY" => "pk",
-                "FOREIGN KEY" => "fk",
-                "UNIQUE" => "unique",
-                _ => "check",
-            }
-            .to_owned(),
-            columns,
-            referenced,
-        });
+            .collect();
+        constraints.push(constraint_doc(con_name, &con_type, &keys));
     }
     Ok(constraints)
+}
+
+/// key_column_usage 행 하나의 키 컬럼과 FK 대상.
+struct KeyColumn {
+    name: String,
+    ref_schema: Option<String>,
+    ref_table: Option<String>,
+    ref_column: Option<String>,
+}
+
+/// 제약 이름으로 찾은 키 컬럼 행 가운데 이 제약의 것만 골라 문서로 옮긴다.
+///
+/// 제약 이름은 종류마다 따로 유일하다 — MariaDB는 한 테이블에 이름이 같은 UNIQUE와 FK를 허용하고,
+/// 그 행들은 이름만 보면 섞인다. 참조 테이블이 있는 행은 FK의 것이고 없는 행은 PK·UNIQUE의 것이다.
+/// CHECK에는 키 컬럼 행이 없다.
+fn constraint_doc(name: String, raw_kind: &str, keys: &[KeyColumn]) -> ConstraintDoc {
+    let kind = match raw_kind {
+        "PRIMARY KEY" => "pk",
+        "FOREIGN KEY" => "fk",
+        "UNIQUE" => "unique",
+        _ => "check",
+    };
+    let own: Vec<&KeyColumn> = keys
+        .iter()
+        .filter(|key| match kind {
+            "fk" => key.ref_table.is_some(),
+            "check" => false,
+            _ => key.ref_table.is_none(),
+        })
+        .collect();
+    let referenced = own.first().and_then(|first| {
+        Some(ReferencedDoc {
+            schema: first.ref_schema.clone(),
+            table: first.ref_table.clone()?,
+            columns: own
+                .iter()
+                .map(|key| key.ref_column.clone())
+                .collect::<Option<Vec<String>>>()
+                .unwrap_or_default(),
+        })
+    });
+    ConstraintDoc {
+        name,
+        kind: kind.to_owned(),
+        columns: own.iter().map(|key| key.name.clone()).collect(),
+        referenced,
+    }
 }
 
 /// 인덱스 — PRIMARY는 제약이지 인덱스로 세지 않는다. 반환값 둘째는
@@ -620,7 +649,6 @@ async fn read_routines(
 
     let mut routines = Vec::new();
     let mut null_bodies = 0usize;
-    let mut seen_ids = BTreeSet::new();
     for r in &rows {
         let name: String = r.get("name");
         let raw_type: String = r.get("kind");
@@ -628,19 +656,7 @@ async fn read_routines(
         if body.is_none() {
             null_bodies += 1;
         }
-        let signature = routine_signature(pool, schema, &name).await?;
-        let id_name = match &signature {
-            Some(sig) if !sig.is_empty() => format!("{name}({sig})"),
-            _ => name.clone(),
-        };
-        // MySQL은 같은 이름의 FUNCTION과 PROCEDURE가 공존할 수 있다 —
-        // 시그니처까지 같으면 정점 id가 충돌해 둘이 하나로 합쳐진다.
-        // 숨기지 않고 limitation으로 보고한다.
-        if !seen_ids.insert(id_name) {
-            limitations.push(format!(
-                "{schema}.{name}: function and procedure share a vertex id and will be merged"
-            ));
-        }
+        let signature = routine_signature(pool, schema, &name, &raw_type).await?;
         routines.push(RoutineDoc {
             source: None,
             name,
@@ -670,18 +686,22 @@ async fn read_routines(
 /// 인자 타입 목록을 "int,varchar(20)" 꼴로 — routine의 signature 필드다.
 /// MySQL 함수 인자는 parameter_mode가 NULL이고 프로시저는 IN/OUT/INOUT.
 /// ordinal_position=0은 인자가 아니라 함수의 반환값 행이라 뺀다.
+/// 이름이 같은 function과 procedure가 함께 있을 수 있어 종류까지 맞춰야 서로의 인자가 섞이지 않는다.
 async fn routine_signature(
     pool: &MySqlPool,
     schema: &str,
     specific_name: &str,
+    routine_type: &str,
 ) -> Result<Option<String>, SourceError> {
     let rows = sqlx::query(
         "SELECT CAST(dtd_identifier AS CHAR) AS dtd FROM information_schema.parameters \
-         WHERE specific_schema = ? AND specific_name = ? AND ordinal_position > 0 \
+         WHERE specific_schema = ? AND specific_name = ? AND routine_type = ? \
+           AND ordinal_position > 0 \
          ORDER BY ordinal_position",
     )
     .bind(schema)
     .bind(specific_name)
+    .bind(routine_type)
     .fetch_all(pool)
     .await
     .map_err(SourceError::Query)?;
@@ -696,10 +716,13 @@ async fn routine_signature(
 /// 컬렉션 정렬 — 결정적 출력 계약.
 fn sort_all(objects: &mut [ObjectDoc], routines: &mut [RoutineDoc]) {
     objects.sort_by(|a, b| a.name.cmp(&b.name));
-    routines.sort_by(|a, b| a.name.cmp(&b.name).then(a.signature.cmp(&b.signature)));
+    // 이름·시그니처가 같은 function과 procedure, 이름이 같은 UNIQUE와 FK가 있을 수 있어 종류까지 비교한다.
+    routines
+        .sort_by(|a, b| (&a.name, &a.signature, &a.kind).cmp(&(&b.name, &b.signature, &b.kind)));
     for obj in objects.iter_mut() {
         obj.columns.sort_by_key(|c| c.ordinal);
-        obj.constraints.sort_by(|a, b| a.name.cmp(&b.name));
+        obj.constraints
+            .sort_by(|a, b| (&a.name, &a.kind).cmp(&(&b.name, &b.kind)));
         obj.indexes.sort_by(|a, b| a.name.cmp(&b.name));
         obj.triggers.sort_by(|a, b| a.name.cmp(&b.name));
     }
@@ -708,6 +731,38 @@ fn sort_all(objects: &mut [ObjectDoc], routines: &mut [RoutineDoc]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MariaDB의 `UNIQUE KEY dup(a,b)` + `CONSTRAINT dup FOREIGN KEY(a,b)`. 이름으로만 고르면 두 제약이
+    /// 모두 `[a, a, b, b]`를 가져 FK 컬럼 수가 대상과 어긋난다.
+    #[test]
+    fn constraints_sharing_a_name_keep_their_own_key_columns() {
+        let key = |name: &str, target: Option<&str>| KeyColumn {
+            name: name.to_owned(),
+            ref_schema: target.map(|_| "app".to_owned()),
+            ref_table: target.map(|_| "p".to_owned()),
+            ref_column: target.map(str::to_owned),
+        };
+        let keys = [
+            key("a", None),
+            key("a", Some("x")),
+            key("b", None),
+            key("b", Some("y")),
+        ];
+        let unique = constraint_doc("dup".to_owned(), "UNIQUE", &keys);
+        assert_eq!(unique.kind, "unique");
+        assert_eq!(unique.columns, ["a", "b"]);
+        assert!(unique.referenced.is_none());
+        let foreign = constraint_doc("dup".to_owned(), "FOREIGN KEY", &keys);
+        assert_eq!(foreign.columns, ["a", "b"]);
+        let target = foreign.referenced.unwrap();
+        assert_eq!(
+            (target.table.as_str(), target.columns),
+            ("p", vec!["x".to_owned(), "y".to_owned()])
+        );
+        assert!(constraint_doc("dup".to_owned(), "CHECK", &keys)
+            .columns
+            .is_empty());
+    }
 
     /// 한 문장이라도 성공하면 세션은 고정됐다. 모두 거절되면 문장마다 오류를 시도 순서대로
     /// 남긴다 — 어느 변수가 왜 거절됐는지가 해결 방향을 정한다.
