@@ -683,3 +683,121 @@ fn a_moved_object_change_uses_the_ids_of_both_snapshots() {
         ]
     );
 }
+
+/// MySQL 함수와 프로시저가 이름을 공유해도 지운 함수의 내용으로 지문을 만든다.
+#[test]
+fn a_baseline_does_not_cover_the_removal_of_a_different_function() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    let write = |path: &Path, function: Option<&str>, reversed: bool| {
+        let mut routines = vec![json!({
+            "name": "x", "kind": "procedure", "language": "sql", "body": "BEGIN END"
+        })];
+        if let Some(body) = function {
+            routines
+                .push(json!({"name": "x", "kind": "function", "language": "sql", "body": body}));
+        }
+        if reversed {
+            routines.reverse();
+        }
+        document(path, "prod", false);
+        edit_document(path, |doc| {
+            doc["dialect"] = json!("mysql");
+            doc["schemas"][0]["routines"] = json!(routines);
+        });
+    };
+    write(&path("alone"), None, false);
+    write(&path("two"), Some("RETURN 2"), false);
+    write(&path("three"), Some("RETURN 3"), false);
+    write(&path("two-reversed"), Some("RETURN 2"), true);
+    write(&path("three-reversed"), Some("RETURN 3"), true);
+
+    let baseline = path("base.json");
+    let baseline = baseline.to_str().unwrap();
+    let written = run(
+        &path("two"),
+        &path("alone"),
+        &["--write-baseline", baseline],
+    );
+    assert_eq!(written.status.code(), Some(0), "{written:?}");
+    let strict = ["--strict", "--baseline", baseline];
+    for (before, expected) in [
+        ("two", 0),
+        ("two-reversed", 0),
+        ("three", 1),
+        ("three-reversed", 1),
+    ] {
+        let output = run(&path(before), &path("alone"), &strict);
+        assert_eq!(output.status.code(), Some(expected), "{before}: {output:?}");
+        assert_eq!(
+            changes(&json_output(&output)),
+            ["object-removed app.x before"],
+            "{before}"
+        );
+    }
+}
+
+/// 새 카탈로그 의존의 원천이 새 테이블이면, 이전에 그 id를 쓰던 시퀀스의 의존자를 영향으로 내지 않는다.
+#[test]
+fn a_new_dependency_is_traced_from_the_object_that_owns_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let before = directory.path().join("before.json");
+    let after = directory.path().join("after.json");
+    let kept = || {
+        vec![
+            object("Q", "sequence", &[], vec![]),
+            object("P", "table", &["ID"], vec![]),
+            view("V", "SELECT Q.NEXTVAL AS ID FROM SYSIBM.SYSDUMMY1"),
+        ]
+    };
+    with_objects(&before, "db2", kept());
+    let mut objects = kept();
+    objects.extend([
+        object("Q", "table", &["ID"], vec![]),
+        view("W", "SELECT ID FROM \"app\".Q"),
+    ]);
+    with_objects(&after, "db2", objects);
+    let depend = |source: Value| {
+        json!({
+            "source": source,
+            "target": {"schema": "app", "name": "P", "kind": "table"},
+            "catalog": "SYSCAT.TABDEP", "dependency_type": "n"
+        })
+    };
+    let table = json!({"schema": "app", "name": "Q", "kind": "table"});
+    edit_document(&after, |doc| doc["dependencies"] = json!([depend(table)]));
+    let report = json_output(&run(&before, &after, &[]));
+    assert_eq!(
+        changes(&report),
+        [
+            "catalog-dependencies-changed app.Q after",
+            "object-added app.Q after",
+            "object-added app.W after"
+        ]
+    );
+    let impacted = |report: &Value| -> Vec<String> {
+        report["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|change| change["change"] == "catalog-dependencies-changed")
+            .unwrap()["impacted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let found = impacted(&report);
+    assert!(found.contains(&"app.W".to_owned()), "{found:?}");
+    assert!(!found.contains(&"app.V".to_owned()), "{found:?}");
+
+    // 두 스냅샷에 모두 있는 객체의 의존은 이전 그래프에서, 옮겨 간 id로 찾는다.
+    let sequence = json!({"schema": "app", "name": "Q", "kind": "sequence"});
+    edit_document(&after, |doc| {
+        doc["dependencies"] = json!([depend(sequence)])
+    });
+    let report = json_output(&run(&before, &after, &[]));
+    assert!(changes(&report).contains(&"catalog-dependencies-changed app.Q before".to_owned()));
+    assert!(impacted(&report).contains(&"app.V".to_owned()));
+}

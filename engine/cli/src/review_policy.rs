@@ -357,11 +357,14 @@ pub fn fingerprint(
 ) -> String {
     // 2: 변경 전후 몸체 원문의 해시를 담는다. 1로 만든 기준선은 서로 다른 DDL 변경을 구분하지 못했으므로
     // 이어 쓰지 않는다.
+    // 3: 이름이 같은 함수와 프로시저를 정점 id대로 구분하고, id를 읽은 스냅샷을 담는다. 2는 문서에서 먼저 나온
+    // routine의 몸체를 담아, 다른 함수의 삭제를 같은 승인으로 덮었다.
     let payload = json!({
-        "version": 2,
+        "version": 3,
         "source": source_identity(before, after),
         "change": {
             "id": change.id.as_str(),
+            "snapshot": change.snapshot.as_str(),
             "kind": change.kind,
             "before": change.before,
             "after": change.after,
@@ -582,6 +585,7 @@ mod tests {
             kind: kind.into(),
             before: None,
             after: None,
+            snapshot: schemagraph_analysis::review::Snapshot::Before,
         }
     }
 

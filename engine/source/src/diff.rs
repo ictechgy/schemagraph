@@ -290,6 +290,39 @@ fn identified_objects(doc: &CatalogDocument) -> Vec<(ObjectKey<'_>, Identified<'
         .collect()
 }
 
+/// 정점 id로 가리킨 문서 항목.
+#[derive(Debug, Clone, Copy)]
+pub enum DocumentItem<'a> {
+    Object(&'a ObjectDoc),
+    Routine(&'a RoutineDoc),
+}
+
+/// 문서의 객체와 routine을 diff가 보고하는 정점 id와 함께 적는다.
+///
+/// 이름이 같은 MySQL 함수와 프로시저 중 어느 쪽이 기본 id를 갖는지는 문서의 배열 순서가 아니라 reader가
+/// 정한다. diff의 id로 항목을 되찾는 쪽이 그 규칙을 따로 흉내 내면 다른 routine의 내용을 읽는다.
+pub fn identified_items(doc: &CatalogDocument) -> Vec<(String, DocumentItem<'_>)> {
+    let mut objects = identified_objects(doc).into_iter();
+    let mut routines = identified_routines(doc).into_iter();
+    let mut items = Vec::new();
+    // 스키마마다 객체 다음에 routine을 둔다. 식별자가 겹친 문서에서 그래프가 먼저 넣은 쪽이 먼저 온다.
+    for schema in &doc.schemas {
+        items.extend(
+            objects
+                .by_ref()
+                .take(schema.objects.len())
+                .map(|(_, (id, object))| (id, DocumentItem::Object(object))),
+        );
+        items.extend(
+            routines
+                .by_ref()
+                .take(schema.routines.len())
+                .map(|(_, (id, routine))| (id, DocumentItem::Routine(routine))),
+        );
+    }
+    items
+}
+
 /// 두 id가 다르면 이전 id다.
 fn moved_id(old: &str, new: &str) -> Option<String> {
     (old != new).then(|| old.to_owned())

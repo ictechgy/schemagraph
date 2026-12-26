@@ -1,9 +1,12 @@
 //! 카탈로그 차이를 그래프의 실제 id로 해석해 순수 검토 분석으로 전달한다.
 
 use anyhow::{bail, Context, Result};
-use schemagraph_analysis::review::Change;
+use schemagraph_analysis::review::{Change, Snapshot};
 use schemagraph_core::{EdgeKind, Graph, VertexId, VertexKind};
-use schemagraph_source::{self as source, diff::DocumentDiff};
+use schemagraph_source::{
+    self as source,
+    diff::{DocumentDiff, DocumentItem},
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::cell::OnceCell;
@@ -108,15 +111,17 @@ impl Changes<'_> {
             (Some(id), None) => root_id(graph, id, object_kind),
             (None, _) => None,
         };
-        let resolved =
-            resolve(self.before, target.before).or_else(|| resolve(self.after, target.after));
+        let resolved = resolve(self.before, target.before)
+            .map(|id| (id, Snapshot::Before))
+            .or_else(|| resolve(self.after, target.after).map(|id| (id, Snapshot::After)));
         match resolved {
-            Some(id) => {
+            Some((id, snapshot)) => {
                 let change = Change {
                     id,
                     kind: kind.into(),
                     before,
                     after,
+                    snapshot,
                 };
                 if let Some(detail) = detail {
                     self.details.insert(change.clone(), detail);
@@ -356,7 +361,8 @@ impl Changes<'_> {
                 );
             }
         }
-        let mut dependency_details: BTreeMap<VertexId, (Vec<Value>, Vec<Value>)> = BTreeMap::new();
+        let mut dependency_details: BTreeMap<(VertexId, Snapshot), (Vec<Value>, Vec<Value>)> =
+            BTreeMap::new();
         // 바뀐 행이 많아도 행마다 스키마 전체를 훑지 않게 그래프마다 색인 하나를 쓴다.
         let mut before_references = source::dependencies::ReferenceIndex::new(self.before);
         let mut after_references = source::dependencies::ReferenceIndex::new(self.after);
@@ -365,9 +371,20 @@ impl Changes<'_> {
             (false, &diff.dependencies.removed),
         ] {
             for dependency in dependencies {
-                let id = before_references
-                    .resolve(old, &dependency.source)
-                    .or_else(|| after_references.resolve(new, &dependency.source));
+                let source = &dependency.source;
+                let known = before_references.resolve(old, source);
+                // 새로 생긴 행의 원천은 after의 객체다. 그 객체가 before에도 있었으면 before로 영향을 찾고, 같은
+                // 이름을 다른 종류의 객체가 가졌을 뿐이면 after의 정점을 쓴다.
+                let introduced = after_references.resolve(new, source).filter(|id| {
+                    let kind = |graph: &Graph, id| graph.vertex(id).map(|vertex| vertex.kind);
+                    added
+                        && known
+                            .as_ref()
+                            .is_none_or(|known| kind(self.before, known) != kind(self.after, id))
+                });
+                let id = introduced
+                    .map(|id| (id, Snapshot::After))
+                    .or_else(|| known.map(|id| (id, Snapshot::Before)));
                 if let Some(id) = id {
                     let values = if added {
                         &mut dependency_details.entry(id).or_default().0
@@ -380,7 +397,7 @@ impl Changes<'_> {
                 }
             }
         }
-        for (id, (mut added, mut removed)) in dependency_details {
+        for ((id, snapshot), (mut added, mut removed)) in dependency_details {
             sort_json_values(&mut added);
             sort_json_values(&mut removed);
             let change = Change {
@@ -388,6 +405,7 @@ impl Changes<'_> {
                 kind: "catalog-dependencies-changed".into(),
                 before: None,
                 after: None,
+                snapshot,
             };
             self.details
                 .insert(change.clone(), json!({"added": added, "removed": removed}));
@@ -470,14 +488,7 @@ fn body_hash(graph: &Graph, id: &str, kind: Option<&str>) -> Option<String> {
 /// 훑어 id → 항목 맵을 만들고, 그 뒤로는 조회만 한다.
 struct Structures<'a> {
     document: &'a source::CatalogDocument,
-    entries: OnceCell<BTreeMap<String, Structure<'a>>>,
-}
-
-/// id가 가리키는 문서 항목.
-#[derive(Clone, Copy)]
-enum Structure<'a> {
-    Object(&'a source::document::ObjectDoc),
-    Routine(&'a source::document::RoutineDoc),
+    entries: OnceCell<BTreeMap<String, DocumentItem<'a>>>,
 }
 
 impl<'a> Structures<'a> {
@@ -489,7 +500,7 @@ impl<'a> Structures<'a> {
         }
     }
 
-    fn entry(&self, id: &str) -> Option<Structure<'a>> {
+    fn entry(&self, id: &str) -> Option<DocumentItem<'a>> {
         self.entries
             .get_or_init(|| structure_entries(self.document))
             .get(id)
@@ -499,15 +510,15 @@ impl<'a> Structures<'a> {
     /// 문서에 실린 몸체 원문의 해시. 분석하지 않는 몸체(테이블 DDL)도 담는다.
     fn raw_body_hash(&self, id: &str) -> Option<String> {
         text_hash(match self.entry(id)? {
-            Structure::Object(object) => object.body.as_ref(),
-            Structure::Routine(routine) => routine.body.as_ref(),
+            DocumentItem::Object(object) => object.body.as_ref(),
+            DocumentItem::Routine(routine) => routine.body.as_ref(),
         })
     }
 
     /// 실제 object/routine 구조를 fingerprint에 넣되 usage와 시각적 관측값은 제외한다.
     fn detail(&self, graph: &Graph, id: &str) -> Value {
         match self.entry(id) {
-            Some(Structure::Object(object)) => json!({
+            Some(DocumentItem::Object(object)) => json!({
                 "id": id,
                 "kind": object.kind,
                 "bodyHash": body_hash(graph, id, None),
@@ -517,7 +528,7 @@ impl<'a> Structures<'a> {
                 "indexes": object.indexes.iter().map(index_detail).collect::<Vec<_>>(),
                 "triggers": object.triggers.iter().map(trigger_detail).collect::<Vec<_>>(),
             }),
-            Some(Structure::Routine(routine)) => json!({
+            Some(DocumentItem::Routine(routine)) => json!({
                 "id": id,
                 "kind": routine.kind,
                 "language": routine.language,
@@ -532,37 +543,15 @@ impl<'a> Structures<'a> {
     }
 }
 
-/// 문서의 객체 id와 routine의 기본·`name@kind` id를 항목에 잇는다.
+/// 문서의 객체와 routine을 diff가 보고하는 정점 id에 잇는다.
 ///
-/// 스키마 순서대로 객체를 먼저, 그 스키마의 routine을 다음에 넣고 같은 id는 먼저 넣은 항목을
-/// 지킨다. 그래서 문서를 앞에서부터 훑어 처음 일치한 항목을 고르던 때와 같은 항목이 나온다.
-fn structure_entries(document: &source::CatalogDocument) -> BTreeMap<String, Structure<'_>> {
+/// 식별자가 같은 중복 기록만 id를 나눠 갖는다. 그때는 문서에서 먼저 나온 기록을 쓴다.
+fn structure_entries(document: &source::CatalogDocument) -> BTreeMap<String, DocumentItem<'_>> {
     let mut entries = BTreeMap::new();
-    for schema in &document.schemas {
-        for (object, id) in schema.objects.iter().zip(source::names::object_ids(schema)) {
-            #[cfg(test)]
-            work::visited(1);
-            entries
-                .entry(id.as_str().to_owned())
-                .or_insert(Structure::Object(object));
-        }
-        for routine in &schema.routines {
-            #[cfg(test)]
-            work::visited(1);
-            let base = VertexId::routine(
-                &schema.name,
-                routine.member_of.as_deref(),
-                &routine.name,
-                routine.signature.as_deref(),
-            );
-            let renamed = format!("{}@{}", base.as_str(), routine.kind);
-            entries
-                .entry(base.as_str().to_owned())
-                .or_insert(Structure::Routine(routine));
-            entries
-                .entry(renamed)
-                .or_insert(Structure::Routine(routine));
-        }
+    for (id, item) in source::diff::identified_items(document) {
+        #[cfg(test)]
+        work::visited(1);
+        entries.entry(id).or_insert(item);
     }
     entries
 }
@@ -883,56 +872,8 @@ mod tests {
         .unwrap()
     }
 
-    /// 색인 도입 전의 구조 상세 — 항목마다 문서를 앞에서부터 훑는다.
-    fn linear_structure_detail(
-        document: &source::CatalogDocument,
-        graph: &Graph,
-        id: &str,
-    ) -> Value {
-        for schema in &document.schemas {
-            for object in &schema.objects {
-                if VertexId::object(&schema.name, &object.name).as_str() == id {
-                    return json!({
-                        "id": id,
-                        "kind": object.kind,
-                        "bodyHash": body_hash(graph, id, None),
-                        "rawBodyHash": text_hash(object.body.as_ref()),
-                        "columns": &object.columns,
-                        "constraints": &object.constraints,
-                        "indexes": object.indexes.iter().map(index_detail).collect::<Vec<_>>(),
-                        "triggers": object.triggers.iter().map(trigger_detail).collect::<Vec<_>>(),
-                    });
-                }
-            }
-            for routine in &schema.routines {
-                let base = VertexId::routine(
-                    &schema.name,
-                    routine.member_of.as_deref(),
-                    &routine.name,
-                    routine.signature.as_deref(),
-                );
-                let candidate = base.as_str();
-                let renamed = format!("{candidate}@{}", routine.kind);
-                if id != candidate && id != renamed {
-                    continue;
-                }
-                return json!({
-                    "id": id,
-                    "kind": routine.kind,
-                    "language": routine.language,
-                    "signature": routine.signature,
-                    "memberOf": routine.member_of,
-                    "source": routine.source,
-                    "bodyHash": body_hash(graph, id, Some(&routine.kind)),
-                    "rawBodyHash": text_hash(routine.body.as_ref()),
-                });
-            }
-        }
-        json!({"id": id})
-    }
-
     #[test]
-    fn indexed_structure_details_match_the_first_linear_match() {
+    fn structure_details_follow_the_graph_vertex_ids() {
         // 같은 id의 객체와 routine, `@kind` 분리 id, overload, 패키지 멤버, 알 수 없는 kind,
         // 같은 이름의 스키마 두 개, escape가 필요한 이름을 한 문서에 섞는다.
         let document: source::CatalogDocument = serde_json::from_value(json!({
@@ -966,32 +907,33 @@ mod tests {
         .unwrap();
         let graph = super::super::analyze_document(&document, false);
         let structures = Structures::new(&document);
-        let mut ids: Vec<String> = structure_entries(&document).into_keys().collect();
-        ids.extend(
-            [
-                "s.nope",
-                "",
-                "s.f@table",
-                "s.t@function",
-                "o.f@function",
-                "s.dup@table",
-            ]
-            .map(str::to_owned),
-        );
-        for id in &ids {
-            assert_eq!(
-                structures.detail(&graph, id),
-                linear_structure_detail(&document, &graph, id),
-                "{id}"
-            );
+        // 색인의 id는 모두 그래프의 정점이고, 정점의 종류가 항목의 종류와 같다.
+        for (id, item) in structure_entries(&document) {
+            let vertex = graph.vertex(&VertexId::from_raw(&id)).unwrap();
+            let kind = match item {
+                DocumentItem::Object(object) => match object.kind.as_str() {
+                    "view" => VertexKind::View,
+                    _ => VertexKind::Table,
+                },
+                DocumentItem::Routine(routine) => match routine.kind.as_str() {
+                    "procedure" => VertexKind::Procedure,
+                    "package" => VertexKind::Package,
+                    _ => VertexKind::Function,
+                },
+            };
+            assert_eq!(vertex.kind, kind, "{id}");
+        }
+        for id in ["s.nope", "", "s.f@table", "o.f@function", "s.agg@aggregate"] {
+            assert_eq!(structures.detail(&graph, id), json!({"id": id}));
         }
         // 객체가 같은 id의 routine보다, 앞 스키마의 항목이 뒤 스키마의 항목보다 먼저다.
         assert_eq!(structures.detail(&graph, "s.f")["kind"], "table");
         assert_eq!(structures.detail(&graph, "s.f@function")["language"], "sql");
         assert_eq!(structures.detail(&graph, "s.dup")["language"], "sql");
+        assert_eq!(structures.detail(&graph, "s.agg")["kind"], "aggregate");
         assert_eq!(
-            structures.detail(&graph, "s.agg@aggregate")["kind"],
-            "aggregate"
+            structures.detail(&graph, "s.f@procedure")["language"],
+            "plsql"
         );
     }
 

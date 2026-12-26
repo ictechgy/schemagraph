@@ -4,6 +4,25 @@ use crate::{budget, Neighbor};
 use schemagraph_core::{AnalysisState, Graph, VertexId};
 use std::sync::atomic::AtomicBool;
 
+/// 변경의 정점 id를 읽을 스냅샷.
+///
+/// 같은 id를 두 스냅샷에서 다른 객체가 가질 수 있다(테이블이 생기며 시퀀스 `S.Q`가 `S.Q@sequence`로 옮긴
+/// 경우). id만 넘기면 이전에 그 자리에 있던 객체의 의존자를 영향으로 낸다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Snapshot {
+    Before,
+    After,
+}
+
+impl Snapshot {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Before => "before",
+            Self::After => "after",
+        }
+    }
+}
+
 /// 변경 탐지 계층이 전달하는 사실이며 실제 DB의 안전성 판정은 아니다.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Change {
@@ -11,18 +30,11 @@ pub struct Change {
     pub kind: String,
     pub before: Option<String>,
     pub after: Option<String>,
+    /// `id`가 가리키는 정점을 가진 스냅샷. 이전 스냅샷에도 있던 대상이면 `Before`다.
+    pub snapshot: Snapshot,
 }
 
 impl Change {
-    /// 이전 스냅샷에 없던 대상인가. 같은 id를 이전에는 다른 객체가 가졌을 수 있다(테이블이 생기며 시퀀스
-    /// `S.Q`가 `S.Q@sequence`로 옮긴 경우).
-    fn introduces_target(&self) -> bool {
-        matches!(
-            self.kind.as_str(),
-            "schema-added" | "object-added" | "column-added" | "required-column-added"
-        )
-    }
-
     /// 새 컬럼이라도 NOT NULL이나 제약 추가는 명시적인 검토 대상으로 구분한다.
     pub fn requires_review(&self) -> bool {
         !matches!(
@@ -175,12 +187,11 @@ pub fn review_with_cancellation(
             break;
         }
         let finding = {
-            let introduced = change.introduces_target() && after.vertex(&change.id).is_some();
-            let (graph, basis) = if !introduced && before.vertex(&change.id).is_some() {
-                (before, "before")
-            } else {
-                (after, "after")
+            let graph = match change.snapshot {
+                Snapshot::Before => before,
+                Snapshot::After => after,
             };
+            let basis = change.snapshot.as_str();
             let (
                 impacted,
                 impact_truncated,
@@ -328,6 +339,7 @@ mod tests {
             kind: "object-removed".into(),
             before: None,
             after: None,
+            snapshot: Snapshot::Before,
         };
         let report = review(&before, &after, vec![change.clone()], vec![], 10, 10);
         assert_eq!(
@@ -367,6 +379,7 @@ mod tests {
             kind: "object-removed".into(),
             before: None,
             after: None,
+            snapshot: Snapshot::Before,
         };
         let report = review_with_cancellation(
             &Graph::new(),
