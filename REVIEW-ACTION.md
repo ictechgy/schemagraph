@@ -43,7 +43,10 @@ schemagraph review before.json after.json \
 
 A baseline applies only to the same change, structure, and collection identity.
 It is not an inventory snapshot. Usage-counter changes do not create new
-fingerprints. Baseline generation rejects incomplete, incomparable, or truncated
+fingerprints. A fingerprint also covers the raw definition text before and after
+the change, so editing a definition again asks for a new review even when its
+parsed structure is the same. Regenerate baselines and waivers made before
+fingerprint version 2; they no longer match. Baseline generation rejects incomplete, incomparable, or truncated
 reviews. Existing findings remain visible and carry `baselineState: existing`.
 
 For a temporary exception, copy the finding's full SHA-256 fingerprint into the

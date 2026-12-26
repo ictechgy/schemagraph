@@ -166,8 +166,9 @@ calling role), may hold a name, so a limitation names the unqualified names whos
 lookup passed such an entry. If the path lists no collected schema, unqualified
 names stay unresolved and are reported; they are not resolved in the routine's
 own schema. Bodies whose names are all schema-qualified are unaffected by the
-path. Without a declared path, unqualified names resolve in the routine's own
-schema as before.
+path. Without a declared path the calling session decides it, so an unqualified
+name is linked only when exactly one collected schema has it. When several have
+it, no edge is created and the body is `partial` with the candidates listed.
 
 The remaining record fields are unchanged between versions. A schema has
 `name`, `objects`, and `routines`. Object, column, constraint, referenced,

@@ -79,6 +79,8 @@ not hidden by any comparison step:
 | SQLite view that SQLite cannot compile (missing table or column, application-defined function) | Kept without columns; one limitation per schema counts the views and lists them with SQLite's reason | Kept without columns; one `schema.view: sqlite columns source text was not collected (…)` limitation per view with SQLite's reason | Kept without columns; `getColumns failed` and `getPrimaryKeys failed` limitations per view |
 | SQLite virtual table whose module is not available (`no such module: …`) | Kept without columns; one limitation per schema counts the virtual tables and lists them with SQLite's reason | Kept without columns; one `schema.table: sqlite columns source text was not collected (…)` limitation per table | Kept without columns; `getColumns failed` and `getPrimaryKeys failed` limitations per table |
 | Server case rules in `context` | MySQL `lower_case_table_names` | MySQL, SQL Server collation | MySQL, MariaDB, SQL Server collation |
+| Oracle trigger on another schema's table | — | Listed on the table without its body; counted and incomplete | Same |
+| SQL Server module without a readable definition | — | Kept without a body and counted | Kept without a body |
 | System schemas skipped | Per database | Per database | Per dialect; unknown dialects use the combined list |
 
 Index-level reviews and lints that compare documents from different collectors can

@@ -272,7 +272,8 @@ probe can leave a hidden temporary file such as `.catalog.json.tmp-*` beside
 it. The destination directory must be writable: before connecting, the probe
 creates and removes a temporary file there, so an unwritable directory fails
 before collection starts. Long destination names are shortened in the
-temporary file name. Existing file permissions are kept, new files get the
+temporary file name. Only the file's owner can read it until the document is
+complete; then existing file permissions are kept, new files get the
 same default permissions as before, and a symlink destination updates the
 file it points to. An `-o` path that names the SQLite database being read, or
 its `-wal` or `-shm` file, is rejected before connecting. Use `-o -` for
