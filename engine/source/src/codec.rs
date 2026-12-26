@@ -55,8 +55,14 @@ pub fn document_from_value(value: Value) -> Result<CatalogDocument, String> {
 /// NDJSON은 헤더와 본문을 따로 읽으므로 필드 변환과 최종 진단 집계를 분리한다.
 pub(crate) fn decode_document(mut value: Value) -> Result<CatalogDocument, String> {
     let version = wire_version(&value)?;
-    if version == 1 && required_features(&value).contains("external-queries-v1") {
-        return Err("external query records require catalog v2 and external-queries-v1".into());
+    if version == 1 {
+        if required_features(&value).contains("external-queries-v1") {
+            return Err("external query records require catalog v2 and external-queries-v1".into());
+        }
+        // v1은 이 키를 요구하지 않지만, 생산자가 적었으면 "모르면 읽지 말라"는 뜻은 버전과 무관하다.
+        if value.get("required_features").is_some() {
+            declared_features(&value)?;
+        }
     }
     if version == 2 {
         validate_v2(&value)?;
@@ -69,7 +75,20 @@ pub(crate) fn decode_document(mut value: Value) -> Result<CatalogDocument, Strin
         map.insert("reader".into(), reader);
         map.insert("version".into(), json!(DOCUMENT_VERSION));
     }
-    serde_json::from_value(value).map_err(|error| format!("invalid catalog fields: {error}"))
+    let doc: CatalogDocument = serde_json::from_value(value)
+        .map_err(|error| format!("invalid catalog fields: {error}"))?;
+    // 서버가 내는 값은 0·1·2뿐이다. 다른 값을 "0이 아니면 접는다"로 읽으면 근거 없는 규칙이 된다.
+    if let Some(value) = doc
+        .context
+        .as_ref()
+        .and_then(|context| context.lower_case_table_names)
+        .filter(|value| *value > 2)
+    {
+        return Err(format!(
+            "context.lower_case_table_names is {value}; MySQL and MariaDB report 0, 1 or 2"
+        ));
+    }
+    Ok(doc)
 }
 
 pub(crate) fn finish_document(
@@ -162,10 +181,23 @@ fn validate_v2(value: &Value) -> Result<(), String> {
     {
         return Err("catalog v2 requires a nonempty 'producer.name'".into());
     }
+    let declared = declared_features(value)?;
+    for needed in required_features(value) {
+        if !declared.contains(needed) {
+            return Err(format!(
+                "catalog v2 uses '{needed}' without declaring it in required_features"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 문서가 선언한 필수 기능. 이 엔진이 모르는 이름이 하나라도 있으면 읽지 않는다.
+fn declared_features(value: &Value) -> Result<BTreeSet<String>, String> {
     let features = value
         .get("required_features")
         .and_then(Value::as_array)
-        .ok_or("catalog v2 requires 'required_features' as an array of feature names")?;
+        .ok_or("catalog 'required_features' must be an array of feature names; v2 requires it")?;
     let mut declared = BTreeSet::new();
     for feature in features {
         let name = feature
@@ -176,14 +208,7 @@ fn validate_v2(value: &Value) -> Result<(), String> {
         }
         declared.insert(name.to_owned());
     }
-    for needed in required_features(value) {
-        if !declared.contains(needed) {
-            return Err(format!(
-                "catalog v2 uses '{needed}' without declaring it in required_features"
-            ));
-        }
-    }
-    Ok(())
+    Ok(declared)
 }
 
 /// 기능을 쓰는 레코드만 확인해 미지 필드의 내용을 알려진 의미로 오인하지 않는다.
@@ -431,6 +456,40 @@ mod tests {
                 document_from_value(document_to_value(&from_json, version).unwrap()).unwrap(),
                 from_json
             );
+        }
+    }
+
+    fn document_with(extra: Value) -> Value {
+        let mut value = json!({
+            "version": 1, "dialect": "mysql", "reader": "t", "schemas": [], "limitations": []
+        });
+        for (key, field) in extra.as_object().expect("test fields are an object") {
+            value[key] = field.clone();
+        }
+        value
+    }
+
+    #[test]
+    fn v1_documents_cannot_require_an_unknown_feature() {
+        let error = document_from_value(document_with(json!({"required_features": ["future-v9"]})))
+            .unwrap_err();
+        assert!(error.contains("future-v9"), "{error}");
+        assert!(
+            document_from_value(document_with(json!({"required_features": "usage-v1"}))).is_err()
+        );
+        assert!(
+            document_from_value(document_with(json!({"required_features": ["usage-v1"]}))).is_ok()
+        );
+        assert!(document_from_value(document_with(json!({}))).is_ok());
+    }
+
+    #[test]
+    fn lower_case_table_names_accepts_only_server_values() {
+        for (value, accepted) in [(0, true), (1, true), (2, true), (3, false), (255, false)] {
+            let context = json!({"source_id": "x", "catalog_complete": true,
+                "lower_case_table_names": value});
+            let result = document_from_value(document_with(json!({"context": context})));
+            assert_eq!(result.is_ok(), accepted, "{value}: {result:?}");
         }
     }
 }

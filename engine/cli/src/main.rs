@@ -2048,10 +2048,14 @@ struct SnapshotProbe {
     schemas: Option<serde::de::IgnoredAny>,
 }
 
-fn open_reader(path: &std::path::Path) -> Result<BufReader<std::fs::File>> {
-    let file = std::fs::File::open(path).with_context(|| {
+/// 카탈로그 문서와 graph.json 입력의 상한. 실제 스냅샷보다 훨씬 크게 잡아, 잘못 가리킨 파일이
+/// 메모리를 다 쓰기 전에 멈추는 역할만 한다.
+const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+fn open_reader(path: &std::path::Path) -> Result<BufReader<source::imports::BoundedFile>> {
+    let file = source::imports::open_regular_file(path, MAX_SNAPSHOT_BYTES).with_context(|| {
         format!(
-            "cannot open input {}; check the path and permissions",
+            "cannot open input {}; pass a readable regular file",
             path.display()
         )
     })?;

@@ -259,10 +259,25 @@ fn record_unknown_keys(
 
 /// CatalogDocument를 NDJSON 텍스트로 직렬화한다. 프로브가 출력하는 형식과
 /// 같은 레이아웃이라 왕복(round-trip)이 성립해야 한다.
+///
+/// v1로 쓰되, v1이 담지 못하는 외부 query 레코드가 있으면 v2로 쓴다. 읽어 들인 문서를 다시 쓰는
+/// 호출자가 버전을 고르지 않아도 어떤 문서에서든 멈추지 않게 한다.
 pub fn document_to_ndjson(doc: &CatalogDocument) -> String {
-    // v1은 고정 지원 버전이고 document의 모든 필드는 JSON으로 직렬화 가능하다.
-    document_to_ndjson_version(doc, DOCUMENT_VERSION)
-        .expect("v1 catalog serialization is supported")
+    let needs_v2 = crate::codec::document_features(doc).contains("external-queries-v1");
+    if needs_v2 && doc.reader.is_empty() {
+        // v2는 빈 생산자 이름을 허용하지 않는다. 이름이 없었다는 사실을 그대로 적는다.
+        let named = CatalogDocument {
+            reader: "unknown".into(),
+            ..doc.clone()
+        };
+        return render(&named, 2);
+    }
+    render(doc, if needs_v2 { 2 } else { DOCUMENT_VERSION })
+}
+
+fn render(doc: &CatalogDocument, version: u32) -> String {
+    // 호출자가 문서의 기능에 맞는 지원 버전과 비지 않은 v2 생산자를 골랐고, 모든 필드는 JSON이 된다.
+    document_to_ndjson_version(doc, version).expect("the chosen catalog version is supported")
 }
 
 /// 협상 메타데이터만 바꾸고 레코드의 의미는 동일하게 유지하는 v1/v2 출력이다.
@@ -333,6 +348,27 @@ fn append_record(output: &mut String, record: Value) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::document::{ColumnDoc, ObjectDoc, SchemaDoc};
+
+    #[test]
+    fn external_queries_are_written_as_v2_instead_of_panicking() {
+        for reader in ["cli", ""] {
+            let mut doc = sample_doc();
+            doc.reader = reader.into();
+            doc.schemas[0].routines.push(crate::document::RoutineDoc {
+                name: "query_61".into(),
+                kind: "query".into(),
+                language: Some("sql".into()),
+                body: Some("SELECT 1".into()),
+                signature: None,
+                usage: None,
+                member_of: None,
+                source: Some("a.sql".into()),
+            });
+            let text = document_to_ndjson(&doc);
+            let read = document_from_reader(text.as_bytes()).unwrap();
+            assert_eq!(read.schemas, doc.schemas);
+        }
+    }
 
     fn sample_doc() -> CatalogDocument {
         CatalogDocument {
