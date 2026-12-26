@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::identifiers::{name_part, Folding};
+
 /// 상수 텍스트 식을 해석할 때 적용할 SQL 방언의 차이.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TextDialect {
@@ -216,6 +218,18 @@ impl<'a> Parser<'a> {
         }
 
         let start = self.position;
+        if self.source[start..].starts_with('"') {
+            let (_, after) = name_part(&self.source[start..], Folding::Preserve).ok_or(())?;
+            let end = self.source.len() - after.len();
+            self.position = end;
+            self.skip_space_and_comments();
+            // 한정 이름과 호출은 어느 변수·함수인지 정하지 않는다.
+            if matches!(self.source.as_bytes().get(self.position), Some(b'.' | b'(')) {
+                return Err(());
+            }
+            let key = variable_key(&self.source[start..end], self.dialect).ok_or(())?;
+            return self.variables.get(&key).cloned().ok_or(());
+        }
         let name_end = identifier_end(self.source, start);
         if name_end == start {
             return Err(());
@@ -344,6 +358,19 @@ pub(crate) fn references_variables(
             position = end;
             continue;
         }
+        if source[position..].starts_with('"') {
+            let Some((_, after)) = name_part(&source[position..], Folding::Preserve) else {
+                return true;
+            };
+            let end = source.len() - after.len();
+            // 어느 변수인지 모르는 인용 이름은 대상을 참조할 수 있다고 본다.
+            if variable_key(&source[position..end], dialect).is_none_or(|key| names.contains(&key))
+            {
+                return true;
+            }
+            position = end;
+            continue;
+        }
         let end = identifier_end(source, position);
         if end > position {
             if names.contains(&normalize_variable(&source[position..end])) {
@@ -371,6 +398,30 @@ fn append_checked(target: &mut String, suffix: &str) -> Result<(), ()> {
 
 fn normalize_variable(name: &str) -> String {
     name.trim_start_matches('@').to_ascii_lowercase()
+}
+
+/// 원문에 적힌 변수 이름(`sql_cmd`·`"SQL_CMD"`·`@v`)의 비교 키. 어느 변수인지 정할 수 없으면 None이다.
+///
+/// PostgreSQL과 Oracle은 인용하지 않은 이름만 접으므로 PL/pgSQL의 `sql_cmd`와 `"SQL_CMD"`는 다른 변수다.
+/// 접은 철자와 같은 인용 이름은 인용하지 않은 이름과 같은 키를, 다른 인용 이름은 따옴표를 남긴 키를 쓴다 —
+/// 따옴표가 있는 키는 인용하지 않은 이름의 키와 겹치지 않는다. 다른 방언은 인용 이름의 대소문자 규칙을
+/// 문서로 정할 수 없다(MySQL의 `ANSI_QUOTES`, Db2).
+pub(crate) fn variable_key(name: &str, dialect: TextDialect) -> Option<String> {
+    let name = name.trim();
+    if !name.starts_with(['"', '`', '[']) {
+        return Some(normalize_variable(name));
+    }
+    let folding = match dialect {
+        TextDialect::Postgres => Folding::AsciiLower,
+        TextDialect::Oracle => Folding::Upper,
+        TextDialect::MsSql | TextDialect::Other => return None,
+    };
+    let (value, _) = name_part(name, Folding::Preserve).filter(|_| name.starts_with('"'))?;
+    Some(if folding.fold(&value) == value {
+        value.to_ascii_lowercase()
+    } else {
+        format!("\"{value}\"")
+    })
 }
 
 fn has_non_unicode_literal(source: &str) -> bool {

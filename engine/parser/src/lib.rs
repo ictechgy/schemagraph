@@ -1036,7 +1036,12 @@ impl ParsedTrigger {
     }
 
     /// SQL이 이름으로 부르는 함수 하나를 모은다. `arguments`는 호출에 적은 인자 수다.
-    fn record_function(&mut self, name: &ObjectName, arguments: usize, rules: CollectRules) {
+    fn record_function(
+        &mut self,
+        name: &ObjectName,
+        (arguments, regclass): (usize, bool),
+        rules: CollectRules,
+    ) {
         if let Some(target) = user_routine_call(name, rules) {
             self.record_call(target);
             return;
@@ -1048,6 +1053,7 @@ impl ParsedTrigger {
             let call = builtins::BuiltinCall {
                 name,
                 arguments,
+                regclass,
                 path_changed: self.path_changed,
             };
             if !self.builtin_calls.contains(&call) {
@@ -2352,7 +2358,10 @@ impl ExtractionState {
 
     /// 대입 하나를 지금 변수 환경으로 평가해 값을 싣거나, 불명확하면 지운다.
     fn assign(&mut self, name: &str, expression: &str) {
-        let key = normalize_variable_name(name);
+        let Some(key) = constant_sql::variable_key(name, self.dialect) else {
+            self.invalidate_variable(name);
+            return;
+        };
         if key.is_empty() {
             return;
         }
@@ -2413,7 +2422,10 @@ impl ExtractionState {
     }
 
     fn declare(&mut self, name: &str, type_text: &str, expression: Option<&str>) {
-        let key = normalize_variable_name(name);
+        let Some(key) = constant_sql::variable_key(name, self.dialect) else {
+            self.invalidate_variable(name);
+            return;
+        };
         self.declared_symbols.insert(key.clone());
         self.remove_variable(&key);
         self.capacities.remove(&key);
@@ -2455,8 +2467,14 @@ impl ExtractionState {
         self.tracked_bytes = 0;
     }
 
+    /// 원문에 적힌 이름의 변수 값을 버린다. 어느 변수인지 모르는 인용 이름이면 대소문자만 다른 이름의
+    /// 값도 바뀌었을 수 있으므로 그 값을 버린다.
     fn invalidate_variable(&mut self, name: &str) {
-        self.remove_variable(&normalize_variable_name(name));
+        let key = constant_sql::variable_key(name, self.dialect).unwrap_or_else(|| {
+            identifiers::name_part(name.trim(), identifiers::Folding::Preserve)
+                .map_or_else(String::new, |(value, _)| value.to_ascii_lowercase())
+        });
+        self.remove_variable(&key);
     }
 
     /// 출력 대상이 가리킬 수 있는 변수의 값을 모두 버리고, 이름을 읽었는지 돌려준다.
@@ -2509,7 +2527,9 @@ fn parse_procedural_body(
     let inner = extracted.unwrap_or(std::borrow::Cow::Borrowed(body));
     let mut state = ExtractionState::new(text_dialect, format_shadowed);
     for name in routine_parameter_names(body, dialect.is::<MsSqlDialect>()) {
-        let key = normalize_variable_name(name);
+        let Some(key) = constant_sql::variable_key(name, text_dialect) else {
+            continue;
+        };
         // 매개변수의 값은 모른다. 철자를 지역 선언보다 먼저 기억해야 대소문자만 다른 `DECLARE @s`의
         // 값이 매개변수 `@S`의 값으로 접히지 않는다.
         state.observe_spelling(name, &key);
@@ -3027,9 +3047,12 @@ fn extract_procedural_statements(
                             let rhs = rest[p + 2..].trim();
                             match target_names(&rest[..p]).as_slice() {
                                 [name] => state.assign(name, rhs),
-                                // `blk.v := …`은 어느 변수의 대입인지 모른다(`target_names`).
+                                // `blk.v := …`은 어느 변수의 대입인지 모른다(`target_names`). 이름을 아예 읽지
+                                // 못하면(`U&"…"`) 어느 값이든 바뀌었을 수 있다.
                                 _ => {
-                                    state.invalidate_target(&rest[..p]);
+                                    if !state.invalidate_target(&rest[..p]) {
+                                        state.invalidate_all_variables();
+                                    }
                                 }
                             }
                             if may_depend(rhs) && !is_constant_text(rhs, state) {
@@ -4468,7 +4491,10 @@ fn record_variable_writes(stmt: &str, head: &str, state: &mut ExtractionState) {
             let end = find_top_level(target_start, "FROM", true).unwrap_or(target_start.len());
             invalidate_variable_list(&target_start[..end], state);
         }
-        record_select_assignments(stmt, head, state);
+        // 다른 방언에서 `SELECT v = 'x'`는 대입이 아니라 비교다.
+        if state.dialect == constant_sql::TextDialect::MsSql {
+            record_select_assignments(stmt, head, state);
+        }
         return;
     }
     if upper == "UPDATE" && state.dialect == constant_sql::TextDialect::MsSql {
@@ -4595,8 +4621,28 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
 fn invalidate_call_arguments(rest: &str, state: &mut ExtractionState) {
     let arguments = parenthesized_arguments(rest).unwrap_or(rest);
     for argument in split_top_level_commas(arguments) {
-        let (_, argument) = split_call_mode(argument.trim());
-        state.invalidate_target(argument);
+        let (_, value) = split_call_mode(actual_argument(argument.trim()));
+        state.invalidate_target(value);
+    }
+}
+
+/// 이름으로 넘긴 인자(`output_arg => v`, 옛 PostgreSQL `output_arg := v`, T-SQL `@p = @v`)에서 실제 인자를
+/// 돌려준다. 왼쪽은 부르는 routine의 매개변수 이름이라, 그것만 보면 값이 바뀐 변수를 놓친다.
+fn actual_argument(argument: &str) -> &str {
+    let value_after = |sign: &str| {
+        find_top_level(argument, sign, false)
+            .map(|at| (&argument[..at], &argument[at + sign.len()..]))
+    };
+    if let Some((_, value)) = value_after("=>").or_else(|| value_after(":=")) {
+        return value;
+    }
+    // 다른 방언의 `a = b`는 비교식인 위치 인자다.
+    let named = |name: &str| {
+        name.starts_with('@') && variable_name(name).is_some_and(|read| read == name.trim_end())
+    };
+    match value_after("=") {
+        Some((name, value)) if named(name) => value,
+        _ => argument,
     }
 }
 
@@ -4744,7 +4790,7 @@ fn routine_parameter_names(body: &str, mssql: bool) -> Vec<&str> {
         };
         return split_top_level_commas(&tail[1..end - 1])
             .into_iter()
-            .filter_map(variable_name)
+            .filter_map(declared_name)
             .collect();
     }
     declared_at_names(&tail[..parameter_header_end(tail)])
@@ -4805,22 +4851,34 @@ fn variable_name(fragment: &str) -> Option<&str> {
     (length > 0).then(|| &fragment[..sigil + length])
 }
 
-/// 출력 대상의 점으로 이은 이름 부분을 모두 돌려준다. 이름으로 시작하지 않으면 빈 목록이다.
+/// 선언 시작의 변수 이름을 원문 그대로 꺼낸다. 인용한 이름은 따옴표까지 돌려준다.
+fn declared_name(fragment: &str) -> Option<&str> {
+    let start = skip_ws_comments(fragment);
+    if !start.starts_with(['"', '`', '[']) {
+        return variable_name(fragment);
+    }
+    let (_, after) = identifiers::name_part(start, identifiers::Folding::Preserve)?;
+    Some(&start[..start.len() - after.len()])
+}
+
+/// 출력 대상의 점으로 이은 이름 부분을 원문 그대로 모두 돌려준다. 이름으로 시작하지 않으면 빈 목록이다.
+/// 인용한 `"SQL_CMD"`는 `sql_cmd`와 다른 변수일 수 있어 따옴표를 떼지 않는다.
 ///
 /// `blk.sql_cmd`의 `blk`는 블록 레이블이나 routine 이름일 수도, 레코드 변수일 수도 있다. 선언 범위를
 /// 따라가지 않으므로 가르지 않고, 값이 바뀔 수 있는 이름을 전부 돌려줘 호출자가 모두 버리게 한다.
-fn target_names(fragment: &str) -> Vec<String> {
+fn target_names(fragment: &str) -> Vec<&str> {
     let fragment = skip_ws_comments(fragment);
     if fragment.starts_with('@') {
-        return variable_name(fragment)
-            .map(str::to_owned)
-            .into_iter()
-            .collect();
+        return variable_name(fragment).into_iter().collect();
+    }
+    // 이스케이프를 풀어야 이름을 아는 `U&"sql\005fcmd"`는 읽지 못한 이름이다.
+    if fragment.starts_with(['U', 'u']) && fragment[1..].starts_with("&\"") {
+        return Vec::new();
     }
     let mut names = Vec::new();
     let mut rest = fragment;
-    while let Some((name, after)) = identifiers::name_part(rest, identifiers::Folding::Preserve) {
-        names.push(name);
+    while let Some((_, after)) = identifiers::name_part(rest, identifiers::Folding::Preserve) {
+        names.push(&rest[..rest.len() - after.len()]);
         match skip_ws_comments(after).strip_prefix('.') {
             Some(next) => rest = skip_ws_comments(next),
             None => break,
@@ -4883,7 +4941,7 @@ fn extract_variable_default(chunk: &str, stmts: &mut Vec<String>, state: &mut Ex
         .map(|p| &chunk[p + 2..])
         .or_else(|| find_top_level(chunk, "DEFAULT", true).map(|p| &chunk[p + "DEFAULT".len()..]))
         .or_else(|| find_top_level(chunk, "=", false).map(|p| &chunk[p + 1..]));
-    if let Some(name) = variable_name(chunk) {
+    if let Some(name) = declared_name(chunk) {
         let type_text = declaration_type(chunk, name);
         if let Some(rhs) = rhs.map(str::trim).filter(|rhs| !rhs.is_empty()) {
             state.declare(name, type_text, Some(rhs));
@@ -5309,6 +5367,12 @@ fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: Co
                 }
                 None => parsed.record_sequence(used),
             }
+            // 같은 인자 수를 받는 사용자 `nextval`이 있으면 어느 쪽인지 모른다. 그 후보를 함께 남긴다.
+            if let Expr::Function(function) = e {
+                if !sequences::is_rewritten(e) {
+                    parsed.record_function(&function.name, call_arguments(function), rules);
+                }
+            }
             return ControlFlow::<()>::Continue(());
         }
         changes_path |= sets_search_path_by_function(e, rules);
@@ -5348,7 +5412,7 @@ fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: Co
                 if rules.sqlite_trigger && sqlite::raise_action(f).is_some() {
                     return ControlFlow::<()>::Continue(());
                 }
-                parsed.record_function(&f.name, builtins::argument_count(&f.args), rules);
+                parsed.record_function(&f.name, call_arguments(f), rules);
             }
             _ => {}
         }
@@ -5385,20 +5449,33 @@ fn local_declaration(stmt: &Statement) -> Option<&ObjectName> {
     (temporary || ddl::is_hash_temporary(name)).then_some(name)
 }
 
+/// 호출에 적은 인자 수와, 첫 인자를 `regclass`로 적었는지다.
+fn call_arguments(function: &sqlparser::ast::Function) -> (usize, bool) {
+    (
+        builtins::argument_count(&function.args),
+        builtins::casts_to_regclass(&function.args),
+    )
+}
+
 /// 내장 함수가 아닌 함수 이름이면 호출 대상이다. 인용 이름과, 시스템 스키마가 아닌 스키마로 한정한
 /// 이름은 내장 함수 목록으로 거르지 않는다 — `app.generate_series(1)`은 `app`의 사용자 함수다.
 fn user_routine_call(name: &ObjectName, rules: CollectRules) -> Option<(Option<String>, String)> {
     let target = object_name_parts(name);
+    // PostgreSQL의 `"generate_series"`는 인용하지 않은 이름과 같은 이름이다.
     let quoted = name
         .0
         .last()
         .and_then(|part| part.as_ident())
-        .is_some_and(|ident| ident.quote_style.is_some());
+        .is_some_and(|ident| {
+            ident.quote_style.is_some()
+                && (rules.folding != identifiers::Folding::AsciiLower
+                    || rules.folding.fold(&ident.value) != ident.value)
+        });
     let user_schema = target
         .0
         .as_deref()
         .is_some_and(|schema| !builtins::is_builtin_schema(rules.folding, rules.mssql, schema));
-    let user = quoted || user_schema || !builtins::is_builtin_function(&target.1);
+    let user = quoted || user_schema || !builtins::is_builtin_name(rules.folding, &target.1);
     (!target.1.is_empty() && user).then_some(target)
 }
 

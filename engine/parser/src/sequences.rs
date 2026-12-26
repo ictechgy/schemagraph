@@ -7,10 +7,12 @@ use std::borrow::Cow;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Statement, TableFactor, Value, Visit,
+    visit_expressions, Expr, FromTable, FunctionArg, FunctionArgExpr, FunctionArguments, Query,
+    Select, SetExpr, Statement, TableFactor, TableWithJoins, UpdateTableFromKind, Value, Visit,
     Visitor,
 };
 
+use super::builtins::argument_count;
 use super::identifiers::{split_name, Folding};
 
 /// `NEXT VALUE FOR`를 바꿔 쓰는 함수 이름. sqlparser 0.58은 그 표준 구문을 읽지 못한다.
@@ -59,9 +61,10 @@ pub(crate) fn sequence_use(folding: Folding, expr: &Expr) -> Option<SequenceUse>
                 _ => return None,
             };
             let postgres = folding == Folding::AsciiLower;
-            match name {
-                "nextval" | "currval" | "setval" if postgres => {}
-                "lastval" if postgres => return Some(SequenceUse::Session),
+            // 인자 수가 내장 함수와 다르면 이름만 같은 사용자 함수의 호출이다.
+            match (name, argument_count(&function.args)) {
+                ("nextval" | "currval", 1) | ("setval", 2 | 3) if postgres => {}
+                ("lastval", 0) if postgres => return Some(SequenceUse::Session),
                 _ => return None,
             }
             Some(
@@ -102,9 +105,11 @@ pub(crate) struct AliasedSequence {
     pub(crate) text: String,
 }
 
-/// 시퀀스 의사 열의 한정자가 이 문장의 FROM 별칭이나 테이블 이름이면 그 관계를 함께 돌려준다.
+/// 시퀀스 의사 열의 한정자가 그 식에서 보이는 FROM 별칭이나 테이블 이름이면 그 관계를 함께 돌려준다.
 ///
-/// 문장 안의 스코프를 나누지 않으므로 같은 별칭의 관계를 모두 담는다. 카탈로그가 있는 적용 단계가 가른다.
+/// 식이 속한 질의 블록과 그것을 감싼 블록만 본다. 형제 블록이나 하위 질의의 별칭은 식에서 보이지 않는다 —
+/// `SELECT Q.NEXTVAL FROM u WHERE EXISTS (SELECT 1 FROM t q)`의 `Q`는 시퀀스다. 카탈로그가 있는 적용 단계가
+/// 컬럼인지 가른다.
 pub(crate) fn aliased_sequence(
     statement: &Statement,
     folding: Folding,
@@ -116,40 +121,198 @@ pub(crate) fn aliased_sequence(
     };
     let (column, owner) = parts.split_last()?;
     let owner: Vec<String> = owner.iter().map(|part| folding.ident(part)).collect();
-    let mut owners = Owners {
-        folding,
-        owner,
-        relations: Vec::new(),
+    let mut finder = VisibleOwners {
+        names: OwnerNames { folding, owner },
+        target: expr,
+        frames: Vec::new(),
     };
-    let _ = statement.visit(&mut owners);
-    (!owners.relations.is_empty()).then(|| AliasedSequence {
+    finder.frames.push(finder.statement_relations(statement));
+    let found = statement.visit(&mut finder).is_break();
+    // 가장 안쪽에서 그 이름을 가진 블록이 바깥 블록의 같은 이름을 가린다.
+    let relations = finder
+        .frames
+        .into_iter()
+        .rev()
+        .find(|relations| !relations.is_empty())
+        .filter(|_| found)?;
+    Some(AliasedSequence {
         used: used.clone(),
-        relations: owners.relations,
+        relations,
         column: folding.ident(column),
         text: expr.to_string(),
     })
 }
 
-/// 한정자 하나와 이름이 같은 FROM 관계를 모은다.
-struct Owners {
-    folding: Folding,
-    owner: Vec<String>,
-    relations: Vec<Option<(Option<String>, String)>>,
+/// 이름으로 찾을 수 있는 관계 (스키마?, 이름). 파생 테이블처럼 이름이 없으면 None이다.
+type Owner = Option<(Option<String>, String)>;
+
+/// 대상 식까지 내려가며, 감싼 질의 블록마다 한정자와 이름이 같은 FROM 관계를 쌓는다.
+struct VisibleOwners<'a> {
+    names: OwnerNames,
+    /// 문장 안의 바로 그 식. 같은 철자의 다른 식과 섞이지 않게 주소로 비교한다.
+    target: &'a Expr,
+    frames: Vec<Vec<Owner>>,
 }
 
-impl Visitor for Owners {
+impl VisibleOwners<'_> {
+    /// 질의 블록 밖에서 관계 이름을 여는 문장(UPDATE·DELETE·MERGE)의 관계.
+    fn statement_relations(&self, statement: &Statement) -> Vec<Owner> {
+        let mut relations = Vec::new();
+        match statement {
+            Statement::Update { table, from, .. } => {
+                self.visible(std::slice::from_ref(table), &mut relations);
+                if let Some(
+                    UpdateTableFromKind::BeforeSet(from) | UpdateTableFromKind::AfterSet(from),
+                ) = from
+                {
+                    self.visible(from, &mut relations);
+                }
+            }
+            Statement::Delete(delete) => {
+                let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) =
+                    &delete.from;
+                self.visible(from, &mut relations);
+                if let Some(using) = &delete.using {
+                    self.visible(using, &mut relations);
+                }
+            }
+            Statement::Merge { table, source, .. } if !self.derived_holds_target(source) => {
+                self.names.collect(table, &mut relations);
+                self.names.collect(source, &mut relations);
+            }
+            _ => {}
+        }
+        relations
+    }
+
+    /// 질의 블록 하나가 대상 식에 보여 주는 관계.
+    fn query_relations(&self, query: &Query) -> Vec<Owner> {
+        let mut relations = Vec::new();
+        // CTE 본문은 그것을 쓰는 질의의 FROM을 보지 못한다.
+        if query
+            .with
+            .as_ref()
+            .is_some_and(|with| self.holds_target(with))
+        {
+            return relations;
+        }
+        let mut selects = Vec::new();
+        flatten_selects(&query.body, &mut selects);
+        let own: Vec<_> = selects
+            .iter()
+            .copied()
+            .filter(|select| self.holds_target(*select))
+            .collect();
+        // 집합 연산의 다른 갈래는 형제 블록이다. 어느 갈래에도 없는 식은 ORDER BY 같은 질의 전체의 절에 있다.
+        for select in if own.is_empty() { selects } else { own } {
+            self.visible(&select.from, &mut relations);
+        }
+        relations
+    }
+
+    /// FROM 목록의 관계를 모은다. 대상 식이 LATERAL이 아닌 파생 테이블 안에 있으면 옆 관계는 보이지 않는다.
+    fn visible(&self, from: &[TableWithJoins], relations: &mut Vec<Owner>) {
+        let factors = || {
+            from.iter().flat_map(|table| {
+                std::iter::once(&table.relation)
+                    .chain(table.joins.iter().map(|join| &join.relation))
+            })
+        };
+        if factors().any(|factor| self.derived_holds_target(factor)) {
+            return;
+        }
+        for factor in factors() {
+            self.names.collect(factor, relations);
+        }
+    }
+
+    fn derived_holds_target(&self, factor: &TableFactor) -> bool {
+        matches!(factor, TableFactor::Derived { lateral: false, .. }) && self.holds_target(factor)
+    }
+
+    fn holds_target(&self, node: &impl Visit) -> bool {
+        visit_expressions(node, |expr| {
+            if std::ptr::eq(expr, self.target) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+    }
+}
+
+impl Visitor for VisibleOwners<'_> {
     type Break = ();
 
-    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        let relations = self.query_relations(query);
+        self.frames.push(relations);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        self.frames.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if std::ptr::eq(expr, self.target) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+/// 집합 연산의 갈래를 편다. 괄호로 감싼 질의는 따로 방문하는 자기 블록이라 넣지 않는다.
+fn flatten_selects<'q>(body: &'q SetExpr, selects: &mut Vec<&'q Select>) {
+    let mut pending = vec![body];
+    while let Some(body) = pending.pop() {
+        match body {
+            SetExpr::Select(select) => selects.push(select),
+            SetExpr::SetOperation { left, right, .. } => pending.extend([&**left, &**right]),
+            _ => {}
+        }
+    }
+}
+
+/// 의사 열의 한정자와 그것을 접는 규칙.
+struct OwnerNames {
+    folding: Folding,
+    owner: Vec<String>,
+}
+
+impl OwnerNames {
+    /// FROM 관계 하나의 이름이 한정자와 같으면 담는다. 별칭 없는 괄호 JOIN은 안쪽 이름이 그대로 보인다.
+    fn collect(&self, factor: &TableFactor, relations: &mut Vec<Owner>) {
         let (name, alias) = match factor {
             TableFactor::Table {
                 name, alias, args, ..
             } => (args.is_none().then_some(name), alias),
+            TableFactor::NestedJoin {
+                table_with_joins,
+                alias: None,
+            } => {
+                self.collect(&table_with_joins.relation, relations);
+                for join in &table_with_joins.joins {
+                    self.collect(&join.relation, relations);
+                }
+                return;
+            }
+            TableFactor::Pivot {
+                table, alias: None, ..
+            }
+            | TableFactor::Unpivot {
+                table, alias: None, ..
+            } => return self.collect(table, relations),
             TableFactor::Derived { alias, .. }
             | TableFactor::TableFunction { alias, .. }
             | TableFactor::Function { alias, .. }
-            | TableFactor::NestedJoin { alias, .. } => (None, alias),
-            _ => return ControlFlow::Continue(()),
+            | TableFactor::NestedJoin { alias, .. }
+            | TableFactor::Pivot { alias, .. }
+            | TableFactor::Unpivot { alias, .. } => (None, alias),
+            _ => return,
         };
         let parts: Vec<String> = name
             .into_iter()
@@ -162,13 +325,12 @@ impl Visitor for Owners {
             None => !parts.is_empty() && parts.ends_with(&self.owner),
         };
         if named {
-            self.relations.push(match parts.as_slice() {
+            relations.push(match parts.as_slice() {
                 [name] => Some((None, name.clone())),
                 [schema, name] => Some((Some(schema.clone()), name.clone())),
                 _ => None,
             });
         }
-        ControlFlow::Continue(())
     }
 }
 

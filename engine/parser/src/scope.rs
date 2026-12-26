@@ -971,7 +971,13 @@ fn ident_location(ident: &Ident) -> Option<SourceLocation> {
 }
 
 impl Binder<'_, '_> {
-    fn call(&mut self, function: &ObjectName, source: Option<SourceLocation>) {
+    /// 함수 호출 하나를 해석한다. `arguments`는 인자 수와 첫 인자의 `regclass` 여부다.
+    fn call(
+        &mut self,
+        function: &ObjectName,
+        arguments: (usize, bool),
+        source: Option<SourceLocation>,
+    ) {
         let parts = self.parts(function);
         let quoted_name = function
             .0
@@ -979,7 +985,7 @@ impl Binder<'_, '_> {
             .and_then(|part| part.as_ident())
             .is_some_and(|ident| ident.quote_style.is_some());
         if let ([routine], Some(path)) = (parts.as_slice(), self.search_path) {
-            self.call_through_path(function, routine, path, quoted_name, source);
+            self.call_through_path(function, routine, path, (quoted_name, arguments), source);
             return;
         }
         let default = catalog_key(self.catalog.dialect, self.schema);
@@ -1016,6 +1022,7 @@ impl Binder<'_, '_> {
             .catalog
             .routines
             .contains(&(schema.clone(), routine.clone()));
+        let folding = super::identifiers::Folding::for_dialect(self.catalog.dialect);
         // PostgreSQL의 "substring"은 같은 소문자 내장 함수지만 "SUBSTRING"은
         // 다른 식별자다. 인용 이름을 대소문자 무시로 접어 내장 함수로 숨기지 않는다.
         let builtin_spelling = !quoted_name
@@ -1023,10 +1030,10 @@ impl Binder<'_, '_> {
                 && routine == routine.to_ascii_lowercase());
         if !known
             && builtin_spelling
-            && super::builtins::is_builtin_function(&routine)
+            && super::builtins::is_builtin_name(folding, &routine)
             && (parts.len() == 1
                 || super::builtins::is_builtin_schema(
-                    super::identifiers::Folding::for_dialect(self.catalog.dialect),
+                    folding,
                     matches!(self.catalog.dialect, "sqlserver" | "mssql"),
                     &schema,
                 ))
@@ -1040,7 +1047,12 @@ impl Binder<'_, '_> {
         } else {
             super::RoutineHit::None
         };
-        self.record_call(function, hit, source);
+        let postgres = folding == super::identifiers::Folding::AsciiLower;
+        if postgres && parts.len() == 1 && builtin_spelling {
+            self.record_choice(function, &routine, arguments, hit, source);
+        } else {
+            self.record_call(function, hit, source);
+        }
     }
 
     /// routine 정의문이 선언한 search_path로 한 부분 함수 이름을 해석한다. 경로의 모든 수집
@@ -1050,7 +1062,7 @@ impl Binder<'_, '_> {
         function: &ObjectName,
         routine: &str,
         path: &super::SearchPath,
-        quoted_name: bool,
+        (quoted_name, arguments): (bool, (usize, bool)),
         source: Option<SourceLocation>,
     ) {
         let known = path.collected().any(|schema| {
@@ -1060,7 +1072,9 @@ impl Binder<'_, '_> {
             ))
         });
         let builtin_spelling = !quoted_name || routine == routine.to_ascii_lowercase();
-        if !known && builtin_spelling && super::builtins::is_builtin_function(routine) {
+        let builtin_name = builtin_spelling
+            && super::builtins::is_builtin_name(super::identifiers::Folding::AsciiLower, routine);
+        if !known && builtin_name {
             return;
         }
         let hit = if known {
@@ -1069,11 +1083,46 @@ impl Binder<'_, '_> {
             path.collected().next().map(|_| super::RoutineHit::None)
         };
         match hit {
+            Some(hit) if builtin_name => {
+                self.record_choice(function, routine, arguments, hit, source)
+            }
             Some(hit) => self.record_call(function, hit, source),
             None => self.note(
                 "SG_CALL_UNRESOLVED",
                 format!("function '{function}' is not in a collected search_path schema"),
                 source,
+            ),
+        }
+    }
+
+    /// 내장 함수와 이름이 같을 수 있는 호출을 인자 수로 가른다. 이름만 같은 사용자 함수를 확정하면
+    /// `generate_series(1, 2)`가 한 인자 사용자 함수의 호출이 된다.
+    fn record_choice(
+        &mut self,
+        function: &ObjectName,
+        routine: &str,
+        arguments: (usize, bool),
+        hit: super::RoutineHit,
+        source: Option<SourceLocation>,
+    ) {
+        use super::builtins::{choose, is_builtin_name, Choice};
+        if !is_builtin_name(super::identifiers::Folding::AsciiLower, routine) {
+            self.record_call(function, hit, source);
+            return;
+        }
+        match choose(self.graph, routine, arguments, [hit]) {
+            Choice::Builtin => {}
+            Choice::User(hit) => self.record_call(function, hit, source),
+            Choice::Undecided(candidates) => self.diagnostics.push(
+                Diagnostic::new(
+                    "SG_CALL_AMBIGUOUS",
+                    format!(
+                        "function '{function}' may be the built-in function or one of {} user overload(s); no target guessed",
+                        candidates.len()
+                    ),
+                    source,
+                )
+                .with_candidates(candidates),
             ),
         }
     }
@@ -1922,8 +1971,8 @@ impl Binder<'_, '_> {
             }
             _ => {
                 let mssql = matches!(self.catalog.dialect, "sqlserver" | "mssql");
-                if let Some((function, _)) = super::table_function(factor, mssql) {
-                    self.call(function, location(factor));
+                if let Some((function, arguments)) = super::table_function(factor, mssql) {
+                    self.call(function, (arguments, false), location(factor));
                 }
                 self.note("SG_RELATION_UNSUPPORTED","table function, pivot, or other relation form is not supported for column resolution".into(),location(factor));
                 Relation {
@@ -3588,6 +3637,16 @@ impl Visitor for ExprVisitor<'_, '_, '_, '_> {
         ) {
             if !self.names_relation_column(expr) {
                 self.binder.sequences.push(used);
+                // 같은 인자 수를 받는 사용자 `nextval`이 있으면 그 후보를 진단에 싣는다.
+                if let (Expr::Function(function), false) =
+                    (expr, super::sequences::is_rewritten(expr))
+                {
+                    self.binder.call(
+                        &function.name,
+                        super::call_arguments(function),
+                        location(expr),
+                    );
+                }
                 return ControlFlow::Continue(());
             }
         }
@@ -3595,7 +3654,11 @@ impl Visitor for ExprVisitor<'_, '_, '_, '_> {
             if self.binder.sqlite_trigger && super::sqlite::raise_action(function).is_some() {
                 self.skip_raise_action = true;
             } else {
-                self.binder.call(&function.name, location(expr));
+                self.binder.call(
+                    &function.name,
+                    super::call_arguments(function),
+                    location(expr),
+                );
             }
             if let Some(over) = &function.over {
                 let sources = match over {

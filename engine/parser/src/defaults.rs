@@ -13,8 +13,9 @@ use sqlparser::dialect::Dialect;
 use super::identifiers::Folding;
 use super::sequences::{is_rewritten, sequence_use, SequenceUse};
 use super::{
-    builtins::is_builtin_function, parse_limits, resolve_member, resolve_routine, resolve_sequence,
-    scope, RoutineHit,
+    builtins::{choose, is_builtin_function, is_builtin_name, Choice},
+    call_arguments, parse_limits, resolve_member, resolve_routine, resolve_sequence, scope,
+    RoutineHit,
 };
 
 /// 컬럼마다 DEFAULT 식을 읽어 간선을 만들고, 확정하지 못한 참조는 note로 남긴다.
@@ -89,34 +90,17 @@ struct DefaultReader<'a, 'doc> {
 impl DefaultReader<'_, '_> {
     fn read(&mut self, expression: &Expr) {
         if let Some(sequence) = sequence_use(Folding::for_dialect(self.dialect), expression) {
-            // PG의 비한정 이름은 사용자 함수가 내장을 가릴 수 있으나, 카탈로그 DEFAULT의
-            // `nextval`은 서버가 내장으로 해석한 결과다. 같은 이름의 사용자 routine이 있을 때만 호출로 본다.
-            if is_rewritten(expression) || !self.names_user_routine(expression) {
-                self.sequence(sequence);
+            self.sequence(sequence);
+            // 같은 인자 수를 받는 사용자 `nextval`이 있으면 이름만으로는 어느 쪽인지 모른다. 그 후보를 함께 남긴다.
+            let one_part =
+                matches!(expression, Expr::Function(function) if function.name.0.len() == 1);
+            if is_rewritten(expression) || !one_part {
                 return;
             }
         }
         if let Expr::Function(function) = expression {
             self.call(function);
         }
-    }
-
-    /// 한 부분 이름이 소유 스키마의 사용자 routine을 가리키는가.
-    fn names_user_routine(&self, expression: &Expr) -> bool {
-        let Expr::Function(function) = expression else {
-            return false;
-        };
-        let [part] = function.name.0.as_slice() else {
-            return false;
-        };
-        part.as_ident().is_some_and(|ident| {
-            let name = scope::name(self.dialect, ident);
-            let lookup = self.catalog.lookup(self.ci);
-            !matches!(
-                resolve_routine(self.graph, self.schema, &name, lookup),
-                RoutineHit::None
-            )
-        })
     }
 
     fn sequence(&mut self, sequence: SequenceUse) {
@@ -164,7 +148,28 @@ impl DefaultReader<'_, '_> {
             self.schema.to_owned()
         };
         let lookup = self.catalog.lookup(self.ci);
-        match resolve_routine(self.graph, &target_schema, &name, lookup) {
+        let folding = Folding::for_dialect(self.dialect);
+        let mut hit = resolve_routine(self.graph, &target_schema, &name, lookup);
+        let one_part = parts.len() == 1;
+        if folding == Folding::AsciiLower && one_part && is_builtin_name(folding, &name) {
+            match choose(self.graph, &name, call_arguments(function), [hit]) {
+                Choice::Builtin => return,
+                Choice::User(user) => hit = user,
+                Choice::Undecided(candidates) => {
+                    let message = format!(
+                        "column {owner} DEFAULT: {name} may be the built-in function or one of {} user overload(s); dependency unresolved",
+                        candidates.len()
+                    );
+                    self.notes.push(message.clone());
+                    self.ambiguous.push(
+                        Diagnostic::new("SG_DEFAULT_PARTIAL", message, None)
+                            .with_candidates(candidates),
+                    );
+                    return;
+                }
+            }
+        }
+        match hit {
             RoutineHit::One(target)
                 if self
                     .graph

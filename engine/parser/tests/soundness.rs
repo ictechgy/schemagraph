@@ -1254,3 +1254,301 @@ fn a_relation_position_prefers_the_table_over_a_sequence() {
     let graph = run(vec![sequence("Q")], "SELECT * FROM S.Q");
     assert_eq!(edges(&graph, "S.V"), ["Reads S.Q"]);
 }
+
+/// 한 스키마 `s`에 audit·actual 테이블과 PL/pgSQL 몸체 `p`를 둔다.
+fn plpgsql(sql: &str) -> Graph {
+    Fixture::new("postgres")
+        .schema(
+            "s",
+            vec![table("audit"), table("actual")],
+            vec![procedure("p", "plpgsql", sql)],
+        )
+        .graph()
+}
+
+/// PL/pgSQL은 인용하지 않은 이름만 접으므로 `sql_cmd`와 `"SQL_CMD"`는 다른 변수다.
+#[test]
+fn quoted_variables_keep_their_exact_spelling() {
+    let run = |body: &str| {
+        plpgsql(&format!(
+            "DECLARE sql_cmd text := 'UPDATE audit SET id=1'; \"SQL_CMD\" text; BEGIN {body} END;"
+        ))
+    };
+    for (body, expected) in [
+        (
+            "\"SQL_CMD\" := 'DELETE FROM actual'; EXECUTE sql_cmd;",
+            "Writes s.audit",
+        ),
+        (
+            "\"SQL_CMD\" := 'DELETE FROM actual'; EXECUTE \"sql_cmd\";",
+            "Writes s.audit",
+        ),
+        (
+            "\"SQL_CMD\" := 'DELETE FROM actual'; EXECUTE \"SQL_CMD\";",
+            "Writes s.actual",
+        ),
+        (
+            "\"sql_cmd\" := 'DELETE FROM actual'; EXECUTE SQL_CMD;",
+            "Writes s.actual",
+        ),
+        (
+            "SELECT 'x' INTO \"SQL_CMD\"; EXECUTE sql_cmd;",
+            "Writes s.audit",
+        ),
+        ("CALL q(\"SQL_CMD\"); EXECUTE sql_cmd;", "Writes s.audit"),
+    ] {
+        let graph = run(body);
+        let found = edges(&graph, "s.p");
+        assert!(found.contains(&expected.to_owned()), "{body}: {found:?}");
+        assert_eq!(
+            found
+                .iter()
+                .filter(|edge| edge.starts_with("Writes"))
+                .count(),
+            1,
+            "{body}: {found:?}"
+        );
+    }
+    // 어느 이름인지 읽지 못하거나 값을 모르는 변수는 상수로 접지 않는다.
+    for body in [
+        "\"SQL_CMD\" := 'x'; SELECT 'x' INTO \"SQL_CMD\"; EXECUTE \"SQL_CMD\";",
+        "SELECT 'x' INTO \"sql_cmd\"; EXECUTE sql_cmd;",
+        "U&\"sql\\005fcmd\" := 'DELETE FROM actual'; EXECUTE sql_cmd;",
+    ] {
+        let graph = run(body);
+        assert!(edges(&graph, "s.p").is_empty(), "{body}");
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Partial, "{body}");
+    }
+    // Oracle은 대문자로 접는다.
+    for (name, expected) in [
+        ("\"sql_cmd\"", "Writes APP.AUDIT"),
+        ("\"SQL_CMD\"", "Writes APP.ACTUAL"),
+    ] {
+        let sql = format!("PROCEDURE P IS sql_cmd VARCHAR2(99) := 'UPDATE AUDIT SET ID=1'; \"sql_cmd\" VARCHAR2(99); BEGIN {name} := 'DELETE FROM ACTUAL'; EXECUTE IMMEDIATE sql_cmd; END;");
+        let graph = Fixture::new("oracle")
+            .schema(
+                "APP",
+                vec![table("AUDIT"), table("ACTUAL")],
+                vec![procedure("P", "plsql", &sql)],
+            )
+            .graph();
+        assert_eq!(edges(&graph, "APP.P"), [expected], "{name}");
+    }
+}
+
+/// 이름으로 넘긴 출력 인자가 바꾸는 것은 오른쪽의 실제 변수다.
+#[test]
+fn named_output_arguments_forget_the_actual_variable() {
+    for call in [
+        "CALL s.mutate(output_arg => blk.sql_cmd);",
+        "CALL s.mutate(output_arg => sql_cmd);",
+        "CALL s.mutate(1, output_arg /* 결과 */ => /* 변수 */ \"sql_cmd\");",
+        "CALL s.mutate(output_arg := sql_cmd);",
+    ] {
+        let graph = plpgsql(&format!(
+            "<<blk>> DECLARE sql_cmd text := 'UPDATE audit SET id=1'; BEGIN {call} EXECUTE sql_cmd; END;"
+        ));
+        let found = edges(&graph, "s.p");
+        assert!(
+            !found.contains(&"Writes s.audit".to_owned()),
+            "{call}: {found:?}"
+        );
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Partial, "{call}");
+    }
+    // 왼쪽은 부르는 routine의 매개변수 이름이다.
+    let graph = plpgsql("DECLARE sql_cmd text := 'UPDATE audit SET id=1'; other text; BEGIN CALL s.mutate(sql_cmd => other); EXECUTE sql_cmd; END;");
+    assert!(edges(&graph, "s.p").contains(&"Writes s.audit".to_owned()));
+
+    let sql = "PROCEDURE P IS sql_cmd VARCHAR2(99) := 'UPDATE AUDIT SET ID=1'; BEGIN MUTATE(output_arg => P.sql_cmd); EXECUTE IMMEDIATE sql_cmd; END;";
+    let graph = Fixture::new("oracle")
+        .schema(
+            "APP",
+            vec![table("AUDIT")],
+            vec![procedure("P", "plsql", sql)],
+        )
+        .graph();
+    assert!(!edges(&graph, "APP.P").contains(&"Writes APP.AUDIT".to_owned()));
+    assert_eq!(state(&graph, "APP.P"), AnalysisState::Partial);
+
+    let sql = "CREATE PROCEDURE dbo.p AS BEGIN DECLARE @s nvarchar(99) = N'UPDATE audit SET id=1'; EXEC dbo.mutate @out = @s OUTPUT; EXEC(@s); END";
+    let graph = body("sqlserver", "dbo", &["audit"], "p", sql);
+    assert!(!edges(&graph, "dbo.p").contains(&"Writes dbo.audit".to_owned()));
+}
+
+/// 형제 블록과 하위 질의의 별칭은 바깥 식에서 보이지 않는다.
+#[test]
+fn an_alias_in_another_query_block_does_not_hide_a_sequence() {
+    for dialect in ["oracle", "db2"] {
+        let run = |sql: &str| {
+            Fixture::new(dialect)
+                .schema(
+                    "APP",
+                    vec![
+                        object("T", "table", &["NEXTVAL", "ID"]),
+                        table("U"),
+                        object("LOG", "table", &["ID"]),
+                        sequence("Q"),
+                    ],
+                    vec![procedure(
+                        "P",
+                        "sql",
+                        &format!("CREATE PROCEDURE P () LANGUAGE SQL BEGIN {sql}; END"),
+                    )],
+                )
+                .graph()
+        };
+        let sequence = "UsesSequence APP.Q".to_owned();
+        for sql in [
+            "INSERT INTO LOG(ID) SELECT Q.NEXTVAL FROM APP.U WHERE EXISTS (SELECT 1 FROM APP.T q)",
+            "INSERT INTO LOG(ID) SELECT Q.NEXTVAL FROM APP.U UNION ALL SELECT q.ID FROM APP.T q",
+            "INSERT INTO LOG(ID) SELECT Q.NEXTVAL FROM APP.U, (SELECT q.ID FROM APP.T q) d",
+            "UPDATE LOG SET ID = Q.NEXTVAL WHERE EXISTS (SELECT 1 FROM APP.T q)",
+        ] {
+            let graph = run(sql);
+            assert!(
+                edges(&graph, "APP.P").contains(&sequence),
+                "{dialect} {sql}: {:?}",
+                edges(&graph, "APP.P")
+            );
+            assert_eq!(
+                state(&graph, "APP.P"),
+                AnalysisState::Complete,
+                "{dialect} {sql}"
+            );
+        }
+        // 같은 블록과 감싼 블록의 별칭은 보인다.
+        for sql in [
+            "INSERT INTO LOG(ID) SELECT q.NEXTVAL FROM APP.T q WHERE EXISTS (SELECT 1 FROM APP.U q)",
+            "INSERT INTO LOG(ID) SELECT q.ID FROM APP.T q WHERE EXISTS (SELECT 1 FROM APP.U WHERE q.NEXTVAL = 1)",
+            "DELETE FROM APP.T q WHERE q.NEXTVAL = 1",
+        ] {
+            let graph = run(sql);
+            assert!(
+                !edges(&graph, "APP.P").contains(&sequence),
+                "{dialect} {sql}: {:?}",
+                edges(&graph, "APP.P")
+            );
+        }
+    }
+}
+
+fn overload(name: &str, signature: &str) -> Value {
+    let mut routine = function(name, "SELECT 1");
+    routine["signature"] = json!(signature);
+    routine
+}
+
+/// 인자 수만 같은 사용자 함수를 내장 함수 대신 확정하지 않는다. 뷰와 인용 이름도 같다.
+#[test]
+fn a_builtin_call_is_not_bound_to_an_incompatible_user_function() {
+    let run = |call: &str, routine: Value| {
+        let body = format!(
+            "CREATE PROCEDURE s.p() LANGUAGE plpgsql SET search_path TO pg_catalog, s AS $$ BEGIN PERFORM {call}; END; $$"
+        );
+        Fixture::new("postgres")
+            .schema(
+                "s",
+                vec![view("v", &format!("SELECT {call} AS id"))],
+                vec![routine, procedure("p", "plpgsql", &body)],
+            )
+            .graph()
+    };
+    for (call, name) in [
+        ("decode('41'::text, 'hex'::text)", "decode"),
+        ("encode('a'::bytea, 'hex'::text)", "encode"),
+    ] {
+        let graph = run(call, overload(name, "integer, integer"));
+        for owner in ["s.p", "s.v"] {
+            assert!(edges(&graph, owner).is_empty(), "{owner} {call}");
+            assert_eq!(
+                state(&graph, owner),
+                AnalysisState::Partial,
+                "{owner} {call}"
+            );
+            assert_eq!(
+                candidates(&graph, owner),
+                [format!("s.{name}(integer, integer)")],
+                "{owner} {call}"
+            );
+        }
+    }
+    // 두 인자 호출은 한 인자 사용자 함수를 부를 수 없고, 한 인자 호출은 그 함수만 부를 수 있다.
+    for name in ["generate_series", "\"generate_series\""] {
+        for (arguments, expected) in [
+            ("1, 2", vec![]),
+            ("1", vec!["Calls s.generate_series(integer)".to_owned()]),
+        ] {
+            let call = format!("{name}({arguments})");
+            let graph = run(&call, generate_series("integer"));
+            for owner in ["s.p", "s.v"] {
+                assert_eq!(edges(&graph, owner), expected, "{owner} {call}");
+                assert_eq!(
+                    state(&graph, owner),
+                    AnalysisState::Complete,
+                    "{owner} {call}"
+                );
+            }
+        }
+    }
+    // 접은 이름과 다른 인용 이름은 내장 함수가 아니다.
+    let graph = run("\"DECODE\"('a', 'b')", overload("DECODE", "text, text"));
+    for owner in ["s.p", "s.v"] {
+        assert_eq!(
+            edges(&graph, owner),
+            ["Calls s.DECODE(text, text)"],
+            "{owner}"
+        );
+    }
+}
+
+/// `nextval`은 인자를 하나만 받는다. 인자 수가 다른 호출은 같은 이름의 사용자 함수다.
+#[test]
+fn sequence_builtins_are_told_apart_from_user_functions_by_arity() {
+    let run = |signature: &str, call: &str| {
+        let mut orders = table("orders");
+        orders["columns"][0]["default"] = json!("nextval('s.q'::regclass)");
+        Fixture::new("postgres")
+            .schema(
+                "s",
+                vec![
+                    orders,
+                    sequence("q"),
+                    view("v", &format!("SELECT {call} AS id")),
+                ],
+                vec![
+                    overload("nextval", signature),
+                    procedure("p", "plpgsql", &format!("BEGIN PERFORM {call}; END;")),
+                ],
+            )
+            .graph()
+    };
+    let graph = run("text, integer", "nextval('q', 1)");
+    for owner in ["s.p", "s.v"] {
+        assert_eq!(
+            edges(&graph, owner),
+            ["Calls s.nextval(text, integer)"],
+            "{owner}"
+        );
+    }
+    assert_eq!(edges(&graph, "s.orders.id"), ["UsesSequence s.q"]);
+
+    let graph = run("text", "nextval('s.q'::regclass)");
+    for owner in ["s.p", "s.v", "s.orders.id"] {
+        assert!(
+            !edges(&graph, owner)
+                .iter()
+                .any(|edge| edge.contains("nextval")),
+            "{owner}"
+        );
+    }
+    assert_eq!(edges(&graph, "s.p"), ["UsesSequence s.q"]);
+    assert_eq!(state(&graph, "s.p"), AnalysisState::Complete);
+    assert_eq!(edges(&graph, "s.orders.id"), ["UsesSequence s.q"]);
+
+    // 타입을 적지 않은 리터럴은 사용자 함수도 받을 수 있어 후보로 남긴다.
+    let graph = run("text", "nextval('s.q')");
+    for owner in ["s.p", "s.v"] {
+        assert_eq!(candidates(&graph, owner), ["s.nextval(text)"], "{owner}");
+        assert_eq!(state(&graph, owner), AnalysisState::Partial, "{owner}");
+    }
+}

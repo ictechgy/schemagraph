@@ -4,7 +4,7 @@
 //! 의존자 없는 후보로 보고된다. 카탈로그에 같은 이름의 routine이 있을 때만 인자 수로 다시 본다.
 
 use schemagraph_core::{EdgeKind, Graph, VertexId};
-use sqlparser::ast::FunctionArguments;
+use sqlparser::ast::{DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments};
 
 use super::identifiers::Folding;
 use super::{body_edge, resolve_routine, scope, split_top_level_commas};
@@ -15,6 +15,8 @@ use super::{CallNotes, Namespace, RoutineHit};
 pub(crate) struct BuiltinCall {
     pub(crate) name: String,
     pub(crate) arguments: usize,
+    /// 첫 인자를 `regclass`로 적었는가. 시퀀스 함수는 이 타입을 받으므로 다른 타입의 사용자 함수는 밀린다.
+    pub(crate) regclass: bool,
     /// 몸체가 `search_path`를 바꾼 뒤의 호출인가. 선언한 경로로 찾을 수 없다.
     pub(crate) path_changed: bool,
 }
@@ -26,6 +28,19 @@ pub(crate) fn argument_count(arguments: &FunctionArguments) -> usize {
         FunctionArguments::Subquery(_) => 1,
         FunctionArguments::List(list) => list.args.len(),
     }
+}
+
+/// 첫 인자가 `'s.q'::regclass`처럼 `regclass`로 형 변환한 식인가.
+pub(crate) fn casts_to_regclass(arguments: &FunctionArguments) -> bool {
+    let FunctionArguments::List(list) = arguments else {
+        return false;
+    };
+    matches!(
+        list.args.first(),
+        Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Cast { data_type, .. })))
+            if matches!(data_type, DataType::Regclass)
+                || data_type.to_string().eq_ignore_ascii_case("pg_catalog.regclass")
+    )
 }
 
 /// 서버가 내장 함수를 두는 스키마인가. 다른 스키마로 한정한 이름은 내장 함수를 가리키지 않는다.
@@ -89,6 +104,45 @@ fn fit(graph: &Graph, id: &VertexId, arguments: usize) -> Fit {
     }
 }
 
+/// PostgreSQL에서 내장 함수와 이름이 같은 호출이 부르는 대상.
+pub(crate) enum Choice {
+    /// 내장 함수만 받을 수 있다.
+    Builtin,
+    /// 사용자 routine만 받을 수 있다. 인자 수가 맞는 것이 없으면 [`RoutineHit::None`]이다.
+    User(RoutineHit),
+    /// 내장 함수와 이 사용자 routine들이 모두 받을 수 있다. 인자 타입을 몰라 고르지 못한다.
+    Undecided(Vec<VertexId>),
+}
+
+/// 이름으로 찾은 사용자 routine들과 내장 함수 가운데 호출의 인자를 받을 수 있는 것을 고른다.
+pub(crate) fn choose(
+    graph: &Graph,
+    name: &str,
+    (arguments, regclass): (usize, bool),
+    hits: impl IntoIterator<Item = RoutineHit>,
+) -> Choice {
+    let mut candidates: Vec<VertexId> = hits
+        .into_iter()
+        .flat_map(|hit| match hit {
+            RoutineHit::One(id) => vec![id],
+            RoutineHit::Ambiguous(ids) => ids,
+            RoutineHit::None => Vec::new(),
+        })
+        .filter(|id| fit(graph, id, arguments) != Fit::No)
+        .filter(|id| !regclass || !id.as_str().contains('(') || id.as_str().contains("regclass"))
+        .collect();
+    candidates.sort();
+    candidates.dedup();
+    let builtin = postgres_builtin_takes(name, arguments);
+    match (candidates.len(), builtin) {
+        (0, true) => Choice::Builtin,
+        (0, false) => Choice::User(RoutineHit::None),
+        (_, true) => Choice::Undecided(candidates),
+        (1, false) => Choice::User(RoutineHit::One(candidates.remove(0))),
+        (_, false) => Choice::User(RoutineHit::Ambiguous(candidates)),
+    }
+}
+
 /// 내장 함수와 이름이 같은 호출을 카탈로그의 사용자 routine과 맞춰 본다. 후보를 고르지 못했으면 참이다.
 ///
 /// 인자 수가 내장 함수와 맞지 않으면 사용자 routine만 부를 수 있다. 내장 함수도 받을 수 있는 인자 수면
@@ -126,52 +180,145 @@ pub(crate) fn apply_builtin_calls(
                 .map(|schema| resolve_routine(graph, schema, &call.name, lookup))
                 .collect::<Vec<_>>(),
         };
-        let mut candidates: Vec<VertexId> = hits
-            .into_iter()
-            .flat_map(|hit| match hit {
-                RoutineHit::One(id) => vec![id],
-                RoutineHit::Ambiguous(ids) => ids,
-                RoutineHit::None => Vec::new(),
-            })
-            .filter(|id| fit(graph, id, call.arguments) != Fit::No)
-            .collect();
-        candidates.sort();
-        candidates.dedup();
-        let builtin = postgres_builtin_arguments(&call.name)
-            .is_some_and(|(least, most)| (least..=most).contains(&call.arguments));
-        match candidates.as_slice() {
-            [] => {}
-            [only] if !builtin && !call.path_changed => {
-                graph.add_edge(body_edge(from, only.clone(), EdgeKind::Calls));
-            }
-            _ => {
-                ambiguous = true;
-                let choices = if builtin {
-                    "the built-in function or a user overload"
-                } else {
-                    "one of several user overloads"
-                };
-                let message = format!(
-                    "{from} calls {} with {} argument(s), which may be {choices} ({} candidate(s)); edge omitted",
-                    call.name,
-                    call.arguments,
-                    candidates.len()
-                );
-                out.diagnostics.push(
-                    schemagraph_core::Diagnostic::new("SG_BODY_PARTIAL", message.clone(), None)
-                        .with_candidates(candidates),
-                );
-                out.notes.push(message);
-            }
-        }
+        let (candidates, builtin) =
+            match choose(graph, &call.name, (call.arguments, call.regclass), hits) {
+                Choice::Builtin | Choice::User(RoutineHit::None) => continue,
+                Choice::User(RoutineHit::One(id)) if !call.path_changed => {
+                    graph.add_edge(body_edge(from, id, EdgeKind::Calls));
+                    continue;
+                }
+                Choice::User(RoutineHit::One(id)) => (vec![id], false),
+                Choice::User(RoutineHit::Ambiguous(ids)) => (ids, false),
+                Choice::Undecided(ids) => (ids, true),
+            };
+        ambiguous = true;
+        let choices = if builtin {
+            "the built-in function or a user overload"
+        } else {
+            "one of several user overloads"
+        };
+        let message = format!(
+            "{from} calls {} with {} argument(s), which may be {choices} ({} candidate(s)); edge omitted",
+            call.name,
+            call.arguments,
+            candidates.len()
+        );
+        out.diagnostics.push(
+            schemagraph_core::Diagnostic::new("SG_BODY_PARTIAL", message.clone(), None)
+                .with_candidates(candidates),
+        );
+        out.notes.push(message);
     }
     ambiguous
 }
 
-/// PostgreSQL 내장 함수가 받는 인자 수의 범위. 내장 함수가 아닌 이름은 None이다.
+/// PostgreSQL 내장 함수가 이 인자 수로 부르는 호출을 받을 수 있는가.
 ///
-/// [`is_builtin_function`]의 목록은 모든 방언을 섞은 것이라 `nvl`처럼 PostgreSQL에 없는 이름도 있다. 서버
-/// 버전마다 오버로드가 늘었으므로 가장 넓은 범위를 쓴다. 넓으면 후보로 남을 뿐 틀린 간선이 되지 않는다.
+/// 인자 수를 적어 두지 않은 이름은 어떤 수든 받을 수 있다고 본다. 표에서 빠졌다는 사실로 내장 함수가 없다고
+/// 단정하면 `decode(text, text)` 호출이 인자 수만 같은 사용자 함수로 확정된다.
+fn postgres_builtin_takes(name: &str, arguments: usize) -> bool {
+    match postgres_builtin_arguments(name) {
+        Some((least, most)) => (least..=most).contains(&arguments),
+        None => !is_absent_from_postgres(name),
+    }
+}
+
+/// 방언에서 내장 함수로 해석할 수 있는 이름인가. PostgreSQL은 공통 목록 밖의 내장 함수도 본다.
+pub(crate) fn is_builtin_name(folding: Folding, name: &str) -> bool {
+    is_builtin_function(name)
+        || (folding == Folding::AsciiLower && postgres_builtin_arguments(name).is_some())
+}
+
+/// [`is_builtin_function`]에 있지만 PostgreSQL에는 없는 이름인가.
+///
+/// 그 목록은 모든 방언을 섞은 것이라 `nvl`처럼 PostgreSQL에서는 사용자 함수일 수밖에 없는 이름이 있다.
+fn is_absent_from_postgres(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "adddate"
+            | "checksum_agg"
+            | "compress"
+            | "count_big"
+            | "curdate"
+            | "curtime"
+            | "database"
+            | "date_format"
+            | "date_sub"
+            | "datediff"
+            | "day"
+            | "dayofmonth"
+            | "dayofweek"
+            | "dayofyear"
+            | "from_unixtime"
+            | "get_lock"
+            | "group_concat"
+            | "grouping_id"
+            | "hour"
+            | "if"
+            | "ifnull"
+            | "iif"
+            | "inet_aton"
+            | "inet_ntoa"
+            | "instr"
+            | "is_ipv4"
+            | "is_ipv6"
+            | "isnull"
+            | "json_contains"
+            | "json_extract"
+            | "json_insert"
+            | "json_keys"
+            | "json_length"
+            | "json_quote"
+            | "json_remove"
+            | "json_replace"
+            | "json_search"
+            | "json_set"
+            | "json_unquote"
+            | "json_valid"
+            | "last_day"
+            | "lcase"
+            | "listagg"
+            | "locate"
+            | "log2"
+            | "makedate"
+            | "maketime"
+            | "minute"
+            | "month"
+            | "name_const"
+            | "nvl"
+            | "nvl2"
+            | "ord"
+            | "quarter"
+            | "rand"
+            | "release_lock"
+            | "schema"
+            | "sec_to_time"
+            | "second"
+            | "sha1"
+            | "sha2"
+            | "sleep"
+            | "soundex"
+            | "str_to_date"
+            | "subdate"
+            | "time_to_sec"
+            | "timediff"
+            | "timestampadd"
+            | "timestampdiff"
+            | "to_interval"
+            | "truncate"
+            | "typeof"
+            | "ucase"
+            | "uncompress"
+            | "unix_timestamp"
+            | "week"
+            | "weekday"
+            | "year"
+    )
+}
+
+/// PostgreSQL 내장 함수가 받는 인자 수의 범위. 적어 두지 않은 이름은 None이다.
+///
+/// 서버 버전마다 오버로드가 늘었으므로 가장 넓은 범위를 쓴다. 넓으면 후보로 남을 뿐 틀린 간선이 되지 않는다.
 fn postgres_builtin_arguments(name: &str) -> Option<(usize, usize)> {
     const ANY: usize = usize::MAX;
     Some(match name.to_ascii_lowercase().as_str() {
@@ -285,6 +432,242 @@ fn postgres_builtin_arguments(name: &str) -> Option<(usize, usize)> {
         "jsonb_build_object" | "jsonb_build_array" | "json_array" | "json_value" | "json_query"
         | "row_number" | "rank" | "dense_rank" | "cume_dist" | "percent_rank" | "exists"
         | "case" | "cast" => (0, ANY),
+        // 시퀀스 함수. 인자 수가 다르면 같은 이름의 사용자 함수다.
+        "lastval" => (0, 0),
+        "nextval" | "currval" => (1, 1),
+        "setval" => (2, 3),
+        // 아래는 공통 목록([`is_builtin_function`])에 없는 이름이다.
+        "clock_timestamp"
+        | "statement_timestamp"
+        | "transaction_timestamp"
+        | "timeofday"
+        | "gen_random_uuid"
+        | "uuidv4"
+        | "pg_current_wal_lsn"
+        | "pg_current_snapshot"
+        | "txid_current_snapshot"
+        | "pg_trigger_depth"
+        | "inet_client_port"
+        | "inet_server_port"
+        | "current_role"
+        | "current_query" => (0, 0),
+        "uuidv7" => (0, 1),
+        "random_normal" => (0, 2),
+        "sin"
+        | "cos"
+        | "tan"
+        | "cot"
+        | "asin"
+        | "acos"
+        | "atan"
+        | "sinh"
+        | "cosh"
+        | "tanh"
+        | "asinh"
+        | "acosh"
+        | "atanh"
+        | "sind"
+        | "cosd"
+        | "tand"
+        | "cotd"
+        | "asind"
+        | "acosd"
+        | "atand"
+        | "degrees"
+        | "radians"
+        | "cbrt"
+        | "factorial"
+        | "scale"
+        | "min_scale"
+        | "trim_scale"
+        | "setseed"
+        | "erf"
+        | "erfc"
+        | "bit_length"
+        | "bit_count"
+        | "sha224"
+        | "sha256"
+        | "sha384"
+        | "sha512"
+        | "crc32c"
+        | "to_bin"
+        | "to_oct"
+        | "quote_nullable"
+        | "unistr"
+        | "casefold"
+        | "array_ndims"
+        | "array_dims"
+        | "array_reverse"
+        | "isempty"
+        | "lower_inc"
+        | "upper_inc"
+        | "lower_inf"
+        | "upper_inf"
+        | "multirange"
+        | "isfinite"
+        | "justify_days"
+        | "justify_hours"
+        | "justify_interval"
+        | "bool_and"
+        | "bool_or"
+        | "every"
+        | "any_value"
+        | "bit_and"
+        | "bit_or"
+        | "bit_xor"
+        | "range_agg"
+        | "range_intersect_agg"
+        | "xmlagg"
+        | "json_array_length"
+        | "jsonb_array_length"
+        | "json_typeof"
+        | "jsonb_typeof"
+        | "json_object_keys"
+        | "jsonb_object_keys"
+        | "json_array_elements"
+        | "jsonb_array_elements"
+        | "json_array_elements_text"
+        | "jsonb_array_elements_text"
+        | "json_each"
+        | "jsonb_each"
+        | "json_each_text"
+        | "jsonb_each_text"
+        | "json_to_record"
+        | "jsonb_to_record"
+        | "json_to_recordset"
+        | "jsonb_to_recordset"
+        | "jsonb_pretty"
+        | "to_regclass"
+        | "to_regproc"
+        | "to_regprocedure"
+        | "to_regtype"
+        | "to_regnamespace"
+        | "to_regrole"
+        | "host"
+        | "hostmask"
+        | "netmask"
+        | "network"
+        | "broadcast"
+        | "family"
+        | "masklen"
+        | "text"
+        | "percentile_cont"
+        | "percentile_disc"
+        | "pg_get_functiondef"
+        | "pg_get_function_arguments"
+        | "pg_total_relation_size"
+        | "pg_table_size"
+        | "pg_indexes_size"
+        | "pg_database_size"
+        | "pg_size_pretty"
+        | "pg_size_bytes"
+        | "pg_column_size"
+        | "pg_cancel_backend"
+        | "pg_sleep_for"
+        | "pg_sleep_until"
+        | "lo_unlink" => (1, 1),
+        "range_merge"
+        | "timezone"
+        | "json_strip_nulls"
+        | "jsonb_strip_nulls"
+        | "jsonb_object"
+        | "normalize"
+        | "parse_ident"
+        | "pg_get_triggerdef"
+        | "pg_get_constraintdef"
+        | "pg_get_viewdef"
+        | "pg_relation_size"
+        | "pg_terminate_backend"
+        | "pg_advisory_lock"
+        | "pg_advisory_xact_lock"
+        | "pg_try_advisory_lock"
+        | "pg_try_advisory_xact_lock"
+        | "pg_advisory_unlock"
+        | "to_tsvector"
+        | "to_tsquery"
+        | "plainto_tsquery"
+        | "phraseto_tsquery"
+        | "websearch_to_tsquery" => (1, 2),
+        "array_sort" | "pg_get_indexdef" => (1, 3),
+        "encode"
+        | "decode"
+        | "div"
+        | "atan2"
+        | "atan2d"
+        | "gcd"
+        | "lcm"
+        | "starts_with"
+        | "get_bit"
+        | "get_byte"
+        | "array_append"
+        | "array_prepend"
+        | "array_cat"
+        | "array_remove"
+        | "array_lower"
+        | "array_upper"
+        | "array_positions"
+        | "trim_array"
+        | "array_sample"
+        | "convert_from"
+        | "convert_to"
+        | "date_part"
+        | "json_object_agg"
+        | "jsonb_object_agg"
+        | "pg_get_serial_sequence"
+        | "pg_notify"
+        | "covar_pop"
+        | "covar_samp"
+        | "corr"
+        | "regr_slope"
+        | "regr_intercept"
+        | "regr_count"
+        | "regr_r2"
+        | "regr_avgx"
+        | "regr_avgy"
+        | "regr_sxx"
+        | "regr_syy"
+        | "regr_sxy" => (2, 2),
+        "date_subtract"
+        | "array_position"
+        | "array_fill"
+        | "regexp_match"
+        | "regexp_split_to_table"
+        | "regexp_split_to_array"
+        | "regexp_like"
+        | "string_to_table"
+        | "json_populate_record"
+        | "jsonb_populate_record"
+        | "json_populate_recordset"
+        | "jsonb_populate_recordset"
+        | "int4range"
+        | "int8range"
+        | "numrange"
+        | "tsrange"
+        | "tstzrange"
+        | "daterange"
+        | "setweight"
+        | "has_function_privilege"
+        | "has_sequence_privilege"
+        | "has_database_privilege"
+        | "pg_has_role" => (2, 3),
+        "width_bucket"
+        | "regexp_count"
+        | "jsonb_path_exists"
+        | "jsonb_path_match"
+        | "jsonb_path_query"
+        | "jsonb_path_query_array"
+        | "jsonb_path_query_first"
+        | "ts_rank"
+        | "ts_rank_cd"
+        | "ts_headline" => (2, 4),
+        "regexp_substr" => (2, 6),
+        "regexp_instr" => (2, 7),
+        "convert" | "date_bin" | "array_replace" | "set_bit" | "set_byte" => (3, 3),
+        "overlay" | "jsonb_set" | "jsonb_insert" | "has_column_privilege" => (3, 4),
+        "jsonb_set_lax" => (3, 5),
+        "make_timestamptz" => (6, 7),
+        "make_interval" => (0, 7),
+        "num_nulls" | "num_nonnulls" | "json_build_object" | "json_build_array" => (0, ANY),
         _ => return None,
     })
 }
