@@ -850,6 +850,17 @@
     {
       "evidence": [
         {
+          "detail": "column public.tickets.id DEFAULT uses sequence public.tickets_id_seq",
+          "layer": "body-parse"
+        }
+      ],
+      "from": "public.tickets.id",
+      "kind": "uses-sequence",
+      "to": "public.tickets_id_seq"
+    },
+    {
+      "evidence": [
+        {
           "detail": "public.trg_orders_touch_fn Writes public.customers",
           "layer": "body-parse"
         }
