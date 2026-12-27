@@ -6,8 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use schemagraph_core::{
-    Edge, EdgeKind, Evidence, Graph, Level, Usage, Vertex, VertexId, VertexKind,
-    DEFAULT_PARTIAL_CODE,
+    Edge, EdgeKind, Graph, Level, Usage, Vertex, VertexId, VertexKind, DEFAULT_PARTIAL_CODE,
 };
 
 mod retention;
@@ -430,7 +429,7 @@ impl<'g> DeadPropagation<'g> {
             let default = graph
                 .incoming(&vertex.id)
                 .iter()
-                .any(|edge| edge.evidence.iter().any(Evidence::is_column_default));
+                .any(|edge| edge.is_column_default());
             match dependents + usize::from(default) {
                 0 => state.confirm(&vertex.id, DeadReason::NoDependents),
                 count => {

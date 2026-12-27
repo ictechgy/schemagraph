@@ -92,12 +92,40 @@ pub(crate) struct CatalogIndex<'a> {
     dml_origins: RefCell<BTreeMap<VertexId, BTreeSet<OriginKey>>>,
 }
 
-/// 캐시 지문에 넣는 시그니처. 인자가 없다는 사실과 시그니처를 모르는 것은 호출을 다르게 해석한다.
-fn signature_shape(routine: &schemagraph_source::document::RoutineDoc) -> String {
-    match &routine.signature {
-        Some(signature) => format!("({signature})"),
-        None => String::new(),
+/// 캐시 지문의 항목 하나. 필드마다 바이트 길이를 앞에 적는다.
+///
+/// 구분자로만 이으면 이름에 든 구분자가 필드 경계와 섞여, `public`의 `x.lower`와 `public.x`의 `lower`가 같은
+/// 지문이 되고 다른 문서의 결과를 재사용한다.
+fn footprint_entry(tag: &str, fields: &[&str]) -> String {
+    let mut entry = tag.to_owned();
+    for field in fields {
+        entry.push_str(&format!("|{}:{field}", field.len()));
     }
+    entry
+}
+
+/// 지문에 넣는 routine 하나. 필드가 없는 것과 빈 값은 다르다 — 인자가 없다는 사실과 시그니처를 모르는 것은 호출을
+/// 다르게 해석한다.
+fn routine_footprint(tag: &str, schema: &str, routine: &RoutineDoc) -> String {
+    let optional = |value: &Option<String>| format!("{value:?}");
+    footprint_entry(
+        tag,
+        &[
+            schema,
+            &routine.name,
+            &routine.kind,
+            &optional(&routine.language),
+            &optional(&routine.signature),
+            &optional(&routine.member_of),
+            &optional(&routine.source),
+        ],
+    )
+}
+
+/// 지문에 넣는 카탈로그 객체 하나.
+fn object_footprint(tag: &str, schema: &str, object: &ObjectDoc) -> String {
+    let shape = object_shape(object);
+    footprint_entry(tag, &[schema, &object.name, &object.kind, &shape])
 }
 
 impl<'a> CatalogIndex<'a> {
@@ -108,10 +136,12 @@ impl<'a> CatalogIndex<'a> {
         for schema in &doc.schemas {
             for routine in &schema.routines {
                 let callable = matches!(routine.kind.as_str(), "function" | "procedure");
-                let empty = |signature: &str| signature.trim().is_empty();
                 if callable
                     && routine.member_of.is_none()
-                    && routine.signature.as_deref().is_some_and(empty)
+                    && routine
+                        .signature
+                        .as_deref()
+                        .is_some_and(schemagraph_core::is_empty_signature)
                 {
                     no_arguments.insert((
                         schema.name.as_str(),
@@ -291,11 +321,11 @@ struct Binder<'a, 'd> {
     catalog: &'a CatalogIndex<'d>,
     graph: &'a Graph,
     schema: &'a str,
-    /// 한 부분 이름을 `schema` 대신 찾는 순서(routine 정의문의 `SET search_path`).
+    /// 한 부분 이름을 `schema` 대신 찾는 경로. routine 정의문의 `SET search_path`이거나, 선언이 없는 PostgreSQL
+    /// 몸체가 모든 스키마에서 후보를 모으는 경로다. 없으면 `schema`에서만 찾는다.
     search_path: Option<&'a super::SearchPath>,
-    /// 한 부분 routine 이름을 찾는 경로. 뷰는 관계를 소유 스키마에서 찾지만, 함수 이름은 뷰를 만든 세션의 경로로
-    /// 정해졌고 그 경로가 문서에 없으므로 PostgreSQL이면 모든 스키마에서 후보를 모은다.
-    routine_path: Option<&'a super::SearchPath>,
+    /// 해석 중인 뷰의 이름. 뷰는 자신을 읽을 수 없으므로 한 부분 이름의 후보에서 뺀다.
+    own_name: Option<&'a str>,
     reads: BTreeMap<VertexId, BTreeSet<(String, Option<SourceLocation>)>>,
     calls: BTreeMap<VertexId, BTreeSet<Option<SourceLocation>>>,
     /// 시퀀스를 쓰는 식. 뷰 해석이 간선으로 바꾼다.
@@ -409,16 +439,7 @@ impl<'a> FootprintIndex<'a> {
                     .entry(key)
                     .or_default()
                     .push((schema_name, routine));
-                overloads.push(format!(
-                    "routine={}.{}:{:?}:{}:{}:{}:{}",
-                    schema_name,
-                    routine.name,
-                    routine.kind,
-                    routine.language.as_deref().unwrap_or(""),
-                    signature_shape(routine),
-                    routine.member_of.as_deref().unwrap_or(""),
-                    routine.source.as_deref().unwrap_or("")
-                ));
+                overloads.push(routine_footprint("routine", schema_name, routine));
             }
         }
         overloads.sort();
@@ -426,7 +447,12 @@ impl<'a> FootprintIndex<'a> {
         let mut split_ids: Vec<String> = graph
             .vertices()
             .filter(|vertex| vertex.id.as_str().contains('@'))
-            .map(|vertex| format!("{}:{:?}", vertex.id, vertex.kind))
+            .map(|vertex| {
+                footprint_entry(
+                    "split",
+                    &[vertex.id.as_str(), &format!("{:?}", vertex.kind)],
+                )
+            })
             .collect();
         split_ids.sort();
         index.split_ids = digest_items(&split_ids);
@@ -593,32 +619,16 @@ impl<'a> CatalogIndex<'a> {
         let routines = index.routines(self.dialect, schema, base_name);
         let found = !objects.is_empty() || !routines.is_empty();
         for (schema_name, object) in objects {
-            footprint.push(format!(
-                "owner-object={}.{}:{:?}:{}",
-                schema_name,
-                object.name,
-                object.kind,
-                object_shape(object)
-            ));
+            footprint.push(object_footprint("owner-object", schema_name, object));
             for trigger in &object.triggers {
-                footprint.push(format!(
-                    "owner-trigger={}:{}",
-                    trigger.name,
-                    trigger.body.is_some()
+                footprint.push(footprint_entry(
+                    "owner-trigger",
+                    &[&trigger.name, &trigger.body.is_some().to_string()],
                 ));
             }
         }
         for (schema_name, routine) in routines {
-            footprint.push(format!(
-                "owner-routine={}.{}:{}:{}:{}:{}:{}",
-                schema_name,
-                routine.name,
-                routine.kind,
-                routine.language.as_deref().unwrap_or(""),
-                signature_shape(routine),
-                routine.member_of.as_deref().unwrap_or(""),
-                routine.source.as_deref().unwrap_or("")
-            ));
+            footprint.push(routine_footprint("owner-routine", schema_name, routine));
         }
         found
     }
@@ -645,7 +655,8 @@ impl<'a> CatalogIndex<'a> {
     ) {
         for parts in relation_names(self.dialect, statements) {
             let Some((ref_schema, ref_name)) = self.relation_key(&parts, owner_schema) else {
-                footprint.push(format!("cross-database={}", parts.join(".")));
+                let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+                footprint.push(footprint_entry("cross-database", &parts));
                 continue;
             };
             // PostgreSQL 몸체의 한정하지 않은 이름은 search_path를 모르면 모든 수집 스키마에서
@@ -654,38 +665,30 @@ impl<'a> CatalogIndex<'a> {
             if parts.len() == 1 && matches!(self.dialect, "postgres" | "postgresql") {
                 for schema in self.doc.schemas.iter().filter(|s| s.name != ref_schema) {
                     let elsewhere = self.relation_candidates(index, &schema.name, &ref_name);
-                    footprint.extend(elsewhere.into_iter().map(|(schema, object)| {
-                        format!(
-                            "elsewhere={}.{}:{:?}:{}",
-                            schema,
-                            object.name,
-                            object.kind,
-                            object_shape(object)
-                        )
-                    }));
+                    footprint.extend(
+                        elsewhere
+                            .into_iter()
+                            .map(|(schema, object)| object_footprint("elsewhere", schema, object)),
+                    );
                 }
             }
             let candidates = self.relation_candidates(index, &ref_schema, &ref_name);
             if candidates.is_empty() {
-                footprint.push(format!("missing-object={ref_schema}.{ref_name}"));
+                footprint.push(footprint_entry("missing-object", &[&ref_schema, &ref_name]));
                 // SQL Server 누락 메시지는 대소문자만 다른 관계를 적는다(case_only_hint).
                 // 그 변형이 생기거나 사라지면 저장한 메시지가 낡으므로 지문에 넣는다.
                 if matches!(self.dialect, "sqlserver" | "mssql") {
                     let variants = index.objects.get(&folded_key(&ref_schema, &ref_name));
                     footprint.extend(variants.into_iter().flatten().map(|(schema, object)| {
-                        format!("case-variant={}.{}:{:?}", schema, object.name, object.kind)
+                        footprint_entry("case-variant", &[schema, &object.name, &object.kind])
                     }));
                 }
             }
-            footprint.extend(candidates.into_iter().map(|(schema, object)| {
-                format!(
-                    "object={}.{}:{:?}:{}",
-                    schema,
-                    object.name,
-                    object.kind,
-                    object_shape(object)
-                )
-            }));
+            footprint.extend(
+                candidates
+                    .into_iter()
+                    .map(|(schema, object)| object_footprint("object", schema, object)),
+            );
         }
     }
 
@@ -840,12 +843,12 @@ fn folded_key(schema: &str, name: &str) -> (String, String) {
     (upper(schema), upper(name))
 }
 
-/// 정렬된 항목을 0 구분자로 이어 해시한다 — 항목 경계가 섞이지 않게 한다.
+/// 정렬된 항목을 길이와 함께 해시한다 — 이름에 NUL이 들어도 항목 경계가 섞이지 않는다.
 fn digest_items(items: &[String]) -> String {
     let mut hasher = Sha256::new();
     for item in items {
+        hasher.update(item.len().to_le_bytes());
         hasher.update(item.as_bytes());
-        hasher.update([0]);
     }
     format!("sha256:{:x}", hasher.finalize())
 }
@@ -892,9 +895,15 @@ fn object_shape(object: &ObjectDoc) -> String {
         .columns
         .iter()
         .map(|column| {
-            format!(
-                "{}:{}:{}:{}:{}",
-                column.name, column.data_type, column.ordinal, column.nullable, column.pk_position
+            footprint_entry(
+                "column",
+                &[
+                    &column.name,
+                    &column.data_type,
+                    &column.ordinal.to_string(),
+                    &column.nullable.to_string(),
+                    &column.pk_position.to_string(),
+                ],
             )
         })
         .collect();
@@ -1032,7 +1041,7 @@ impl Binder<'_, '_> {
             .last()
             .and_then(|part| part.as_ident())
             .is_some_and(|ident| ident.quote_style.is_some());
-        if let ([routine], Some(path)) = (parts.as_slice(), self.routine_path) {
+        if let ([routine], Some(path)) = (parts.as_slice(), self.search_path) {
             self.call_through_path(function, routine, path, (quoted_name, arguments), source);
             return;
         }
@@ -1086,6 +1095,9 @@ impl Binder<'_, '_> {
                     &schema,
                 ))
         {
+            if folding == super::identifiers::Folding::AsciiLower {
+                self.check_builtin(function, &schema, &routine, parts.len(), arguments, source);
+            }
             return;
         }
         let hit = if let Some((pkg, member)) = routine.split_once('.') {
@@ -1106,6 +1118,31 @@ impl Binder<'_, '_> {
             self.record_narrowed(function, &arguments, hit, source);
         } else {
             self.record_call(function, hit, source);
+        }
+    }
+
+    /// 문서의 routine과 이름이 겹치지 않는 PostgreSQL 내장 함수 호출. 내장 함수도 받지 못하면 대상을 모르는 호출이다.
+    fn check_builtin(
+        &mut self,
+        function: &ObjectName,
+        schema: &str,
+        routine: &str,
+        parts: usize,
+        arguments: super::builtins::CallArguments,
+        source: Option<SourceLocation>,
+    ) {
+        let arguments = arguments.seen_through(self.types_shadowed());
+        // 한 부분 이름은 `pg_catalog`에서 찾는다.
+        let schema = if parts == 1 { "pg_catalog" } else { schema };
+        if !super::builtins::system_function_takes(schema, routine, &arguments) {
+            self.note(
+                "SG_CALL_UNRESOLVED",
+                format!(
+                    "function '{function}' does not take {} argument(s) as a built-in function and no collected routine matches",
+                    arguments.count
+                ),
+                source,
+            );
         }
     }
 
@@ -1133,6 +1170,7 @@ impl Binder<'_, '_> {
                 self.graph,
                 self.catalog,
                 routine,
+                Some(&arguments),
                 self.catalog.lookup(false),
             )
         } else if builtin_name {
@@ -1207,7 +1245,8 @@ impl Binder<'_, '_> {
 
     /// 선언한 경로에서 사용자 타입이 `regclass` 같은 내장 타입 이름을 가릴 수 있는가.
     fn types_shadowed(&self) -> bool {
-        self.search_path.is_some_and(|path| path.shadows_types())
+        // 서버가 출력한 뷰 정의에서 한정하지 않은 `regclass`는 내장 타입이다. 가려진 타입은 스키마까지 적는다.
+        self.own_name.is_none() && self.search_path.is_some_and(|path| path.shadows_types())
     }
 
     /// 해석 결과를 호출 근거나 진단으로 남긴다.
@@ -2069,8 +2108,10 @@ impl Binder<'_, '_> {
     fn table(&mut self, parts: &[String], source: Option<SourceLocation>) -> Relation {
         let default_schema = match (parts, self.search_path) {
             ([table], Some(path)) => {
-                let schema = path
-                    .relation_schema(table, |schema| self.catalog.holds_relation(schema, table));
+                let schema = path.relation_schema(table, |schema| {
+                    let itself = schema == self.schema && self.own_name == Some(table.as_str());
+                    !itself && self.catalog.holds_relation(schema, table)
+                });
                 let Some(schema) = schema else {
                     self.note(
                         "SG_RELATION_UNRESOLVED",
@@ -2396,7 +2437,7 @@ pub(crate) fn apply_dml_column_effects(
             graph: &*graph,
             schema,
             search_path: options.search_path,
-            routine_path: options.search_path,
+            own_name: None,
             reads: BTreeMap::new(),
             calls: BTreeMap::new(),
             sequences: Vec::new(),
@@ -3854,6 +3895,7 @@ pub(crate) fn enrich_view(
     object: &ObjectDoc,
     owner: &VertexId,
     dialect: &dyn Dialect,
+    search_path: Option<&super::SearchPath>,
 ) -> Vec<String> {
     let Some(body) = object.body.as_ref().filter(|s| !s.trim().is_empty()) else {
         graph.set_analysis(
@@ -3877,13 +3919,12 @@ pub(crate) fn enrich_view(
     };
     let hash = body_hash(body);
     let parsed = super::parse_limits::parse_sql_prefix(dialect, body);
-    let routine_path = super::SearchPath::undeclared(catalog.doc, schema);
     let mut binder = Binder {
         catalog,
         graph,
         schema,
-        search_path: None,
-        routine_path: routine_path.as_ref(),
+        search_path,
+        own_name: Some(&object.name),
         reads: BTreeMap::new(),
         calls: BTreeMap::new(),
         sequences: Vec::new(),
@@ -3950,14 +3991,20 @@ pub(crate) fn enrich_view(
     for used in used_sequences {
         match used {
             super::sequences::SequenceUse::Named(qualifier, name) => {
-                let owner_schema = qualifier.as_deref().unwrap_or(schema);
-                let hit = super::resolve_sequence(
-                    binder.graph,
-                    owner_schema,
-                    &name,
-                    catalog.lookup(false),
-                );
-                match hit {
+                let hit = |schema: &str| {
+                    super::resolve_sequence(binder.graph, schema, &name, catalog.lookup(false))
+                };
+                let namespace = super::Namespace {
+                    schema,
+                    search_path,
+                };
+                let Some(owner_schema) = qualifier
+                    .or_else(|| namespace.relation_schema(&name, |schema| hit(schema).is_some()))
+                else {
+                    // 둘 이상의 스키마가 담은 이름은 아래에서 후보와 함께 알린다.
+                    continue;
+                };
+                match hit(&owner_schema) {
                     Some(id) => {
                         sequence_targets.insert(id);
                     }
@@ -3975,6 +4022,10 @@ pub(crate) fn enrich_view(
             ),
             super::sequences::SequenceUse::Session => {}
         }
+    }
+    if let Some(path) = search_path {
+        let undecided = path.undecided(binder.graph, owner, catalog.lookup(false));
+        binder.diagnostics.extend(undecided);
     }
     let diagnostics = binder.diagnostics;
     let reads = binder.reads;

@@ -77,12 +77,23 @@ impl VertexKind {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VertexId(Arc<str>);
 
-/// 빈 문자열이나 공백뿐인 시그니처를 생략한 것과 같게 본다.
+/// 시그니처가 매개변수가 없다고 적었는가. 문서는 인자 없는 목록을 `""`로도 `"()"`로도 적는다.
+pub fn is_empty_signature(signature: &str) -> bool {
+    let signature = signature.trim();
+    signature
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or(signature)
+        .trim()
+        .is_empty()
+}
+
+/// 매개변수가 없는 시그니처(`""`·`" "`·`"()"`)를 생략한 것과 같게 본다.
 ///
 /// 정점 id, 중복 판정, diff의 짝짓기, review 지문이 모두 이 규칙을 쓴다. 한 곳만 다르면 같은 routine이 다른
 /// 대상으로 갈리거나 다른 routine이 한 대상으로 합쳐진다.
 pub fn normalized_signature(signature: Option<&str>) -> Option<&str> {
-    signature.filter(|signature| !signature.trim().is_empty())
+    signature.filter(|signature| !is_empty_signature(signature))
 }
 
 impl VertexId {
@@ -268,28 +279,6 @@ pub struct Evidence {
 /// 컬럼 DEFAULT가 부르는 대상을 하나로 고르지 못했다는 진단의 코드.
 pub const DEFAULT_PARTIAL_CODE: &str = "SG_DEFAULT_PARTIAL";
 
-impl Evidence {
-    /// 컬럼 DEFAULT 식이 대상을 쓴다는 근거. `verb`는 `depends on`처럼 관계를 적은 말이다.
-    pub fn column_default(column: &VertexId, verb: &str, target: &VertexId) -> Self {
-        Self {
-            layer: EvidenceLayer::BodyParse,
-            detail: format!("column {column} DEFAULT {verb} {target}"),
-        }
-    }
-
-    /// [`Evidence::column_default`]로 만든 근거인가.
-    ///
-    /// 객체 레벨로 투영하면 간선의 출발점이 컬럼에서 객체로 바뀌고 이 근거만 남는다. DEFAULT는 객체를 조회하지
-    /// 않아도 실행되므로, 그 뷰가 `dead` 후보라는 이유로 DEFAULT가 부르는 함수까지 후보로 보면 안 된다.
-    pub fn is_column_default(&self) -> bool {
-        self.layer == EvidenceLayer::BodyParse
-            && self
-                .detail
-                .strip_prefix("column ")
-                .is_some_and(|detail| detail.contains(" DEFAULT "))
-    }
-}
-
 /// 방향 간선 하나.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edge {
@@ -305,6 +294,18 @@ impl Edge {
     /// 그 뷰를 살아 있게 하는 근거지만, 트리거와 뷰 사이의 간선 하나를 접은 것이라 순환이나 규칙 위반은 아니다.
     pub fn is_own_trigger(&self) -> bool {
         self.kind == EdgeKind::Fires && self.from == self.to
+    }
+
+    /// 컬럼 DEFAULT가 부르는 함수와의 관계인가.
+    ///
+    /// 객체 레벨로 투영하면 출발점이 컬럼에서 객체로 바뀌어 id로는 알 수 없다. 식을 읽어 만드는 `DependsOn`은
+    /// DEFAULT뿐이고, 서버 카탈로그가 알려 준 의존은 층이 다르다. 근거 문구는 이름을 그대로 담으므로 보지 않는다.
+    pub fn is_column_default(&self) -> bool {
+        self.kind == EdgeKind::DependsOn
+            && self
+                .evidence
+                .iter()
+                .any(|evidence| evidence.layer == EvidenceLayer::BodyParse)
     }
 }
 

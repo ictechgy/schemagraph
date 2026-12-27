@@ -1776,7 +1776,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_bounded_stream_reads_a_fifo_up_to_the_limit() {
-        use std::io::Read;
+        use std::io::{Read, Write};
 
         let directory = tempdir().unwrap();
         let fifo = directory.path().join("graph.json");
@@ -1784,11 +1784,17 @@ mod tests {
         assert!(made.unwrap().success());
         for (limit, accepted) in [(4, true), (3, false)] {
             let target = fifo.clone();
-            let writer = std::thread::spawn(move || fs::write(target, "1234"));
+            // 읽는 쪽이 열기 전에 쓰는 쪽이 닫으면 macOS의 읽기 열기는 다음 쓰는 쪽을 기다리며 돌아오지 않는다.
+            let (opened, wait) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let mut file = fs::OpenOptions::new().write(true).open(target)?;
+                file.write_all(b"1234")?;
+                wait.recv().map_err(io::Error::other)
+            });
+            let mut stream = open_bounded_stream(&fifo, limit).unwrap();
+            opened.send(()).unwrap();
             let mut text = String::new();
-            let read = open_bounded_stream(&fifo, limit)
-                .unwrap()
-                .read_to_string(&mut text);
+            let read = stream.read_to_string(&mut text);
             writer.join().unwrap().unwrap();
             assert_eq!(read.is_ok(), accepted, "{limit}: {read:?}");
         }

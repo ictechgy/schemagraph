@@ -195,3 +195,25 @@ fn an_object_level_graph_keeps_what_a_view_column_default_calls() {
         assert_eq!(names(&reports[0]), names(&reports[1]));
     }
 }
+
+/// 이름에 근거 문구와 같은 말이 들어 있어도 컬럼 DEFAULT의 의존으로 보지 않는다.
+#[test]
+fn names_that_read_like_a_default_do_not_keep_a_function() {
+    let function = |name: &str| {
+        json!({"name": name, "kind": "function", "signature": "",
+               "language": "sql", "body": "SELECT 1"})
+    };
+    let mut view = object("v", "view", None);
+    view["body"] = json!("SELECT \"column x DEFAULT y\".helper() AS id");
+    let mut caller = function("caller");
+    caller["body"] = json!("SELECT \"column x DEFAULT y\".helper()");
+    let reports = dead(json!([{"name": "column x DEFAULT y", "objects": [view],
+                               "routines": [function("helper"), caller]}]));
+    for report in &reports {
+        let found = names(report);
+        for name in ["v", "caller", "helper"] {
+            let id = format!("column x DEFAULT y.{name}");
+            assert!(found.contains(&id.as_str()), "{id}: {report}");
+        }
+    }
+}

@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use schemagraph_core::{
-    AnalysisState, Diagnostic, Edge, EdgeKind, Evidence, Graph, ObjectAnalysis, VertexId,
-    VertexKind, DEFAULT_PARTIAL_CODE,
+    AnalysisState, Diagnostic, Edge, EdgeKind, Evidence, EvidenceLayer, Graph, ObjectAnalysis,
+    VertexId, VertexKind, DEFAULT_PARTIAL_CODE,
 };
 use schemagraph_source::document::CatalogDocument;
 use sqlparser::ast::{
@@ -527,10 +527,14 @@ impl DefaultReader<'_, '_> {
     }
 
     fn link(&mut self, target: VertexId, kind: EdgeKind, verb: &str) {
+        // `DependsOn`이면 `Edge::is_column_default`가 이 층으로 DEFAULT의 의존을 알아본다.
         self.graph.add_edge(Edge {
             from: self.owner.clone(),
             kind,
-            evidence: vec![Evidence::column_default(&self.owner, verb, &target)],
+            evidence: vec![Evidence {
+                layer: EvidenceLayer::BodyParse,
+                detail: format!("column {} DEFAULT {verb} {target}", self.owner),
+            }],
             to: target,
         });
     }

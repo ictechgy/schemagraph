@@ -3611,3 +3611,503 @@ fn a_default_no_function_can_take_has_no_candidates() {
         );
     }
 }
+
+/// 어느 방언의 어떤 글자도 추출기를 멈추게 하지 않는다. 진행하지 못하면 이 테스트가 끝나지 않는다.
+#[test]
+fn no_character_stops_the_extractor() {
+    let statements = [
+        "IF 1 {c} 2 = 3 THEN INSERT INTO s.audit (id) VALUES (1); END IF;",
+        "IF 1 {c}2 = 3 THEN INSERT INTO s.audit (id) VALUES (1); END IF;",
+        "WHILE a{c}b LOOP DELETE FROM s.audit; END LOOP;",
+        "FOR i IN 1 {c} 2 .. 3 BY {c} 1 LOOP DELETE FROM s.audit; END LOOP;",
+        "CASE {c} WHEN {c} THEN DELETE FROM s.audit; END CASE;",
+        "FETCH {c} FROM c INTO v;",
+        "RAISE NOTICE '%', 1 {c} 2 USING {c} = 1;",
+        "EXIT WHEN {c} 1;",
+        "{c} DELETE FROM s.audit",
+        "EXEC {c} p {c} DELETE FROM s.audit",
+        "END {c} DELETE FROM s.audit",
+    ];
+    for dialect in [
+        "postgres",
+        "oracle",
+        "sqlserver",
+        "mysql",
+        "mariadb",
+        "sqlite",
+        "db2",
+        "informix",
+        "h2",
+    ] {
+        for statement in statements {
+            for character in (1u8..128)
+                .map(char::from)
+                .chain(['\u{a0}', '한', '\u{301}'])
+            {
+                let sql = format!(
+                    "DECLARE v integer; BEGIN {} END;",
+                    statement.replace("{c}", &character.to_string())
+                );
+                let graph = Fixture::new(dialect)
+                    .schema(
+                        "s",
+                        vec![table("audit")],
+                        vec![procedure("p", "plpgsql", &sql)],
+                    )
+                    .graph();
+                assert!(
+                    graph.analysis().contains_key(&VertexId::from_raw("s.p")),
+                    "{dialect} {sql:?}"
+                );
+            }
+        }
+    }
+}
+
+/// `#`은 PostgreSQL에서 XOR 연산자다. 조건을 끝까지 읽고 갈래의 쓰기를 남긴다.
+#[test]
+fn a_hash_operator_in_a_condition_keeps_the_branch() {
+    for statement in [
+        "IF 1 # 2 = 3 THEN INSERT INTO s.audit (id) VALUES (1); END IF;",
+        "IF 1#2 = 3 THEN INSERT INTO s.audit (id) VALUES (1); END IF;",
+        "WHILE i # 1 = 0 LOOP INSERT INTO s.audit (id) VALUES (1); END LOOP;",
+        "FOR i IN 1 # 2 .. 5 LOOP INSERT INTO s.audit (id) VALUES (1); END LOOP;",
+        "CASE i # 1 WHEN 1 # 0 THEN INSERT INTO s.audit (id) VALUES (1); END CASE;",
+    ] {
+        let graph = loop_body(statement);
+        assert_eq!(edges(&graph, "s.p"), ["Writes s.audit"], "{statement}");
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Complete, "{statement}");
+    }
+}
+
+/// 앞 스키마의 함수는 이 호출을 받을 수 있을 때만 같은 시그니처의 뒤 함수를 가린다. 기본값은 문서에 없다.
+#[test]
+fn an_uncallable_overload_does_not_hide_a_later_schema() {
+    let signature = "integer, integer";
+    let run = |call: &str, signature: &str| {
+        calls_through(
+            "a, b, pg_catalog",
+            &format!("PERFORM {call}"),
+            &[
+                ("a", signed("calc_total", Some(signature))),
+                ("b", signed("calc_total", Some(signature))),
+            ],
+        )
+    };
+    let graph = run("calc_total(1)", signature);
+    assert!(edges(&graph, "s.p").is_empty());
+    assert_eq!(
+        candidates(&graph, "s.p"),
+        [
+            "a.calc_total(integer, integer)",
+            "b.calc_total(integer, integer)"
+        ]
+    );
+    assert_eq!(state(&graph, "s.p"), AnalysisState::Partial);
+    for (call, signature) in [
+        ("calc_total(1, 2)", signature),
+        ("calc_total(1, 2, 3)", "integer, VARIADIC integer[]"),
+        ("calc_total()", ""),
+    ] {
+        let graph = run(call, signature);
+        let target = match signature {
+            "" => "Calls a.calc_total".to_owned(),
+            _ => format!("Calls a.calc_total({signature})"),
+        };
+        assert_eq!(edges(&graph, "s.p"), [target], "{call}");
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Complete, "{call}");
+    }
+    // 내장 함수와 이름이 같은 호출과 SQL 문장 안의 호출도 같은 규칙이다.
+    for statement in [
+        "PERFORM generate_series(1)",
+        "INSERT INTO b.log (id) SELECT generate_series(1)",
+    ] {
+        let overload = || signed("generate_series", Some(signature));
+        let graph = calls_through(
+            "a, b, pg_catalog",
+            statement,
+            &[("a", overload()), ("b", overload())],
+        );
+        assert_eq!(
+            candidates(&graph, "s.p"),
+            [
+                "a.generate_series(integer, integer)",
+                "b.generate_series(integer, integer)"
+            ],
+            "{statement}"
+        );
+    }
+}
+
+/// `FETCH`·`MOVE`의 행 수는 방향 단어가 없어도 실행되는 식이다.
+#[test]
+fn a_cursor_count_without_a_direction_word_is_read() {
+    for statement in [
+        "MOVE (s.f(1)) FROM c;",
+        "MOVE s.f(1) IN c;",
+        "MOVE /* c */ (s.f(1)) FROM c;",
+        "FETCH (s.f(1)) FROM c INTO i;",
+        "FETCH ABSOLUTE s.f(1) FROM c INTO i;",
+        "MOVE RELATIVE -s.f(1) IN c;",
+        "MOVE FORWARD (s.f(1)) FROM c;",
+    ] {
+        let graph = loop_body(statement);
+        assert_eq!(edges(&graph, "s.p"), ["Calls s.f(integer)"], "{statement}");
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Complete, "{statement}");
+    }
+    for statement in [
+        "FETCH c INTO i;",
+        "FETCH NEXT FROM c INTO i;",
+        "MOVE LAST IN c;",
+        "MOVE 2 FROM c;",
+    ] {
+        let graph = loop_body(statement);
+        assert!(edges(&graph, "s.p").is_empty(), "{statement}");
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Complete, "{statement}");
+    }
+    // 읽지 못한 식은 조용히 지나가지 않는다.
+    for statement in ["MOVE (s.f(1)) c;", "MOVE (s.f(1) +) FROM c;"] {
+        assert_eq!(
+            state(&loop_body(statement), "s.p"),
+            AnalysisState::Partial,
+            "{statement}"
+        );
+    }
+}
+
+/// 선언부에서는 변수 이름이 어떤 문장의 머리와 같아도 선언이다.
+#[test]
+fn a_variable_named_like_a_statement_keeps_its_default() {
+    let names = [
+        "print",
+        "exec",
+        "execute",
+        "open",
+        "call",
+        "set",
+        "return",
+        "raise",
+        "fetch",
+        "move",
+        "close",
+        "get",
+        "perform",
+        "insert",
+        "update",
+        "delete",
+        "exit",
+        "throw",
+        "waitfor",
+        "if",
+        "loop",
+        "cursor",
+        "is",
+        "procedure",
+        "function",
+        "commit",
+        "define",
+        "end_",
+        "do",
+    ];
+    for name in names {
+        for declaration in [
+            format!("{name} integer := s.f(1);"),
+            format!("{name} CONSTANT integer NOT NULL DEFAULT s.f(1);"),
+            format!("{name} integer = s.f(1);"),
+            format!("<<b>> DECLARE a integer; {name} integer := s.f(1);"),
+        ] {
+            let body = format!(
+                "CREATE PROCEDURE s.p() LANGUAGE plpgsql AS $$ DECLARE {declaration} BEGIN DELETE FROM s.audit; END $$"
+            );
+            let graph = Fixture::new("postgres")
+                .schema(
+                    "s",
+                    vec![table("audit")],
+                    vec![
+                        signed("f", Some("integer")),
+                        procedure("p", "plpgsql", &body),
+                    ],
+                )
+                .graph();
+            assert_eq!(
+                edges(&graph, "s.p"),
+                ["Calls s.f(integer)", "Writes s.audit"],
+                "{declaration}"
+            );
+            assert_eq!(
+                state(&graph, "s.p"),
+                AnalysisState::Complete,
+                "{declaration}"
+            );
+        }
+    }
+    // `PRINT`는 T-SQL에서만 문장이다.
+    let oracle =
+        Fixture::new("oracle")
+            .schema(
+                "APP",
+                vec![table("AUDIT")],
+                vec![
+                procedure("PRINT", "sql", "PROCEDURE PRINT(X NUMBER) IS BEGIN NULL; END;"),
+                function("F", "FUNCTION F(X NUMBER) RETURN NUMBER IS BEGIN RETURN 1; END;"),
+                procedure(
+                    "P",
+                    "plsql",
+                    "PROCEDURE P IS open NUMBER := f(1); BEGIN print(1); DELETE FROM audit; END;",
+                ),
+            ],
+            )
+            .graph();
+    assert_eq!(
+        edges(&oracle, "APP.P"),
+        ["Calls APP.F", "Calls APP.PRINT", "Writes APP.AUDIT"]
+    );
+}
+
+/// 서버가 돌려준 뷰 정의에서 한정하지 않은 이름은 어느 수집 스키마의 것일 수 있다.
+#[test]
+fn a_view_looks_for_relations_and_sequences_in_every_schema() {
+    let run = |body: &str, app: Vec<Value>, public: Vec<Value>, other: Vec<Value>| {
+        let mut objects = vec![view("v", body)];
+        objects.extend(app);
+        Fixture::new("postgres")
+            .schema("app", objects, vec![])
+            .schema("public", public, vec![])
+            .schema("other", other, vec![])
+            .graph()
+    };
+    let next = "SELECT nextval('items'::regclass) AS id";
+    let read = "SELECT id FROM items";
+    for (body, target, kind) in [
+        (read, table("items"), "Reads"),
+        (next, sequence("items"), "UsesSequence"),
+    ] {
+        // 한 스키마에만 있으면 그것이다.
+        let graph = run(body, vec![], vec![target.clone()], vec![]);
+        assert_eq!(
+            edges(&graph, "app.v"),
+            [format!("{kind} public.items")],
+            "{body}"
+        );
+        assert_eq!(state(&graph, "app.v"), AnalysisState::Complete, "{body}");
+        // 둘 이상이면 소유 스키마의 것이라고 추측하지 않는다.
+        let graph = run(body, vec![target.clone()], vec![target], vec![]);
+        assert!(edges(&graph, "app.v").is_empty(), "{body}");
+        assert_eq!(
+            candidates(&graph, "app.v"),
+            ["app.items", "public.items"],
+            "{body}"
+        );
+        assert_eq!(state(&graph, "app.v"), AnalysisState::Partial, "{body}");
+    }
+    // 스키마를 적었으면 그 스키마만 본다.
+    let graph = run(
+        "SELECT id FROM public.items",
+        vec![table("items")],
+        vec![table("items")],
+        vec![],
+    );
+    assert_eq!(edges(&graph, "app.v"), ["Reads public.items"]);
+    // 뷰는 이름이 같은 다른 스키마의 관계를 읽는다. 자신은 후보가 아니다.
+    let same = |other: Vec<Value>| run("SELECT id FROM v", vec![], vec![table("v")], other);
+    let graph = same(vec![]);
+    assert_eq!(edges(&graph, "app.v"), ["Reads public.v"]);
+    assert_eq!(state(&graph, "app.v"), AnalysisState::Complete);
+    assert_eq!(
+        candidates(&same(vec![table("v")]), "app.v"),
+        ["other.v", "public.v"]
+    );
+}
+
+/// 가져온 쿼리는 설정한 스키마에서 이름을 찾는다. 다른 스키마의 같은 이름은 후보가 아니다.
+#[test]
+fn an_imported_query_resolves_in_its_configured_schema() {
+    let run = |sql: &str, app: bool| {
+        let objects = || vec![table("items"), sequence("items_seq")];
+        let routines = || {
+            vec![
+                signed("calc", Some("integer")),
+                signed("lower", Some("integer")),
+            ]
+        };
+        let mut query = function("q", sql);
+        query["kind"] = json!("query");
+        let mut owned = vec![query];
+        if app {
+            owned.extend(routines());
+        }
+        let mut fixture = Fixture::new("postgres")
+            .schema("app", if app { objects() } else { vec![] }, owned)
+            .schema("public", objects(), routines());
+        fixture.document["version"] = json!(2);
+        fixture.document.as_object_mut().unwrap().remove("reader");
+        fixture.document["producer"] = json!({"name": "soundness-test", "version": "1"});
+        fixture.document["required_features"] = json!(["external-queries-v1"]);
+        fixture.graph()
+    };
+    for (sql, target) in [
+        ("SELECT id FROM items", "Reads app.items"),
+        (
+            "SELECT nextval('items_seq'::regclass)",
+            "UsesSequence app.items_seq",
+        ),
+        ("SELECT calc(1)", "Calls app.calc(integer)"),
+        ("DELETE FROM items", "Writes app.items"),
+    ] {
+        let graph = run(sql, true);
+        assert_eq!(edges(&graph, "app.q"), [target], "{sql}");
+        assert_eq!(state(&graph, "app.q"), AnalysisState::Complete, "{sql}");
+        let graph = run(sql, false);
+        assert!(edges(&graph, "app.q").is_empty(), "{sql}");
+        assert!(candidates(&graph, "app.q").is_empty(), "{sql}");
+        assert_eq!(state(&graph, "app.q"), AnalysisState::Partial, "{sql}");
+    }
+    for sql in ["SELECT lower(1)", "UPDATE items SET id = lower(1)"] {
+        assert_eq!(
+            candidates(&run(sql, true), "app.q"),
+            ["app.lower(integer)"],
+            "{sql}"
+        );
+    }
+}
+
+/// `IN` 뒤와 다른 키워드 뒤의 주석은 질의를 가리지 않는다.
+#[test]
+fn a_comment_before_a_loop_source_does_not_hide_it() {
+    for source in [
+        "/* c */ EXECUTE 'SELECT id FROM s.orders'",
+        "-- c\n EXECUTE 'SELECT id FROM s.orders'",
+        "/* c */ EXECUTE ('SELECT id FROM s.orders')",
+        "EXECUTE /* c */ ('SELECT id ' || 'FROM s.orders')",
+        "/* c */ (SELECT id FROM s.orders)",
+        "(/* c */ SELECT id FROM s.orders)",
+        "-- c\n SELECT id FROM s.orders",
+        "/* a */ -- b\n /* c */ WITH x AS (SELECT id FROM s.orders) SELECT id FROM x",
+    ] {
+        let graph = loop_body(&format!("FOR r IN {source} LOOP NULL; END LOOP;"));
+        assert_eq!(edges(&graph, "s.p"), ["Reads s.orders"], "{source}");
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Complete, "{source}");
+    }
+    for statement in [
+        "RETURN /* c */ QUERY /* c */ SELECT id FROM s.orders;",
+        "RETURN QUERY /* c */ EXECUTE 'SELECT id FROM s.orders';",
+        "OPEN r FOR /* c */ SELECT id FROM s.orders;",
+        "OPEN r FOR -- c\n EXECUTE 'SELECT id FROM s.orders';",
+        "FOREACH i IN /* c */ ARRAY (SELECT array_agg(id) FROM s.orders) LOOP NULL; END LOOP;",
+        "LOOP DELETE FROM s.orders; END /* c */ LOOP;",
+    ] {
+        let graph = loop_body(statement);
+        let kind = if statement.contains("DELETE") {
+            "Writes"
+        } else {
+            "Reads"
+        };
+        assert_eq!(
+            edges(&graph, "s.p"),
+            [format!("{kind} s.orders")],
+            "{statement}"
+        );
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Complete, "{statement}");
+    }
+    let unread = loop_body("FOR r IN /* c */ + 1 LOOP NULL; END LOOP;");
+    assert_eq!(state(&unread, "s.p"), AnalysisState::Partial);
+}
+
+/// `()`로 적은 시그니처도 인자가 없다는 뜻이다.
+#[test]
+fn a_parenthesized_empty_signature_takes_no_arguments() {
+    for signature in ["", " ", "()", "( )", " ( ) "] {
+        let run = |call: &str| {
+            calls_through(
+                "a, pg_catalog",
+                &format!("PERFORM {call}"),
+                &[("a", signed("calc_total", Some(signature)))],
+            )
+        };
+        let graph = run("a.calc_total()");
+        assert_eq!(
+            edges(&graph, "s.p"),
+            ["Calls a.calc_total"],
+            "{signature:?}"
+        );
+        for call in ["a.calc_total(1)", "calc_total(1)"] {
+            let graph = run(call);
+            assert!(edges(&graph, "s.p").is_empty(), "{signature:?} {call}");
+            assert!(candidates(&graph, "s.p").is_empty(), "{signature:?} {call}");
+            assert_eq!(state(&graph, "s.p"), AnalysisState::Partial);
+        }
+    }
+}
+
+/// 시스템 스키마로 한정해도 내장 함수가 받지 못하는 호출은 해석하지 못한 것이다.
+#[test]
+fn a_qualified_builtin_call_is_checked_by_arity() {
+    let run = |call: &str| {
+        let body = format!("BEGIN PERFORM {call}; END");
+        Fixture::new("postgres")
+            .schema(
+                "s",
+                vec![view("v", &format!("SELECT {call} AS id"))],
+                vec![
+                    signed("lower", Some("integer, integer")),
+                    procedure("p", "plpgsql", &body),
+                ],
+            )
+            .graph()
+    };
+    for (call, expected) in [
+        ("pg_catalog.lower('x')", AnalysisState::Complete),
+        ("pg_catalog.concat('x', 1, 2)", AnalysisState::Complete),
+        ("pg_catalog.lower(1, 2)", AnalysisState::Partial),
+        ("information_schema.lower('x')", AnalysisState::Partial),
+    ] {
+        let graph = run(call);
+        for owner in ["s.p", "s.v"] {
+            assert!(edges(&graph, owner).is_empty(), "{owner} {call}");
+            assert!(candidates(&graph, owner).is_empty(), "{owner} {call}");
+            assert_eq!(state(&graph, owner), expected, "{owner} {call}");
+        }
+    }
+}
+
+/// 몸체가 경로를 바꾼 뒤에도 인자 수가 맞지 않는 함수와 종류가 다른 정점은 후보가 아니다.
+#[test]
+fn names_after_a_path_change_are_narrowed_by_use() {
+    let run = |statement: &str| {
+        let body = format!("BEGIN SET search_path = app; {statement}; END");
+        Fixture::new("postgres")
+            .schema("s", vec![], vec![procedure("p", "plpgsql", &body)])
+            .schema(
+                "app",
+                vec![table("calc_total")],
+                vec![signed("calc_total", Some(""))],
+            )
+            .schema(
+                "public",
+                vec![],
+                vec![
+                    signed("calc_total", Some("integer")),
+                    signed("calc_total", Some("integer, integer")),
+                    signed("calc_total", Some("integer, integer, integer")),
+                ],
+            )
+            .graph()
+    };
+    for (statement, expected) in [
+        (
+            "PERFORM calc_total(1, 2)",
+            [
+                "public.calc_total(integer, integer)",
+                "public.calc_total(integer, integer, integer)",
+            ]
+            .as_slice(),
+        ),
+        ("DELETE FROM calc_total", ["app.calc_total"].as_slice()),
+        ("PERFORM calc_total(1, 2, 3, 4)", [].as_slice()),
+    ] {
+        let graph = run(statement);
+        assert!(edges(&graph, "s.p").is_empty(), "{statement}");
+        assert_eq!(candidates(&graph, "s.p"), expected, "{statement}");
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Partial, "{statement}");
+    }
+}

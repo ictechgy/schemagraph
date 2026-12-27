@@ -1243,6 +1243,118 @@ mod tests {
         assert!(!crate::scope::cache_context(&doc, &graph, &owner, body).trusted);
     }
 
+    /// 이름에 든 구분자가 필드 경계와 섞이면 다른 문서의 결과를 재사용한다. 저장한 결과로 읽은 그래프는 새로 읽은
+    /// 그래프와 같아야 한다.
+    #[test]
+    fn names_with_separators_never_reuse_another_documents_result() {
+        let column = |name: &str, data_type: &str| serde_json::json!({"name":name,"data_type":data_type,"nullable":true,"ordinal":1,"pk_position":0});
+        let object = |name: &str, columns: Vec<serde_json::Value>| serde_json::json!({"name":name,"kind":"table","columns":columns,"constraints":[],"indexes":[],"triggers":[]});
+        let routine = |name: &str, signature: Option<&str>, member: Option<&str>| serde_json::json!({"name":name,"kind":"function","language":"sql","body":"SELECT 1","signature":signature,"member_of":member});
+        let document = |dialect: &str, body: &str, others: serde_json::Value| -> CatalogDocument {
+            let mut schemas = vec![serde_json::json!({"name":"app","objects":[],"routines":[
+                {"name":"p","kind":"function","language":"sql","body":body}]})];
+            schemas.extend(others.as_array().unwrap().iter().cloned());
+            serde_json::from_value(serde_json::json!({
+                "version":1,"dialect":dialect,"reader":"test","limitations":[],"schemas":schemas
+            }))
+            .unwrap()
+        };
+        let schema = |name: &str,
+                      objects: Vec<serde_json::Value>,
+                      routines: Vec<serde_json::Value>| serde_json::json!({"name":name,"objects":objects,"routines":routines});
+        let pairs = [
+            // 스키마와 이름의 경계.
+            (
+                "SELECT lower(1)",
+                serde_json::json!([
+                    schema(
+                        "public",
+                        vec![],
+                        vec![routine("x.lower", Some("integer"), None)]
+                    ),
+                    schema("public.x", vec![], vec![])
+                ]),
+                serde_json::json!([
+                    schema("public", vec![], vec![]),
+                    schema(
+                        "public.x",
+                        vec![],
+                        vec![routine("lower", Some("integer"), None)]
+                    )
+                ]),
+            ),
+            // 인자가 없다는 사실과 시그니처를 모르는 것.
+            (
+                "SELECT calc(1)",
+                serde_json::json!([schema(
+                    "public",
+                    vec![],
+                    vec![routine("calc", Some(""), None)]
+                )]),
+                serde_json::json!([schema("public", vec![], vec![routine("calc", None, None)])]),
+            ),
+            // 컬럼 이름과 타입의 경계.
+            (
+                "SELECT \"a:b\" FROM items",
+                serde_json::json!([schema(
+                    "public",
+                    vec![object("items", vec![column("a:b", "c")])],
+                    vec![]
+                )]),
+                serde_json::json!([schema(
+                    "public",
+                    vec![object("items", vec![column("a", "b:c")])],
+                    vec![]
+                )]),
+            ),
+            // 관계의 스키마와 이름의 경계.
+            (
+                "SELECT id FROM items",
+                serde_json::json!([
+                    schema(
+                        "x",
+                        vec![object("items", vec![column("id", "integer")])],
+                        vec![]
+                    ),
+                    schema("x.items", vec![], vec![])
+                ]),
+                serde_json::json!([
+                    schema("x", vec![], vec![]),
+                    schema(
+                        "x.items",
+                        vec![object("items", vec![column("id", "integer")])],
+                        vec![]
+                    )
+                ]),
+            ),
+        ];
+        let owner = VertexId::routine("app", None, "p", None);
+        for (body, left, right) in pairs {
+            let documents = [left, right].map(|others| document("postgres", body, others));
+            let [first, second] = [0, 1].map(|at| {
+                let graph = schemagraph_source::graph::document_to_graph(&documents[at]);
+                crate::scope::cache_context(&documents[at], &graph, &owner, body)
+            });
+            assert!(first.trusted && second.trusted, "{body}");
+            assert_ne!(first.fingerprint, second.fingerprint, "{body}");
+            let mut cache = ScopedMemoryCache::default();
+            let mut results = Vec::new();
+            for doc in [&documents[0], &documents[1], &documents[0]] {
+                let mut cold = schemagraph_source::graph::document_to_graph(doc);
+                let cold_result = crate::enrich_from_document(&mut cold, doc);
+                let mut warm = schemagraph_source::graph::document_to_graph(doc);
+                let warm_result = crate::enrich_with_cache(&mut warm, doc, Some(&mut cache));
+                assert_eq!(warm_result, cold_result, "{body}");
+                assert_eq!(warm.edges(), cold.edges(), "{body}");
+                assert_eq!(warm.analysis(), cold.analysis(), "{body}");
+                assert_eq!(warm.origins(), cold.origins(), "{body}");
+                results.push(format!("{:?}{:?}", cold.edges(), cold.analysis()));
+            }
+            // 두 문서의 답이 달라야 재사용이 드러난다.
+            assert_ne!(results[0], results[1], "{body}");
+        }
+    }
+
     #[test]
     fn scoped_context_tracks_cross_schema_routine_overloads() {
         let mut doc: CatalogDocument = serde_json::from_value(serde_json::json!({

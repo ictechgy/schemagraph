@@ -121,6 +121,8 @@ pub fn enrich_with_cache(
                     ) {
                         let note_start = notes.len();
                         let enriched_start = enriched;
+                        // 수집한 정의에는 뷰를 만든 세션의 경로가 없다.
+                        let search_path = SearchPath::undeclared(doc, &schema.name);
                         notes.extend(scope::enrich_view(
                             g,
                             &catalog_index,
@@ -128,6 +130,7 @@ pub fn enrich_with_cache(
                             obj,
                             &owner,
                             dialect.as_ref(),
+                            search_path.as_ref(),
                         ));
                         enriched += usize::from(obj.body.is_some());
                         cache::save(
@@ -348,6 +351,8 @@ pub fn enrich_with_cache(
                     &object,
                     &owner,
                     dialect.as_ref(),
+                    // 쿼리 파일의 스키마는 설정이 정했다.
+                    None,
                 ));
                 enriched += 1;
                 cache::save(
@@ -939,6 +944,15 @@ fn relation_name_key(name: &ObjectName) -> String {
         .join(".")
 }
 
+/// 몸체가 `search_path`를 바꾼 뒤의 한 부분 이름을 쓴 방식. 가리킬 수 있는 정점을 이것으로 좁힌다.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum NameUse {
+    /// 테이블·뷰·시퀀스 이름.
+    Object,
+    /// routine 호출. 인자를 모르면 None이다.
+    Routine(Option<builtins::CallArguments>),
+}
+
 /// trigger 본문 파싱 결과.
 struct ParsedTrigger {
     /// INSERT/UPDATE/DELETE의 쓰기 대상 (스키마?, 테이블).
@@ -975,7 +989,7 @@ struct ParsedTrigger {
     /// 몸체가 `search_path`를 바꿨는가. 그 뒤의 한 부분 이름은 어느 스키마인지 모른다.
     path_changed: bool,
     /// `search_path`를 바꾼 뒤에 나온 한 부분 관계·routine·시퀀스 이름.
-    unsettled_names: BTreeSet<String>,
+    unsettled_names: BTreeMap<String, BTreeSet<NameUse>>,
     /// 이름이 확정된 시퀀스 사용 (스키마?, 이름).
     sequences: Vec<(Option<String>, String)>,
     /// 앞 스키마의 사용자 타입이 내장 타입 이름을 가릴 때만 시퀀스 사용일 수 있는 이름(`setval('q', x::text)`).
@@ -1020,7 +1034,7 @@ impl ParsedTrigger {
 
     /// 관계 참조 하나를 지금까지의 문장이 정한 문맥에 맞게 모은다.
     fn record_relation(&mut self, kind: EdgeKind, target: (Option<String>, String)) {
-        if self.unsettles(&target) {
+        if self.unsettles(&target, || NameUse::Object) {
             return;
         }
         if self.local_relations.contains(&target) {
@@ -1046,7 +1060,8 @@ impl ParsedTrigger {
         target: (Option<String>, String),
         arguments: Option<builtins::CallArguments>,
     ) {
-        if !target.1.is_empty() && !self.unsettles(&target) {
+        let used = || NameUse::Routine(arguments.clone());
+        if !target.1.is_empty() && !self.unsettles(&target, used) {
             let (schema, name) = target;
             self.calls.record(builtins::RoutineCall {
                 schema,
@@ -1070,8 +1085,10 @@ impl ParsedTrigger {
             self.record_call(target, postgres.then_some(arguments));
             return;
         }
-        if let (true, (None, name)) = (postgres, object_name_parts(name)) {
+        if postgres {
+            let (system_schema, name) = object_name_parts(name);
             let call = builtins::BuiltinCall {
+                system_schema,
                 name,
                 arguments,
                 path_changed: self.path_changed,
@@ -1085,7 +1102,8 @@ impl ParsedTrigger {
         match used {
             sequences::SequenceUse::Named(schema, name) => {
                 let target = (schema, name);
-                if !self.unsettles(&target) && !self.sequences.contains(&target) {
+                if !self.unsettles(&target, || NameUse::Object) && !self.sequences.contains(&target)
+                {
                     self.sequences.push(target);
                 }
             }
@@ -1095,10 +1113,17 @@ impl ParsedTrigger {
     }
 
     /// `search_path`를 바꾼 뒤의 한 부분 이름이면 따로 모으고 참이다.
-    fn unsettles(&mut self, target: &(Option<String>, String)) -> bool {
+    fn unsettles(
+        &mut self,
+        target: &(Option<String>, String),
+        used: impl FnOnce() -> NameUse,
+    ) -> bool {
         let unsettled = self.path_changed && target.0.is_none() && !target.1.is_empty();
         if unsettled {
-            self.unsettled_names.insert(target.1.clone());
+            self.unsettled_names
+                .entry(target.1.clone())
+                .or_default()
+                .insert(used());
         }
         unsettled
     }
@@ -1179,7 +1204,7 @@ fn parse_trigger_body(
         shadowed: Vec::new(),
         conditional_locals: false,
         path_changed: false,
-        unsettled_names: BTreeSet::new(),
+        unsettled_names: BTreeMap::new(),
         sequences: Vec::new(),
         aliased_sequences: Vec::new(),
         dynamic_sequences: 0,
@@ -1434,7 +1459,7 @@ fn empty_parsed_trigger() -> ParsedTrigger {
         shadowed: Vec::new(),
         conditional_locals: false,
         path_changed: false,
-        unsettled_names: BTreeSet::new(),
+        unsettled_names: BTreeMap::new(),
         sequences: Vec::new(),
         aliased_sequences: Vec::new(),
         dynamic_sequences: 0,
@@ -1808,6 +1833,8 @@ impl SearchPath {
                 let candidates: Vec<VertexId> = self
                     .collected()
                     .filter_map(|schema| relation_hit(g, &VertexId::object(schema, name), lookup))
+                    // 뷰는 자신을 읽을 수 없다.
+                    .filter(|candidate| candidate != owner)
                     .collect();
                 schemagraph_core::Diagnostic::new(
                     "SG_SEARCH_PATH_UNDECLARED",
@@ -1885,11 +1912,15 @@ impl SearchPath {
     /// 모으고, 앞 스키마와 인자 목록이 같은 뒤 스키마의 routine만 가린다. 인자 목록은 문서가 밝힌
     /// 시그니처 문자열로 비교해, 표기가 다르거나 어느 쪽이든 시그니처를 모르면 둘 다 후보로 남긴다
     /// (하나로 추측하지 않음). 경로에 수집한 스키마가 없으면 None이다.
+    ///
+    /// 서버는 이 호출을 받을 수 있는 함수만 놓고 가린다. 시그니처에는 기본값이 없으므로, 매개변수가 호출의 인자보다
+    /// 많은 앞 함수는 부를 수 없을 수 있어 뒤 함수를 가린다고 보지 않는다. `arguments`가 없으면 인자 없이 부른다.
     fn routine_hit(
         &self,
         g: &Graph,
         catalog: &scope::CatalogIndex<'_>,
         name: &str,
+        arguments: Option<&builtins::CallArguments>,
         lookup: Lookup<'_>,
     ) -> Option<RoutineHit> {
         let routines = &lookup.index.routines(g, lookup.ci).routines;
@@ -1902,12 +1933,19 @@ impl SearchPath {
                 .flatten()
             {
                 // 순서를 모르면 앞 스키마가 뒤 스키마를 가린다고 볼 수 없어 모두 후보다.
-                let hidden = self.declared
-                    && builtins::known_signature(g, catalog, id)
-                        .is_some_and(|signature| !signatures.insert(signature.to_owned()));
-                if !hidden {
-                    candidates.push(id.clone());
+                let signature = self
+                    .declared
+                    .then(|| builtins::known_signature(g, catalog, id))
+                    .flatten();
+                if signature.is_some_and(|signature| signatures.contains(signature)) {
+                    continue;
                 }
+                if let Some(signature) = signature {
+                    if builtins::takes_exactly(g, catalog, id, arguments) {
+                        signatures.insert(signature);
+                    }
+                }
+                candidates.push(id.clone());
             }
         }
         // 함수 해석은 경로 전체를 보므로 수집하지 않은 항목은 어디에 있든 후보를 바꿀 수 있다.
@@ -2723,7 +2761,7 @@ fn parse_procedural_body(
         shadowed: Vec::new(),
         conditional_locals: false,
         path_changed: false,
-        unsettled_names: BTreeSet::new(),
+        unsettled_names: BTreeMap::new(),
         sequences: Vec::new(),
         aliased_sequences: Vec::new(),
         dynamic_sequences: 0,
@@ -2927,12 +2965,21 @@ fn extract_procedural_statements(
     // 않되, DEFAULT/:= 안의 서브쿼리는 추출한다. T-SQL에는 선언 섹션이 없어 `DECLARE` 문장 자신의 텍스트에서만
     // 참이다 — 정의문 머리의 `AS` 뒤도, `;` 조각 경계 너머도 선언이 아니다(`has_no_declaration_section`).
     let mut in_declare = starts_in_declare;
+    // PL/pgSQL 선언부는 `DECLARE`부터 `BEGIN`까지다. 그 사이의 조각은 이름이 무엇이든 선언이다.
+    let mut declare_section = false;
     for chunk in split_top_level(body) {
         if has_no_declaration_section(state) {
             in_declare = false;
         }
         let mut rest = chunk;
+        let mut unread = usize::MAX;
         loop {
+            // 갈래마다 텍스트를 소비한다. 소비하지 못한 텍스트를 다시 읽으면 끝나지 않으므로 미추출로 세고 멈춘다.
+            if rest.len() >= unread {
+                unextracted += 1;
+                break;
+            }
+            unread = rest.len();
             // 주석이 선두를 가리면 문장 머리 판별이 깨져 조각째 버려진다 —
             // 프로브 몸체는 `--` 주석을 그대로 담고 오므로 매 반복 건너뛴다.
             rest = skip_ws_comments(rest);
@@ -2962,15 +3009,31 @@ fn extract_procedural_statements(
                 }
             }
             let (word, wlen) = head_word(rest);
+            // 선언한 이름(`print integer := f(1)`)은 아래 문장 머리와 같은 단어일 수 있어 먼저 읽는다.
+            let declares = match state.dialect {
+                constant_sql::TextDialect::Postgres => {
+                    declare_section && !opens_section(word, &["BEGIN", "DECLARE"])
+                }
+                constant_sql::TextDialect::Oracle => {
+                    in_declare && !opens_section(word, ORACLE_DECLARATION_HEADS)
+                }
+                _ => false,
+            };
+            if declares {
+                extract_decl_default(rest, &mut stmts, &mut unextracted, state);
+                break;
+            }
             match word.to_ascii_uppercase().as_str() {
                 "BEGIN" => {
                     state.observe_begin();
                     in_declare = false;
+                    declare_section = false;
                     rest = &rest[wlen..];
                 }
                 "DECLARE" | "DEFINE" | "IS" | "AS" => {
                     in_declare =
                         word.eq_ignore_ascii_case("DECLARE") || !has_no_declaration_section(state);
+                    declare_section |= word.eq_ignore_ascii_case("DECLARE");
                     rest = &rest[wlen..];
                     // T-SQL `DECLARE`는 문장 하나다. 세미콜론 없는 조각에서는 뒤 문장이 기본값으로 읽히지
                     // 않게 다음 문장 머리에서 끝내고 계속 꺼낸다(`tsql_declaration_end`).
@@ -2989,9 +3052,10 @@ fn extract_procedural_statements(
                     rest = &rest[wlen..];
                     // END IF/LOOP/CASE 또는 END <label> — 꼬리 한 단어를 소비한다. T-SQL에서는
                     // 다음 문장의 머리를 꼬리로 먹지 않는다(`end_consumes_tail`).
-                    let (_tail_word, tail_len) = head_word(rest.sql_trim_start());
-                    if tail_len > 0 && end_consumes_tail(rest.sql_trim_start(), state) {
-                        rest = &rest.sql_trim_start()[tail_len..];
+                    let tail = skip_ws_comments(rest);
+                    let (_tail_word, tail_len) = head_word(tail);
+                    if tail_len > 0 && end_consumes_tail(tail, state) {
+                        rest = &tail[tail_len..];
                     }
                 }
                 // T-SQL의 TRY/CATCH·TRAN/TRANSACTION은 BEGIN/END의 꼬리로만
@@ -3082,7 +3146,7 @@ fn extract_procedural_statements(
                     // 다음 문장이 붙으므로(`SET @n = 1 UPDATE audit …`) 그 앞에서 끝내고 계속 꺼낸다.
                     let end = tsql_statement_end(&rest[wlen..], state).map(|at| wlen + at);
                     let statement = &rest[..end.unwrap_or(rest.len())];
-                    let tail = statement[wlen..].sql_trim_start();
+                    let tail = skip_ws_comments(&statement[wlen..]);
                     if tail.starts_with('@') {
                         if let Some(eq) = find_top_level(tail, "=", false) {
                             let rhs = tail[eq + 1..].sql_trim();
@@ -3145,9 +3209,16 @@ fn extract_procedural_statements(
                     };
                     rest = &rest[end..];
                 }
-                "GOTO" | "GET" | "RAISE" | "SIGNAL" | "RESIGNAL" | "NULL" | "PRAGMA" | "CLOSE"
-                | "FETCH" | "MOVE" | "LEAVE" | "ITERATE" | "PRINT" | "THROW" | "RAISERROR"
-                | "WAITFOR" | "DEALLOCATE" | "BREAK" => {
+                head @ ("GOTO" | "GET" | "RAISE" | "SIGNAL" | "RESIGNAL" | "NULL" | "PRAGMA"
+                | "CLOSE" | "FETCH" | "MOVE" | "LEAVE" | "ITERATE" | "PRINT" | "THROW"
+                | "RAISERROR" | "WAITFOR" | "DEALLOCATE" | "BREAK")
+                    // 뒤 단어들은 T-SQL 문장이다. 다른 방언에서는 `print(x)`처럼 사용자 routine의 이름이다.
+                    if state.dialect == constant_sql::TextDialect::MsSql
+                        || !matches!(
+                            head,
+                            "PRINT" | "THROW" | "RAISERROR" | "WAITFOR" | "DEALLOCATE" | "BREAK"
+                        ) =>
+                {
                     // 세미콜론 없는 T-SQL 조각에서는 이 문장 뒤에 다음 문장이 붙어 있다
                     // (`PRINT ERROR_MESSAGE() INSERT INTO log …`). 이 문장의 절은 다음 문장 머리
                     // 앞에서 끝내고, 그 뒤를 계속 꺼낸다.
@@ -3165,7 +3236,9 @@ fn extract_procedural_statements(
                     if state.dialect == constant_sql::TextDialect::Postgres {
                         match word.to_ascii_uppercase().as_str() {
                             "RAISE" => strip_raise(clause, &mut stmts, &mut unextracted),
-                            "FETCH" | "MOVE" => strip_cursor_direction(clause, &mut stmts),
+                            "FETCH" | "MOVE" => {
+                                strip_cursor_direction(clause, &mut stmts, &mut unextracted)
+                            }
                             _ => {}
                         }
                     }
@@ -3265,6 +3338,26 @@ fn extract_procedural_statements(
         }
     }
     (stmts, unextracted)
+}
+
+/// Oracle 선언부에서 변수 선언이 아닌 조각의 머리. `PROCEDURE`·`FUNCTION`은 중첩 routine이다.
+const ORACLE_DECLARATION_HEADS: &[&str] = &[
+    "BEGIN",
+    "DECLARE",
+    "DEFINE",
+    "IS",
+    "AS",
+    "END",
+    "PROCEDURE",
+    "FUNCTION",
+    "PACKAGE",
+    "CREATE",
+    "PRAGMA",
+];
+
+/// 선언부의 조각이 변수 선언이 아니라 구역이나 routine을 여는 단어로 시작하는가.
+fn opens_section(word: &str, heads: &[&str]) -> bool {
+    heads.iter().any(|head| word.eq_ignore_ascii_case(head))
 }
 
 /// 문장 앞의 이름(`v`·`blk.v`·`v[1]`) 바로 뒤가 대입이면 대상과 우변이다.
@@ -3767,7 +3860,8 @@ fn find_top_level_word(text: &str, is_cut: impl Fn(&str, &str) -> bool) -> Optio
                 _ => {}
             }
         }
-        i += len;
+        // 빈 단어를 읽어도 한 바이트는 나아간다.
+        i += len.max(1);
     }
     None
 }
@@ -4257,9 +4351,11 @@ fn head_word(s: &str) -> (&str, usize) {
     (&s[..length], length)
 }
 
-/// 식별자 문자 — `$`는 pg 위치 매개변수·Oracle 식별자, `#`는 Oracle 식별자.
+/// ASCII 식별자 문자인가. `head_word`와 같은 방언 규칙(`Spelling::continues`)을 쓴다 — 두 판정이 어긋나면 단어로
+/// 본 글자에서 길이 0인 단어를 읽는다(PostgreSQL의 `#`은 연산자다).
 fn is_ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'#')
+    b.is_ascii_alphanumeric()
+        || b.is_ascii() && identifiers::Spelling::current().continues(char::from(b))
 }
 
 /// `식별자[.식별자]*`의 바이트 길이.
@@ -4350,7 +4446,8 @@ fn strip_for<'a>(
         *unextracted += 1;
         return "";
     };
-    let inner = after_in[..loop_pos].sql_trim();
+    // 주석이 선두를 가리면 질의·`EXECUTE`·`ARRAY`를 커서 이름으로 잘못 읽는다.
+    let inner = skip_ws_comments(&after_in[..loop_pos]).sql_trim_end();
     if starts_with_keyword(inner, "EXECUTE") {
         strip_execute(inner, "EXECUTE".len(), stmts, unextracted, state);
     } else if let Some(array) = starts_with_keyword(inner, "ARRAY")
@@ -4454,17 +4551,25 @@ fn strip_raise(clause: &str, stmts: &mut Vec<String>, unextracted: &mut usize) {
     }
 }
 
-/// PL/pgSQL `FETCH|MOVE ABSOLUTE <식> FROM c`처럼 방향에 적은 행 수의 식을 꺼낸다.
-fn strip_cursor_direction(clause: &str, stmts: &mut Vec<String>) {
+/// PL/pgSQL `FETCH|MOVE [ABSOLUTE|RELATIVE|FORWARD|BACKWARD] <식> FROM|IN c`의 행 수 식을 꺼낸다.
+///
+/// 방향 단어 없이 식만 적어도 행 수다(`MOVE (f(1)) FROM c`). `FROM`·`IN`이 없으면 커서 이름뿐이어야 하므로,
+/// 의존이 있을 수 있는 텍스트가 남으면 미추출로 센다.
+fn strip_cursor_direction(clause: &str, stmts: &mut Vec<String>, unextracted: &mut usize) {
     let Some(end) = find_top_level_word(clause, |word, _| matches!(word, "FROM" | "IN")) else {
+        let cursor = find_top_level(clause, "INTO", true).map_or(clause, |into| &clause[..into]);
+        *unextracted += usize::from(may_depend(cursor));
         return;
     };
     let direction = skip_ws_comments(&clause[..end]);
     let (word, length) = head_word(direction);
     let counted = ["ABSOLUTE", "RELATIVE", "FORWARD", "BACKWARD"];
-    if counted.iter().any(|known| word.eq_ignore_ascii_case(known)) {
-        push_expression(&direction[length..], stmts);
-    }
+    let count = if counted.iter().any(|known| word.eq_ignore_ascii_case(known)) {
+        &direction[length..]
+    } else {
+        direction
+    };
+    push_expression(count, stmts);
 }
 
 /// `CASE <피연산자> WHEN` — 피연산자의 식을 꺼내고 첫 WHEN부터 다시 처리한다.
@@ -4497,9 +4602,9 @@ fn strip_return<'a>(
     unextracted: &mut usize,
     state: &mut ExtractionState,
 ) -> &'a str {
-    let mut tail = rest[kwlen..].sql_trim_start();
+    let mut tail = skip_ws_comments(&rest[kwlen..]);
     if starts_with_keyword(tail, "QUERY") {
-        tail = tail["QUERY".len()..].sql_trim_start();
+        tail = skip_ws_comments(&tail["QUERY".len()..]);
         if starts_with_keyword(tail, "EXECUTE") {
             strip_execute(tail, "EXECUTE".len(), stmts, unextracted, state);
         } else if !tail.is_empty() {
@@ -4508,7 +4613,7 @@ fn strip_return<'a>(
         return "";
     }
     if starts_with_keyword(tail, "NEXT") {
-        tail = tail["NEXT".len()..].sql_trim_start();
+        tail = skip_ws_comments(&tail["NEXT".len()..]);
     }
     if may_depend(tail) {
         stmts.push(format!("SELECT {tail}"));
@@ -4526,7 +4631,7 @@ fn strip_open<'a>(
 ) -> &'a str {
     let tail = &rest[kwlen..];
     if let Some(p) = find_top_level(tail, "FOR", true) {
-        let inner = tail[p + "FOR".len()..].sql_trim();
+        let inner = skip_ws_comments(&tail[p + "FOR".len()..]).sql_trim_end();
         if starts_with_keyword(inner, "EXECUTE") {
             strip_execute(inner, "EXECUTE".len(), stmts, unextracted, state);
         } else if is_cursor_query(inner) {
@@ -4558,7 +4663,7 @@ fn strip_execute(
     }
     for kw in ["FUNCTION", "PROCEDURE"] {
         if starts_with_keyword(tail, kw) {
-            let name = tail[kw.len()..].sql_trim_start();
+            let name = skip_ws_comments(&tail[kw.len()..]);
             let len = dotted_name_len(name);
             if len > 0 {
                 invalidate_call_arguments(&name[len..], state);
@@ -4762,7 +4867,7 @@ fn strip_do<'a>(
 
 /// DO 뒤 인용 몸체. dollar-quote는 원문을 빌려 단계마다 남은 몸체를 복사하지 않는다.
 fn do_block_body(tail: &str) -> Option<std::borrow::Cow<'_, str>> {
-    let tail = tail.sql_trim_start();
+    let tail = skip_ws_comments(tail);
     if tail.starts_with('$') {
         undollar_quote(tail)
     } else if tail.starts_with('\'') {
@@ -4819,19 +4924,19 @@ fn tsql_routine_body_as(tail: &str) -> Option<usize> {
 /// `CREATE [OR REPLACE] PROCEDURE/FUNCTION/PACKAGE` 꼴이면 routine 헤더다 —
 /// CREATE TABLE 같은 진짜 DDL과 구분해 헤더만 건너뛰게 한다.
 fn create_is_routine_header(rest: &str) -> bool {
-    let mut tail = rest["CREATE".len()..].sql_trim_start();
+    let mut tail = skip_ws_comments(&rest["CREATE".len()..]);
     for _ in 0..6 {
         if let Some(t) = tail.strip_prefix('=') {
             // DEFINER=user 같은 절의 값 부분을 건너뛴다.
-            let t = t.sql_trim_start();
+            let t = skip_ws_comments(t);
             let (_, l) = head_word(t);
-            tail = t[l..].sql_trim_start();
+            tail = skip_ws_comments(&t[l..]);
         }
         let (w, l) = head_word(tail);
         match w.to_ascii_uppercase().as_str() {
             "OR" | "REPLACE" | "NONEDITIONABLE" | "EDITIONABLE" | "GLOBAL" | "TEMPORARY"
             | "DEFINER" | "ALGORITHM" | "SQL" | "SECURITY" | "INVOKER" => {
-                tail = tail[l..].sql_trim_start();
+                tail = skip_ws_comments(&tail[l..]);
             }
             "PROCEDURE" | "FUNCTION" | "PACKAGE" => return true,
             _ => return false,
@@ -5773,7 +5878,9 @@ fn cursor_declaration(chunk: &str) -> Option<CursorDeclaration<'_>> {
             let rest = skip_ws_comments(tail);
             if rest.sql_trim_end().is_empty() || starts_with_keyword(rest, "RETURN") {
                 CursorQuery::Absent
-            } else if find_first_top_level(rest, &[":=", "="], false).is_some() {
+            } else if find_first_top_level(rest, &[":=", "="], false).is_some()
+                || find_top_level(rest, "DEFAULT", true).is_some()
+            {
                 // `cursor text := …`은 이름이 cursor인 변수 선언이다(PL/pgSQL).
                 return None;
             } else {
@@ -5790,7 +5897,7 @@ fn cursor_declaration(chunk: &str) -> Option<CursorDeclaration<'_>> {
 /// resolve 단계에서 내장 함수·미수집으로 걸러진다.
 fn bare_call(rest: &str, stmts: &mut Vec<String>, state: &mut ExtractionState) -> bool {
     let n = dotted_name_len(rest);
-    if n > 0 && rest[n..].sql_trim_start().starts_with('(') {
+    if n > 0 && skip_ws_comments(&rest[n..]).starts_with('(') {
         invalidate_call_arguments(&rest[n..], state);
         stmts.push(format!("CALL {}", rest.sql_trim()));
         true
@@ -5849,7 +5956,7 @@ fn is_statement_head(word: &str) -> bool {
 
 /// 커서로 열 수 있는 문장인가. 행을 돌려주는 `DELETE … RETURNING`도 `FOR r IN … LOOP`로 돈다.
 fn is_cursor_query(s: &str) -> bool {
-    let (head, _) = head_word(s.sql_trim_start());
+    let (head, _) = head_word(skip_ws_comments(s));
     is_query_text(s)
         || ["INSERT", "UPDATE", "DELETE", "MERGE"]
             .iter()
@@ -5858,12 +5965,13 @@ fn is_cursor_query(s: &str) -> bool {
 
 /// 텍스트가 질의문인지 — 선언의 FOR 뒤를 걸러내는 데 쓴다.
 fn is_query_text(s: &str) -> bool {
-    let (w, _) = head_word(s.sql_trim_start());
+    let s = skip_ws_comments(s);
+    let (w, _) = head_word(s);
     w.eq_ignore_ascii_case("select")
         || w.eq_ignore_ascii_case("with")
         || w.eq_ignore_ascii_case("values")
         || w.eq_ignore_ascii_case("table")
-        || s.sql_trim_start().starts_with('(')
+        || s.starts_with('(')
 }
 
 /// 몸체 문장을 모을 때 방언과 몸체 종류에 따라 달라지는 판정이다.
@@ -6077,7 +6185,9 @@ fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: Co
         parsed.partial = true;
     }
     for write in cte_writes {
-        if !parsed.unsettles(&write.target) && !parsed.cte_writes.contains(&write) {
+        if !parsed.unsettles(&write.target, || NameUse::Object)
+            && !parsed.cte_writes.contains(&write)
+        {
             parsed.cte_writes.push(write);
         }
     }
@@ -7657,17 +7767,31 @@ fn note_unsettled_names(
     parsed: &mut ParsedTrigger,
     notes: &mut Vec<String>,
 ) {
-    for name in &parsed.unsettled_names {
+    for (name, uses) in &parsed.unsettled_names {
         let mut candidates = Vec::new();
         for schema in catalog.schema_names() {
-            let id = VertexId::object(schema, name);
-            candidates.extend(relation_hit(g, &id, catalog.lookup(false)));
-            match resolve_routine(g, schema, name, catalog.lookup(false)) {
-                RoutineHit::One(routine) => candidates.push(routine),
-                RoutineHit::Ambiguous(routines) => candidates.extend(routines),
-                RoutineHit::None => {}
+            for used in uses {
+                let NameUse::Routine(arguments) = used else {
+                    let id = VertexId::object(schema, name);
+                    candidates.extend(relation_hit(g, &id, catalog.lookup(false)));
+                    continue;
+                };
+                let mut hit = resolve_routine(g, schema, name, catalog.lookup(false));
+                if let Some(arguments) = arguments {
+                    hit = match builtins::narrow(g, catalog, hit, arguments) {
+                        builtins::Narrowed::Hit(hit) => hit,
+                        builtins::Narrowed::Rejected => RoutineHit::None,
+                    };
+                }
+                match hit {
+                    RoutineHit::One(routine) => candidates.push(routine),
+                    RoutineHit::Ambiguous(routines) => candidates.extend(routines),
+                    RoutineHit::None => {}
+                }
             }
         }
+        candidates.sort();
+        candidates.dedup();
         let message = format!(
             "{from} references {name} after the body changes search_path; its schema is unknown and no edge was recorded"
         );
@@ -7821,10 +7945,12 @@ fn apply_call_edges(
         let (target, hit) = match (ref_schema, namespace.search_path) {
             // 선언된 search_path는 경로의 모든 수집 스키마에서 후보를 모은다. 수집한 스키마가
             // 없으면 SearchPath::notes가 한 번에 알린다.
-            (None, Some(path)) => match path.routine_hit(g, catalog, name, lookup) {
-                Some(hit) => (path.routine_label(name), hit),
-                None => continue,
-            },
+            (None, Some(path)) => {
+                match path.routine_hit(g, catalog, name, call.arguments.as_ref(), lookup) {
+                    Some(hit) => (path.routine_label(name), hit),
+                    None => continue,
+                }
+            }
             _ => {
                 let target_schema = ref_schema.clone().unwrap_or_else(|| schema.to_owned());
                 let hit = match resolve_routine(g, &target_schema, name, lookup) {

@@ -25,9 +25,11 @@ pub(crate) struct RoutineCall {
     pub(crate) arguments: Option<CallArguments>,
 }
 
-/// 내장 함수와 이름이 같은 한 부분 호출.
+/// 내장 함수와 이름이 같은 호출.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct BuiltinCall {
+    /// 적은 시스템 스키마(`pg_catalog.lower(x)`). 한 부분 이름이면 None이다.
+    pub(crate) system_schema: Option<String>,
     pub(crate) name: String,
     pub(crate) arguments: CallArguments,
     /// 몸체가 `search_path`를 바꾼 뒤의 호출인가. 선언한 경로로 찾을 수 없다.
@@ -77,7 +79,7 @@ pub(crate) fn argument_count(arguments: &FunctionArguments) -> usize {
 }
 
 /// 타입 이름으로 내장 타입임을 아는 인자의 타입.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct ArgumentType {
     name: &'static str,
     /// `regclass`처럼 `search_path`로 찾는 이름인가. 앞 스키마에 같은 이름의 사용자 타입이나 도메인이 있으면
@@ -89,7 +91,7 @@ struct ArgumentType {
 ///
 /// 타입으로 대상을 고르는 이름은 시퀀스 함수뿐이라 그 호출만 인자마다 타입을 담는다. 다른 호출은 인자 수만 담아
 /// `concat`에 인자를 수만 개 적은 몸체도 메모리를 인자 수만큼 쓰지 않는다.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct CallArguments {
     pub(crate) count: usize,
     /// 식만 보고 아는 인자 타입. 모르는 인자는 None이다.
@@ -398,6 +400,21 @@ fn fit(
     }
 }
 
+/// 기본값이 있다고 가정하지 않고도 이 routine이 호출을 받는가. `arguments`가 없으면 인자 없는 호출이다.
+pub(crate) fn takes_exactly(
+    graph: &Graph,
+    catalog: &scope::CatalogIndex<'_>,
+    id: &VertexId,
+    arguments: Option<&CallArguments>,
+) -> bool {
+    const NO_ARGUMENTS: CallArguments = CallArguments {
+        count: 0,
+        types: Vec::new(),
+        variadic: false,
+    };
+    fit(graph, catalog, id, arguments.unwrap_or(&NO_ARGUMENTS)) == Fit::Exact
+}
+
 /// 매개변수 하나가 이 타입의 인자를 받을 수 없다고 증명되는가.
 ///
 /// `regclass`는 `oid`로만 암시 변환된다. 그 밖의 내장 타입은 받지 못하지만 도메인·사용자 타입·다형 타입은 받을 수
@@ -529,6 +546,22 @@ pub(crate) fn apply_builtin_calls(
     let mut ambiguous = false;
     for call in calls.iter() {
         let lookup = catalog.lookup(false).for_routines();
+        // 몸체가 경로를 바꿨으면 타입 이름도 어느 스키마의 것인지 모른다.
+        let shadowed = call.path_changed
+            || namespace
+                .search_path
+                .is_some_and(|path| path.shadows_types());
+        let arguments = call.arguments.clone().seen_through(shadowed);
+        // 시스템 스키마로 한정한 이름은 사용자 routine을 부를 수 없다.
+        if let Some(schema) = &call.system_schema {
+            if !system_function_takes(schema, &call.name, &arguments) {
+                out.notes.push(format!(
+                    "{from} calls {schema}.{} with {} argument(s), which the built-in function does not take; edge omitted",
+                    call.name, call.arguments.count
+                ));
+            }
+            continue;
+        }
         let hits = match namespace.search_path {
             Some(path) if !call.path_changed => {
                 // 이름이 없을 때 경로의 누락을 기록하지 않게, 닿는 스키마에 이름이 있는지 먼저 본다.
@@ -539,22 +572,22 @@ pub(crate) fn apply_builtin_calls(
                     )
                 });
                 known
-                    .then(|| path.routine_hit(graph, catalog, &call.name, lookup))
+                    .then(|| {
+                        path.routine_hit(graph, catalog, &call.name, Some(&call.arguments), lookup)
+                    })
                     .flatten()
                     .into_iter()
                     .collect()
+            }
+            // 경로가 없는 몸체는 스키마를 설정으로 받은 쿼리 파일이다. 그 스키마만 본다.
+            None if !call.path_changed => {
+                vec![resolve_routine(graph, namespace.schema, &call.name, lookup)]
             }
             _ => catalog
                 .schema_names()
                 .map(|schema| resolve_routine(graph, schema, &call.name, lookup))
                 .collect::<Vec<_>>(),
         };
-        // 몸체가 경로를 바꿨으면 타입 이름도 어느 스키마의 것인지 모른다.
-        let shadowed = call.path_changed
-            || namespace
-                .search_path
-                .is_some_and(|path| path.shadows_types());
-        let arguments = call.arguments.clone().seen_through(shadowed);
         let (candidates, builtin) = match choose(graph, catalog, &call.name, &arguments, hits) {
             Choice::Builtin => continue,
             Choice::User(RoutineHit::None) => {
@@ -591,6 +624,12 @@ pub(crate) fn apply_builtin_calls(
         out.notes.push(message);
     }
     ambiguous
+}
+
+/// PostgreSQL의 시스템 스키마로 한정한 호출을 그 스키마의 내장 함수가 받을 수 있는가. 내장 함수는 `pg_catalog`에만
+/// 있고 `information_schema`에는 없다.
+pub(crate) fn system_function_takes(schema: &str, name: &str, arguments: &CallArguments) -> bool {
+    schema == "pg_catalog" && postgres_builtin_takes(name, arguments)
 }
 
 /// PostgreSQL 내장 함수가 이 호출을 받을 수 있는가.
@@ -1192,6 +1231,7 @@ mod tests {
         assert!(calls.is_empty());
         for (name, path_changed) in [("b", false), ("a", false), ("b", false), ("b", true)] {
             calls.record(BuiltinCall {
+                system_schema: None,
                 name: name.into(),
                 arguments: CallArguments {
                     count: 1,
