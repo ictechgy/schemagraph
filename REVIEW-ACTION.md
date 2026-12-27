@@ -45,9 +45,12 @@ A baseline applies only to the same change, structure, and collection identity.
 It is not an inventory snapshot. Usage-counter changes do not create new
 fingerprints. A fingerprint also covers the raw definition text before and after
 the change, so editing a definition again asks for a new review even when its
-parsed structure is the same. Regenerate baselines and waivers made before
-fingerprint version 2; they no longer match. Baseline generation rejects incomplete, incomparable, or truncated
-reviews. Existing findings remain visible and carry `baselineState: existing`.
+parsed structure is the same. It names the owning object by schema, name and kind
+before and after the change, plus the signature and language of a routine, so an
+approval for a function never covers a procedure with the same name and body. The
+current fingerprint version is 4 (SARIF key `schemagraph/v4`). Regenerate baselines
+and waivers made with versions 1, 2 or 3; they no longer match. Baseline generation
+rejects incomplete, incomparable, or truncated reviews. Existing findings remain visible and carry `baselineState: existing`.
 
 For a temporary exception, copy the finding's full SHA-256 fingerprint into the
 policy and provide an explicit evaluation date:

@@ -9,11 +9,13 @@
   - `nextval('…')`, `seq.NEXTVAL`/`CURRVAL` and `NEXT VALUE FOR seq` record `uses-sequence` edges in bodies and column defaults. Ambiguous overloads in a default keep their candidates in the limitation. A quoted `"nextval"`, or an alias whose relation has a column of that name, is a column read.
   - Output targets qualified by a block label or routine name (`INTO blk.v`), and every variable of a multi-variable T-SQL `DECLARE`, are tracked like unqualified ones.
   - A PostgreSQL call that shares a built-in function's name is matched by argument count to the user functions the `search_path` reaches. When the built-in could also accept it, the call is `partial` with candidates. Views, column defaults, quoted lowercase names and `nextval`/`currval`/`setval` follow the same rule.
-  - PL/pgSQL and PL/SQL variables keep quoted spelling (`sql_cmd` and `"SQL_CMD"` are different variables), and an output passed by name (`arg => v`) clears the value of `v`.
+  - PL/pgSQL and PL/SQL variables keep quoted spelling (`sql_cmd` and `"SQL_CMD"` are different variables), and an output passed by name (`arg => v`) clears the value of `v`. Parentheses around an output argument and PostgreSQL `U&"…"` names are read; an argument that is neither a readable name nor a literal clears every tracked value.
 - **Edges removed (narrowing).** A PostgreSQL routine without a declared `search_path` links an unqualified name only when exactly one collected schema has it. With several, no edge is created and the body is `partial` with the candidates listed. Before, the routine's own schema was assumed.
 - Foreign keys match relation and column names with the case rule the document proves (SQLite ASCII, `lower_case_table_names`, a `_CI` collation) when a single candidate exists. An implicit composite foreign key (`FOREIGN KEY(x, y) REFERENCES p`) pairs with the parent key in key order. When the column counts differ, column edges are withheld and reported.
 - A sequence or type with the same name as a table gets its own vertex (`s.t@sequence`, `s.t@type`) instead of disappearing. A column whose `data_type` names a collected type records a `uses-type` edge.
-- `review` fingerprints cover the raw definition text before and after the change, so an approval no longer covers a later edit that leaves the parsed structure unchanged. **Baselines and waivers made with an older version no longer match; regenerate them.** They also use the routine that owns the vertex id when a MySQL function and procedure share a name, and record which snapshot the id belongs to. The SARIF key is now `schemagraph/v3`.
+- `review` fingerprints cover the raw definition text before and after the change, so an approval no longer covers a later edit that leaves the parsed structure unchanged. **Baselines and waivers made with an older version no longer match; regenerate them.** They also use the routine that owns the vertex id when a MySQL function and procedure share a name, record which snapshot the id belongs to, and always include the schema, name and kind of the owning object and the signature and language of a routine. An approval for a function or type therefore never covers a procedure or table with the same name. The SARIF key is now `schemagraph/v4`.
+- The JDBC probe reads SQLite foreign-key declarations as whole tokens, so declaration text inside a string, comment or quoted name is ignored.
+- `diff` and `review` treat an empty routine signature like an omitted one. A new catalog dependency that omits the signature is resolved in the snapshot that contains it, then traced from the same overload in the older snapshot.
 - `scan --source-id` on a document without a context records `catalog_complete: false`, because a label does not prove that collection was complete.
 - `--format language-traversal` lists a repeated subject once (with a `duplicate-root:` limitation), orders ties by UTF-16 code units, and reports `depth-limit` when `--depth` cuts a path. It keeps the consumer's bounds: depth 128, 10,000 roots, 100,000 reached vertices. `facts` fails instead of writing more than 100,000 facts.
 - MySQL and MariaDB functions and procedures with the same name keep their own parameters in all three collectors. A MariaDB `UNIQUE` and `FOREIGN KEY` with the same name stay two constraints. The Go probe marks the catalog incomplete when routine parameters cannot be read.
@@ -105,10 +107,11 @@
 
 ## Breaking
 
-- `review` baselines and waivers from earlier versions must be regenerated (fingerprint version 2, see above).
+- `review` baselines and waivers from earlier versions must be regenerated, including those made with fingerprint versions 2 and 3 (now version 4, SARIF key `schemagraph/v4`, see above).
 - Routine vertex ids change in JDBC snapshots of MySQL and MariaDB, and a PostgreSQL edge that relied on an undeclared `search_path` disappears when several collected schemas have the name. Compare snapshots made with the same version.
 - Go and JDBC probe limitation and error text is now English (see above), and the Go probe's SQLite per-object limitations start with `schema.object:`. Message conditions are unchanged.
 - `schemagraph_source::document::CollectionContext` has two new public fields, `lower_case_table_names` and `collation`. Library code that builds it with a struct literal must set them (`None` keeps the previous meaning), so the next crate release must be a minor version. The document JSON is unchanged when they are absent.
+- `schemagraph_analysis::review::Change` has a new public field, `snapshot`, that names the graph holding its `id`.
 
 # schemagraph 0.9.0 - 2026-11-03
 
