@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use schemagraph_core::{
-    AnalysisState, Diagnostic, Edge, EdgeKind, Evidence, EvidenceLayer, Graph, ObjectAnalysis,
-    VertexId, VertexKind,
+    AnalysisState, Diagnostic, Edge, EdgeKind, Evidence, Graph, ObjectAnalysis, VertexId,
+    VertexKind, DEFAULT_PARTIAL_CODE,
 };
 use schemagraph_source::document::CatalogDocument;
 use sqlparser::ast::{
@@ -14,14 +14,14 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::{Dialect, MySqlDialect};
 
-use super::identifiers::{split_name, Folding};
+use super::identifiers::{split_name, Folding, SqlTrim};
 use super::sequences::{
     is_rewritten, literal_argument, mentions_sequence, sequence_use, SequenceUse,
 };
 use super::{
     builtins::{
         builtin_spelling, choose, is_builtin_function, is_builtin_name, is_builtin_schema, narrow,
-        regclass_literal, Choice,
+        regclass_literal, Choice, Narrowed,
     },
     call_arguments, find_all_keywords, may_depend, mysql_text, parse_limits, resolve_member,
     resolve_routine, resolve_sequence, scope, skip_ws_comments, QuoteScanner, RoutineHit,
@@ -300,10 +300,10 @@ impl DefaultReader<'_, '_> {
     /// `'s.q'::regclass`가 시퀀스를 가리키면 잇는다. 테이블을 가리킬 수도 있어 찾지 못해도 알리지 않는다 — 시퀀스
     /// 함수의 인자라면 그 호출이 알린다.
     fn regclass(&mut self, literal: &str) {
-        let Some((parts, rest)) = split_name(literal.trim(), self.folding()) else {
+        let Some((parts, rest)) = split_name(literal.sql_trim(), self.folding()) else {
             return;
         };
-        if !rest.trim().is_empty() {
+        if !rest.sql_trim().is_empty() {
             return;
         }
         if self.linked_literals.iter().any(|known| known == literal) {
@@ -424,8 +424,15 @@ impl DefaultReader<'_, '_> {
         let arguments = call_arguments(function);
         let hit = self.functions(written_schema.as_deref(), &name);
         // 인자 수가 맞지 않는 오버로드는 부를 수 없다. 모두 후보로 남기면 하나뿐인 대상도 모호해진다.
+        let mut rejected = false;
         let mut hit = if self.postgres() {
-            narrow(self.graph, self.catalog, hit, &arguments)
+            match narrow(self.graph, self.catalog, hit, &arguments) {
+                Narrowed::Hit(hit) => hit,
+                Narrowed::Rejected => {
+                    rejected = true;
+                    RoutineHit::None
+                }
+            }
         } else {
             hit
         };
@@ -456,13 +463,13 @@ impl DefaultReader<'_, '_> {
             {
                 self.link(target, EdgeKind::DependsOn, "depends on");
             }
-            // 하나뿐인 함수인데 그 인자 수를 받지 못한다. 실제로 부르는 함수가 문서에 없다.
-            RoutineHit::Ambiguous(candidates) if candidates.len() == 1 => {
+            // 이름은 있지만 이 인자 수를 받는 함수가 없다. 실제로 부르는 함수가 문서에 없으므로 후보도 없다.
+            RoutineHit::None if rejected => {
                 let message = format!(
-                    "column {owner} DEFAULT: the only collected function {name} does not take {} argument(s); dependency unresolved",
+                    "column {owner} DEFAULT: no collected function {name} takes {} argument(s); dependency unresolved",
                     arguments.count
                 );
-                self.gap(message, candidates);
+                self.gap(message, Vec::new());
             }
             RoutineHit::Ambiguous(candidates) => {
                 let written =
@@ -509,7 +516,7 @@ impl DefaultReader<'_, '_> {
     /// 확정하지 못한 참조 하나를 한계와 컬럼의 분석에 함께 남긴다.
     fn gap(&mut self, message: String, candidates: Vec<VertexId>) {
         // 문구에는 후보 수만 있으므로, 같은 이름의 다른 호출은 후보까지 비교해야 구분된다.
-        let gap = Diagnostic::new("SG_DEFAULT_PARTIAL", message, None).with_candidates(candidates);
+        let gap = Diagnostic::new(DEFAULT_PARTIAL_CODE, message, None).with_candidates(candidates);
         if self.gaps.contains(&gap) {
             return;
         }
@@ -523,10 +530,7 @@ impl DefaultReader<'_, '_> {
         self.graph.add_edge(Edge {
             from: self.owner.clone(),
             kind,
-            evidence: vec![Evidence {
-                layer: EvidenceLayer::BodyParse,
-                detail: format!("column {} DEFAULT {verb} {target}", self.owner),
-            }],
+            evidence: vec![Evidence::column_default(&self.owner, verb, &target)],
             to: target,
         });
     }

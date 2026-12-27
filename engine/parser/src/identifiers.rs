@@ -98,8 +98,40 @@ impl Spelling {
             '#' => !self.postgres,
             _ if character.is_ascii() => character.is_ascii_alphanumeric(),
             // 다른 방언에서는 전각 공백처럼 ASCII 밖의 공백이 이름을 끝낸다.
-            _ => self.postgres || !character.is_whitespace(),
+            _ => !self.is_space(character),
         }
+    }
+
+    /// 토큰을 가르는 공백인가. PostgreSQL의 공백은 ASCII뿐이라 U+00A0은 앞뒤 어디에 있어도 이름의 글자다.
+    fn is_space(self, character: char) -> bool {
+        character.is_whitespace() && (character.is_ascii() || !self.postgres)
+    }
+}
+
+/// 지금 읽는 문서의 공백만 잘라 내는 `str::trim`.
+///
+/// Rust의 `trim`은 유니코드 공백을 모두 잘라, PostgreSQL에서 이름의 일부인 U+00A0을 지운다. 그러면 `"alt\u{a0}"`과
+/// `alt\u{a0}`이 다른 변수가 된다. 원문 SQL의 앞뒤 공백은 이 함수들로만 자른다.
+pub(crate) trait SqlTrim {
+    fn sql_trim(&self) -> &str;
+    fn sql_trim_start(&self) -> &str;
+    fn sql_trim_end(&self) -> &str;
+}
+
+impl SqlTrim for str {
+    fn sql_trim(&self) -> &str {
+        let spelling = Spelling::current();
+        self.trim_matches(|character| spelling.is_space(character))
+    }
+
+    fn sql_trim_start(&self) -> &str {
+        let spelling = Spelling::current();
+        self.trim_start_matches(|character| spelling.is_space(character))
+    }
+
+    fn sql_trim_end(&self) -> &str {
+        let spelling = Spelling::current();
+        self.trim_end_matches(|character| spelling.is_space(character))
     }
 }
 
@@ -144,8 +176,8 @@ pub(crate) fn split_name(text: &str, folding: Folding) -> Option<(Vec<String>, &
     loop {
         let (part, after) = name_part(rest, folding)?;
         parts.push(part);
-        match after.trim_start().strip_prefix('.') {
-            Some(next) => rest = next.trim_start(),
+        match after.sql_trim_start().strip_prefix('.') {
+            Some(next) => rest = next.sql_trim_start(),
             None => return Some((parts, after)),
         }
     }

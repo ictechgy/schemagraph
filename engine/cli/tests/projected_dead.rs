@@ -156,3 +156,42 @@ fn an_object_level_graph_keeps_what_a_view_trigger_reaches() {
         assert_eq!(names(&reports[0]), names(&reports[1]));
     }
 }
+
+/// 뷰 컬럼의 DEFAULT는 뷰를 조회하는 곳이 없어도 실행된다. 투영이 컬럼을 지워 뷰가 의존자가 되어도 함수는 쓰인다.
+#[test]
+fn an_object_level_graph_keeps_what_a_view_column_default_calls() {
+    let function = |name: &str, signature: &str, body: &str| {
+        json!({"name": name, "kind": "function", "signature": signature,
+               "language": "sql", "body": body})
+    };
+    let mut view = object("v", "view", None);
+    view["body"] = json!("SELECT 1 AS id");
+    view["columns"] = json!([{"name": "id", "data_type": "bigint", "nullable": true,
+                              "ordinal": 1, "pk_position": 0, "default": "s.calc_total(1)"}]);
+    for (overloads, live) in [
+        (
+            vec!["integer"],
+            ["s.calc_total(integer)", "s.helper"].as_slice(),
+        ),
+        (
+            vec!["integer", "bigint"],
+            ["s.calc_total(integer)", "s.calc_total(bigint)", "s.helper"].as_slice(),
+        ),
+    ] {
+        let mut routines = vec![
+            function("helper", "", "SELECT 1"),
+            function("idle", "", "SELECT 1"),
+        ];
+        let calls = |signature| function("calc_total", signature, "SELECT s.helper()");
+        routines.extend(overloads.into_iter().map(calls));
+        let reports = dead(json!([{"name": "s", "objects": [view], "routines": routines}]));
+        for report in &reports {
+            let found = names(report);
+            assert!(!live.iter().any(|name| found.contains(name)), "{report}");
+            // 뷰 자신은 원본 그래프에서도 쓰는 곳이 없다.
+            assert!(found.contains(&"s.v"), "{report}");
+            assert!(found.contains(&"s.idle"), "{report}");
+        }
+        assert_eq!(names(&reports[0]), names(&reports[1]));
+    }
+}

@@ -5,7 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use schemagraph_core::{Edge, EdgeKind, Graph, Level, Usage, Vertex, VertexId, VertexKind};
+use schemagraph_core::{
+    Edge, EdgeKind, Evidence, Graph, Level, Usage, Vertex, VertexId, VertexKind,
+    DEFAULT_PARTIAL_CODE,
+};
 
 mod retention;
 pub use retention::{RetentionPolicy, Suppression};
@@ -313,6 +316,9 @@ struct PossibleCalls<'g> {
     callees: BTreeMap<&'g VertexId, BTreeSet<&'g VertexId>>,
     /// 후보 정점 → 그것을 가리킬 수 있는 다른 호출자.
     callers: BTreeMap<&'g VertexId, BTreeSet<&'g VertexId>>,
+    /// 컬럼 DEFAULT가 부를 수 있는 정점. 객체 레벨 그래프에서는 진단의 주인이 컬럼이 아니라 객체지만, DEFAULT는 그
+    /// 객체가 후보여도 실행되므로 주인의 생존과 상관없이 살아 있다.
+    defaults: BTreeSet<&'g VertexId>,
 }
 
 impl<'g> PossibleCalls<'g> {
@@ -321,20 +327,28 @@ impl<'g> PossibleCalls<'g> {
         let mut possible = Self {
             callees: BTreeMap::new(),
             callers: BTreeMap::new(),
+            defaults: BTreeSet::new(),
         };
         for (owner, analysis) in graph.analysis() {
             let candidates = analysis
                 .diagnostics
                 .iter()
-                .flat_map(|diagnostic| &diagnostic.candidates)
-                .filter(|candidate| *candidate != owner);
-            for candidate in candidates {
+                .flat_map(|diagnostic| {
+                    let default = diagnostic.code == DEFAULT_PARTIAL_CODE;
+                    let candidates = diagnostic.candidates.iter();
+                    candidates.map(move |candidate| (candidate, default))
+                })
+                .filter(|(candidate, _)| *candidate != owner);
+            for (candidate, default) in candidates {
                 debug_assert!(
                     graph.vertex(candidate).is_some(),
                     "set_analysis keeps only candidates that are vertices: {candidate}"
                 );
                 possible.callees.entry(owner).or_default().insert(candidate);
                 possible.callers.entry(candidate).or_default().insert(owner);
+                if default {
+                    possible.defaults.insert(candidate);
+                }
             }
         }
         possible
@@ -350,6 +364,11 @@ impl<'g> PossibleCalls<'g> {
             .copied()
             .filter(|caller| !reasons.contains_key(*caller))
             .collect();
+        for target in &self.defaults {
+            if reasons.remove(*target).is_some() {
+                queue.push_back(target);
+            }
+        }
         while let Some(live) = queue.pop_front() {
             let possible = self.callees.get(live).into_iter().flatten().copied();
             for target in dependency_ends(graph.outgoing(live), |edge| &edge.to)
@@ -405,7 +424,14 @@ impl<'g> DeadPropagation<'g> {
             .vertices()
             .filter(|v| is_consumer_kind(v.kind) && !protected.contains_key(&v.id));
         for vertex in consumers {
-            match dependency_ends(graph.incoming(&vertex.id), |edge| &edge.from).len() {
+            let dependents = dependency_ends(graph.incoming(&vertex.id), |edge| &edge.from).len();
+            // 컬럼 DEFAULT는 그 객체를 쓰는 곳이 없어도 실행된다. 멤버 그래프에서는 후보가 되지 않는 컬럼이 의존자로
+            // 남지만, 객체 레벨 그래프에서는 뷰가 의존자라 뷰와 함께 사라진다. 전파로 줄지 않는 의존자 하나로 센다.
+            let default = graph
+                .incoming(&vertex.id)
+                .iter()
+                .any(|edge| edge.evidence.iter().any(Evidence::is_column_default));
+            match dependents + usize::from(default) {
                 0 => state.confirm(&vertex.id, DeadReason::NoDependents),
                 count => {
                     state.remaining.insert(&vertex.id, count);

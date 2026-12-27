@@ -13,7 +13,7 @@ use sqlparser::ast::{
 };
 
 use super::builtins::{argument_count, regclass_literal, sequence_function_takes};
-use super::identifiers::{split_name, Folding};
+use super::identifiers::{split_name, Folding, SqlTrim};
 
 /// `NEXT VALUE FOR`를 바꿔 쓰는 함수 이름. sqlparser 0.58은 그 표준 구문을 읽지 못한다.
 ///
@@ -49,7 +49,7 @@ pub(crate) fn sequence_use(
         Expr::Function(function) if is_rewritten(expr) => Some(
             literal_argument(&function.args).map_or(SequenceUse::Dynamic, |literal| {
                 named(split_name(
-                    literal.trim_start_matches(REWRITTEN).trim(),
+                    literal.trim_start_matches(REWRITTEN).sql_trim(),
                     folding,
                 ))
             }),
@@ -83,7 +83,7 @@ pub(crate) fn sequence_use(
             }
             Some(
                 literal_argument(&function.args).map_or(SequenceUse::Dynamic, |literal| {
-                    named(split_name(literal.trim(), folding))
+                    named(split_name(literal.sql_trim(), folding))
                 }),
             )
         }
@@ -359,7 +359,7 @@ pub(crate) fn is_rewritten(expr: &Expr) -> bool {
 /// 문자열 안의 이름을 (스키마?, 이름)으로 바꾼다. 이름 뒤에 다른 텍스트가 있으면 확정하지 않는다.
 fn named(split: Option<(Vec<String>, &str)>) -> SequenceUse {
     match split {
-        Some((parts, rest)) if rest.trim().is_empty() => match parts.as_slice() {
+        Some((parts, rest)) if rest.sql_trim().is_empty() => match parts.as_slice() {
             [name] => SequenceUse::Named(None, name.clone()),
             [schema, name] => SequenceUse::Named(Some(schema.clone()), name.clone()),
             _ => SequenceUse::Dynamic,

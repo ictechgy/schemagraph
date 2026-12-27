@@ -293,6 +293,9 @@ struct Binder<'a, 'd> {
     schema: &'a str,
     /// 한 부분 이름을 `schema` 대신 찾는 순서(routine 정의문의 `SET search_path`).
     search_path: Option<&'a super::SearchPath>,
+    /// 한 부분 routine 이름을 찾는 경로. 뷰는 관계를 소유 스키마에서 찾지만, 함수 이름은 뷰를 만든 세션의 경로로
+    /// 정해졌고 그 경로가 문서에 없으므로 PostgreSQL이면 모든 스키마에서 후보를 모은다.
+    routine_path: Option<&'a super::SearchPath>,
     reads: BTreeMap<VertexId, BTreeSet<(String, Option<SourceLocation>)>>,
     calls: BTreeMap<VertexId, BTreeSet<Option<SourceLocation>>>,
     /// 시퀀스를 쓰는 식. 뷰 해석이 간선으로 바꾼다.
@@ -1029,7 +1032,7 @@ impl Binder<'_, '_> {
             .last()
             .and_then(|part| part.as_ident())
             .is_some_and(|ident| ident.quote_style.is_some());
-        if let ([routine], Some(path)) = (parts.as_slice(), self.search_path) {
+        if let ([routine], Some(path)) = (parts.as_slice(), self.routine_path) {
             self.call_through_path(function, routine, path, (quoted_name, arguments), source);
             return;
         }
@@ -1093,8 +1096,14 @@ impl Binder<'_, '_> {
             super::RoutineHit::None
         };
         let postgres = folding == super::identifiers::Folding::AsciiLower;
-        if postgres && parts.len() == 1 && builtin_spelling {
+        if postgres
+            && parts.len() == 1
+            && builtin_spelling
+            && super::builtins::is_builtin_name(folding, &routine)
+        {
             self.record_choice(function, &routine, arguments, hit, source);
+        } else if postgres {
+            self.record_narrowed(function, &arguments, hit, source);
         } else {
             self.record_call(function, hit, source);
         }
@@ -1119,11 +1128,16 @@ impl Binder<'_, '_> {
         let builtin_spelling = !quoted_name || routine == routine.to_ascii_lowercase();
         let builtin_name = builtin_spelling
             && super::builtins::is_builtin_name(super::identifiers::Folding::AsciiLower, routine);
-        if !known && builtin_name {
-            return;
-        }
         let hit = if known {
-            path.routine_hit(self.graph, routine, self.catalog.lookup(false))
+            path.routine_hit(
+                self.graph,
+                self.catalog,
+                routine,
+                self.catalog.lookup(false),
+            )
+        } else if builtin_name {
+            // 이름이 문서에 없어도 내장 함수가 받지 못하는 인자 수면 대상을 모르는 호출이다.
+            Some(super::RoutineHit::None)
         } else {
             path.collected().next().map(|_| super::RoutineHit::None)
         };
@@ -1131,7 +1145,7 @@ impl Binder<'_, '_> {
             Some(hit) if builtin_name => {
                 self.record_choice(function, routine, arguments, hit, source)
             }
-            Some(hit) => self.record_call(function, hit, source),
+            Some(hit) => self.record_narrowed(function, &arguments, hit, source),
             None => self.note(
                 "SG_CALL_UNRESOLVED",
                 format!("function '{function}' is not in a collected search_path schema"),
@@ -1150,11 +1164,7 @@ impl Binder<'_, '_> {
         hit: super::RoutineHit,
         source: Option<SourceLocation>,
     ) {
-        use super::builtins::{choose, is_builtin_name, Choice};
-        if !is_builtin_name(super::identifiers::Folding::AsciiLower, routine) {
-            self.record_call(function, hit, source);
-            return;
-        }
+        use super::builtins::{choose, Choice};
         let arguments = arguments.seen_through(self.types_shadowed());
         match choose(self.graph, self.catalog, routine, &arguments, [hit]) {
             Choice::Builtin => {}
@@ -1169,6 +1179,28 @@ impl Binder<'_, '_> {
                     source,
                 )
                 .with_candidates(candidates),
+            ),
+        }
+    }
+
+    /// 이름으로 찾은 routine 가운데 호출의 인자 수를 받을 수 있는 것만 호출 근거나 후보로 남긴다.
+    fn record_narrowed(
+        &mut self,
+        function: &ObjectName,
+        arguments: &super::builtins::CallArguments,
+        hit: super::RoutineHit,
+        source: Option<SourceLocation>,
+    ) {
+        use super::builtins::{narrow, Narrowed};
+        match narrow(self.graph, self.catalog, hit, arguments) {
+            Narrowed::Hit(hit) => self.record_call(function, hit, source),
+            Narrowed::Rejected => self.note(
+                "SG_CALL_UNRESOLVED",
+                format!(
+                    "no collected overload of function '{function}' takes {} argument(s)",
+                    arguments.count
+                ),
+                source,
             ),
         }
     }
@@ -2364,6 +2396,7 @@ pub(crate) fn apply_dml_column_effects(
             graph: &*graph,
             schema,
             search_path: options.search_path,
+            routine_path: options.search_path,
             reads: BTreeMap::new(),
             calls: BTreeMap::new(),
             sequences: Vec::new(),
@@ -3180,7 +3213,10 @@ impl DmlAnalyzer<'_, '_> {
             return;
         }
         let parts = self.binder.parts(&into.name);
-        let local = into.temporary || parts.last().is_some_and(|key| key.starts_with('#'));
+        // `#`은 SQL Server에서만 임시 테이블을 뜻한다. PostgreSQL의 `"#t"`는 실제 테이블이다.
+        let mssql = matches!(self.binder.catalog.dialect, "sqlserver" | "mssql");
+        let local =
+            into.temporary || (mssql && parts.last().is_some_and(|key| key.starts_with('#')));
         if local {
             if !self.allow_local_temps {
                 self.note(
@@ -3841,11 +3877,13 @@ pub(crate) fn enrich_view(
     };
     let hash = body_hash(body);
     let parsed = super::parse_limits::parse_sql_prefix(dialect, body);
+    let routine_path = super::SearchPath::undeclared(catalog.doc, schema);
     let mut binder = Binder {
         catalog,
         graph,
         schema,
         search_path: None,
+        routine_path: routine_path.as_ref(),
         reads: BTreeMap::new(),
         calls: BTreeMap::new(),
         sequences: Vec::new(),

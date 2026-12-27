@@ -141,7 +141,9 @@ or trigger move to the analysis of the object that owns it, so `dead` on a saved
 object-level graph still sees every candidate. A view with triggers keeps one
 `fires` edge to itself in `--level object`: the trigger vertices are gone, but
 they still keep the view, and what they call, in use. `cycles` and `rules` do
-not count that edge.
+not count that edge. A function that a column default calls, or may call, stays
+in use even when the view that owns the column is a candidate, as it does in the
+full graph.
 
 These are reachability facts, not permission to delete database objects. A
 missing usage record is different from observed zero activity; neither is an

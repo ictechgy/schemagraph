@@ -11,6 +11,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::ControlFlow;
 
+use identifiers::SqlTrim;
 use schemagraph_core::{Edge, EdgeKind, Evidence, EvidenceLayer, Graph, VertexId, VertexKind};
 use schemagraph_source::document::{CatalogDocument, ObjectDoc, RoutineDoc};
 use schemagraph_source::names::NameCase;
@@ -163,7 +164,7 @@ pub fn enrich_with_cache(
                     ));
                     continue;
                 };
-                let Some(body) = trg.body.as_ref().filter(|b| !b.trim().is_empty()) else {
+                let Some(body) = trg.body.as_ref().filter(|b| !b.sql_trim().is_empty()) else {
                     unavailable += 1;
                     record_body(
                         g,
@@ -299,7 +300,7 @@ pub fn enrich_with_cache(
             let Some(body) = routine
                 .body
                 .as_ref()
-                .filter(|b| routine.kind == "query" || !b.trim().is_empty())
+                .filter(|b| routine.kind == "query" || !b.sql_trim().is_empty())
             else {
                 unavailable += 1;
                 record_body(
@@ -855,7 +856,7 @@ fn unrecognized_dialect_note(doc: &CatalogDocument) -> Option<String> {
     if recognized_dialect(&doc.dialect) {
         return None;
     }
-    let present = |text: Option<&String>| text.is_some_and(|text| !text.trim().is_empty());
+    let present = |text: Option<&String>| text.is_some_and(|text| !text.sql_trim().is_empty());
     let texts: usize = doc
         .schemas
         .iter()
@@ -950,9 +951,9 @@ struct ParsedTrigger {
     /// NEW./OLD.로 읽은 발사 테이블의 컬럼.
     fired_columns: Vec<String>,
     /// EXECUTE FUNCTION/PROCEDURE로 부르는 routine (스키마?, 이름).
-    calls: Vec<(Option<String>, String)>,
+    calls: builtins::Calls<builtins::RoutineCall>,
     /// 내장 함수와 이름이 같은 한 부분 호출. 사용자 routine인지는 카탈로그가 있는 적용 단계에서 가른다.
-    builtin_calls: builtins::BuiltinCalls,
+    builtin_calls: builtins::Calls<builtins::BuiltinCall>,
     /// database qualifier가 있어 local catalog로 귀속하지 않은 관계.
     ignored_relations: BTreeSet<String>,
     /// database.schema.table 3부분 관계. 적용 시 수집 context.database와
@@ -1039,10 +1040,19 @@ impl ParsedTrigger {
         }
     }
 
-    /// routine 호출 하나를 모은다.
-    fn record_call(&mut self, target: (Option<String>, String)) {
-        if !target.1.is_empty() && !self.unsettles(&target) && !self.calls.contains(&target) {
-            self.calls.push(target);
+    /// routine 호출 하나를 모은다. `arguments`는 호출에 적은 인자들이고, 인자 수로 오버로드를 가르지 않으면 None이다.
+    fn record_call(
+        &mut self,
+        target: (Option<String>, String),
+        arguments: Option<builtins::CallArguments>,
+    ) {
+        if !target.1.is_empty() && !self.unsettles(&target) {
+            let (schema, name) = target;
+            self.calls.record(builtins::RoutineCall {
+                schema,
+                name,
+                arguments,
+            });
         }
     }
 
@@ -1053,13 +1063,13 @@ impl ParsedTrigger {
         arguments: builtins::CallArguments,
         rules: CollectRules,
     ) {
-        if let Some(target) = user_routine_call(name, rules) {
-            self.record_call(target);
-            return;
-        }
         // 다른 방언은 한 부분 이름을 내장 함수로 먼저 해석한다. PostgreSQL만 search_path의 사용자 함수와
         // 인자까지 비교해 고른다.
         let postgres = rules.folding == identifiers::Folding::AsciiLower;
+        if let Some(target) = user_routine_call(name, rules) {
+            self.record_call(target, postgres.then_some(arguments));
+            return;
+        }
         if let (true, (None, name)) = (postgres, object_name_parts(name)) {
             let call = builtins::BuiltinCall {
                 name,
@@ -1151,14 +1161,14 @@ fn parse_trigger_body(
     let inner = extract_trigger_inner(body).unwrap_or(body);
     let locations_trusted =
         std::ptr::eq(inner.as_ptr(), body.as_ptr()) && inner.len() == body.len();
-    let statements = parse_limits::parse_sql_prefix(dialect, inner.trim());
+    let statements = parse_limits::parse_sql_prefix(dialect, inner.sql_trim());
     let mut parsed = ParsedTrigger {
         writes: Vec::new(),
         cte_writes: Vec::new(),
         reads: Vec::new(),
         fired_columns: Vec::new(),
         calls,
-        builtin_calls: builtins::BuiltinCalls::default(),
+        builtin_calls: builtins::Calls::default(),
         shadowed_sequences: Vec::new(),
         ignored_relations: BTreeSet::new(),
         qualified_reads: Vec::new(),
@@ -1322,9 +1332,11 @@ fn needs_procedural_recovery(dialect: &dyn Dialect, body: &str) -> bool {
     {
         return true;
     }
-    find_all_keywords(body, "SET")
-        .into_iter()
-        .any(|position| body[position + "SET".len()..].trim_start().starts_with('@'))
+    find_all_keywords(body, "SET").into_iter().any(|position| {
+        body[position + "SET".len()..]
+            .sql_trim_start()
+            .starts_with('@')
+    })
 }
 
 /// `CURSOR c [(p)] IS|RETURN …`(PL/SQL) 선언이 있는가. `c CURSOR FOR …`는 `DECLARE`가 먼저 알린다.
@@ -1410,8 +1422,8 @@ fn empty_parsed_trigger() -> ParsedTrigger {
         cte_writes: Vec::new(),
         reads: Vec::new(),
         fired_columns: Vec::new(),
-        calls: Vec::new(),
-        builtin_calls: builtins::BuiltinCalls::default(),
+        calls: builtins::Calls::default(),
+        builtin_calls: builtins::Calls::default(),
         shadowed_sequences: Vec::new(),
         ignored_relations: BTreeSet::new(),
         qualified_reads: Vec::new(),
@@ -1473,10 +1485,10 @@ fn strip_informix_routine_body(tail: &str) -> Option<&str> {
     if let Some(returning) = find_all_keywords(tail, "RETURNING").first().copied() {
         let after_returning = &tail[returning + "RETURNING".len()..];
         let end = find_top_level_semicolon(after_returning)?;
-        return Some(after_returning[end..].trim_start());
+        return Some(after_returning[end..].sql_trim_start());
     }
     if let Some(end) = find_parameter_list_end(tail) {
-        return Some(tail[end..].trim_start());
+        return Some(tail[end..].sql_trim_start());
     }
     [
         "DEFINE", "LET", "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "RETURN",
@@ -1484,7 +1496,7 @@ fn strip_informix_routine_body(tail: &str) -> Option<&str> {
     .iter()
     .flat_map(|keyword| find_all_keywords(tail, keyword).into_iter())
     .min()
-    .map(|position| tail[position..].trim_start())
+    .map(|position| tail[position..].sql_trim_start())
 }
 
 fn find_parameter_list_end(text: &str) -> Option<usize> {
@@ -1572,11 +1584,11 @@ fn informix_new_alias(body: &str) -> Option<String> {
     let referencing = find_all_keywords(body, "REFERENCING").first().copied()?;
     let rest = &body[referencing + "REFERENCING".len()..];
     let new_position = find_all_keywords(rest, "NEW").first().copied()?;
-    let after_new = rest[new_position + "NEW".len()..].trim_start();
+    let after_new = rest[new_position + "NEW".len()..].sql_trim_start();
     if !starts_with_keyword(after_new, "AS") {
         return None;
     }
-    let after_as = after_new["AS".len()..].trim_start();
+    let after_as = after_new["AS".len()..].sql_trim_start();
     let (alias, length) = head_word(after_as);
     (length > 0).then(|| alias.to_owned())
 }
@@ -1627,20 +1639,20 @@ fn strip_catalog_trigger_header<'a>(dialect: &str, body: &'a str) -> Option<&'a 
     let for_each_row = find_all_keywords(body, "FOR")
         .into_iter()
         .filter_map(|position| {
-            let rest = body[position + "FOR".len()..].trim_start();
+            let rest = body[position + "FOR".len()..].sql_trim_start();
             if !starts_with_keyword(rest, "EACH") {
                 return None;
             }
-            let rest = rest["EACH".len()..].trim_start();
-            starts_with_keyword(rest, "ROW").then_some(rest["ROW".len()..].trim_start())
+            let rest = rest["EACH".len()..].sql_trim_start();
+            starts_with_keyword(rest, "ROW").then_some(rest["ROW".len()..].sql_trim_start())
         })
         .next()?;
     if dialect == "db2" {
         let mut rest = for_each_row;
         if starts_with_keyword(rest, "MODE") {
-            let after_mode = rest["MODE".len()..].trim_start();
+            let after_mode = rest["MODE".len()..].sql_trim_start();
             let (_, length) = head_word(after_mode);
-            rest = after_mode[length..].trim_start();
+            rest = after_mode[length..].sql_trim_start();
         }
         return Some(rest);
     }
@@ -1648,11 +1660,11 @@ fn strip_catalog_trigger_header<'a>(dialect: &str, body: &'a str) -> Option<&'a 
 }
 
 fn strip_outer_parentheses(text: &str) -> Option<&str> {
-    let trimmed = text.trim();
+    let trimmed = text.sql_trim();
     if !trimmed.starts_with('(') {
         return None;
     }
-    let end = trimmed.trim_end_matches(';').trim_end().len();
+    let end = trimmed.trim_end_matches(';').sql_trim_end().len();
     if end == 0 || trimmed.as_bytes().get(end - 1) != Some(&b')') {
         return None;
     }
@@ -1677,7 +1689,7 @@ fn strip_outer_parentheses(text: &str) -> Option<&str> {
         }
         index += 1;
     }
-    (depth == 0).then(|| trimmed[1..end - 1].trim())
+    (depth == 0).then(|| trimmed[1..end - 1].sql_trim())
 }
 
 /// routine 몸체가 `AS` 뒤 문자열로 감싸였으면 그 안쪽을 꺼낸다(`extract_as_body`).
@@ -1709,7 +1721,7 @@ fn extract_as_body(body: &str) -> Option<std::borrow::Cow<'_, str>> {
 /// 몸체를 감싼 `AS` 키워드의 위치와 그 안쪽 몸체. 정의문 머리는 그 앞까지다.
 fn as_body(body: &str) -> Option<(usize, std::borrow::Cow<'_, str>)> {
     for i in find_all_keywords(body, "AS") {
-        let rest = body[i + "AS".len()..].trim_start();
+        let rest = body[i + "AS".len()..].sql_trim_start();
         if rest.starts_with('\'') {
             if let Some(inner) = unquote_sql_string(rest) {
                 return Some((i, inner));
@@ -1870,23 +1882,30 @@ impl SearchPath {
     }
 
     /// 한 부분 routine 이름의 후보. PostgreSQL처럼 경로의 모든 수집 스키마에서 같은 이름을
-    /// 모으고, 앞 스키마와 인자 목록이 같은 뒤 스키마의 routine만 가린다. 인자 목록은 정점
-    /// id의 시그니처 문자열로 비교해, 표기가 다르면 둘 다 후보로 남긴다(하나로 추측하지 않음).
-    /// 경로에 수집한 스키마가 없으면 None이다.
-    fn routine_hit(&self, g: &Graph, name: &str, lookup: Lookup<'_>) -> Option<RoutineHit> {
+    /// 모으고, 앞 스키마와 인자 목록이 같은 뒤 스키마의 routine만 가린다. 인자 목록은 문서가 밝힌
+    /// 시그니처 문자열로 비교해, 표기가 다르거나 어느 쪽이든 시그니처를 모르면 둘 다 후보로 남긴다
+    /// (하나로 추측하지 않음). 경로에 수집한 스키마가 없으면 None이다.
+    fn routine_hit(
+        &self,
+        g: &Graph,
+        catalog: &scope::CatalogIndex<'_>,
+        name: &str,
+        lookup: Lookup<'_>,
+    ) -> Option<RoutineHit> {
         let routines = &lookup.index.routines(g, lookup.ci).routines;
         let mut signatures = BTreeSet::new();
         let mut candidates = Vec::new();
         for schema in self.collected() {
-            let prefix = format!("{}.", VertexId::schema(schema).as_str());
             for id in routines
                 .get(&(lookup.key(schema), lookup.key(name)))
                 .into_iter()
                 .flatten()
             {
-                let signature = id.as_str().strip_prefix(&prefix).unwrap_or(id.as_str());
                 // 순서를 모르면 앞 스키마가 뒤 스키마를 가린다고 볼 수 없어 모두 후보다.
-                if signatures.insert(signature.to_owned()) || !self.declared {
+                let hidden = self.declared
+                    && builtins::known_signature(g, catalog, id)
+                        .is_some_and(|signature| !signatures.insert(signature.to_owned()));
+                if !hidden {
                     candidates.push(id.clone());
                 }
             }
@@ -1972,11 +1991,11 @@ fn routine_search_path(
     let mut declared = None;
     for clauses in [&body[..start], &body[end..]] {
         for set in find_all_keywords(clauses, "SET") {
-            let rest = clauses[set + "SET".len()..].trim_start();
+            let rest = clauses[set + "SET".len()..].sql_trim_start();
             if !starts_with_keyword(rest, "search_path") {
                 continue;
             }
-            let rest = rest["search_path".len()..].trim_start();
+            let rest = rest["search_path".len()..].sql_trim_start();
             let value = if let Some(value) = rest.strip_prefix('=') {
                 value
             } else if starts_with_keyword(rest, "TO") {
@@ -1994,7 +2013,7 @@ fn routine_search_path(
 fn as_body_span(body: &str) -> Option<(usize, usize)> {
     for i in find_all_keywords(body, "AS") {
         let after = i + "AS".len();
-        let rest = body[after..].trim_start();
+        let rest = body[after..].sql_trim_start();
         let offset = body.len() - rest.len();
         let end = if rest.starts_with('\'') {
             quoted_literal_end(rest)
@@ -2045,7 +2064,7 @@ fn parse_search_path_value(value: &str, collected: &impl Fn(&str) -> bool) -> Op
     // 않는다.
     let mut catalog_late = None;
     let (mut named_before, mut temp_listed) = (false, false);
-    let mut rest = value.trim_start();
+    let mut rest = value.sql_trim_start();
     if starts_with_keyword(rest, "FROM") || starts_with_keyword(rest, "DEFAULT") {
         return None;
     }
@@ -2069,9 +2088,9 @@ fn parse_search_path_value(value: &str, collected: &impl Fn(&str) -> bool) -> Op
         if let Some(entry) = entry.filter(|entry| !entries.contains(entry)) {
             entries.push(entry);
         }
-        rest = after.trim_start();
+        rest = after.sql_trim_start();
         match rest.strip_prefix(',') {
-            Some(next) => rest = next.trim_start(),
+            Some(next) => rest = next.sql_trim_start(),
             None => {
                 return Some(SearchPath {
                     entries,
@@ -2144,7 +2163,9 @@ fn undollar_quote(rest: &str) -> Option<std::borrow::Cow<'_, str>> {
     let tag = &rest[..=tag_end]; // "$tag$"
     let inner_start = tag.len();
     let close = rest[inner_start..].find(tag).map(|k| inner_start + k)?;
-    Some(std::borrow::Cow::Borrowed(rest[inner_start..close].trim()))
+    Some(std::borrow::Cow::Borrowed(
+        rest[inner_start..close].sql_trim(),
+    ))
 }
 
 /// `EXECUTE FUNCTION f(...)`·`EXECUTE PROCEDURE p(...)` 꼴의 호출 대상을
@@ -2153,14 +2174,14 @@ fn undollar_quote(rest: &str) -> Option<std::borrow::Cow<'_, str>> {
 fn extract_execute_targets(
     body: &str,
     folding: identifiers::Folding,
-) -> Vec<(Option<String>, String)> {
-    let mut out = Vec::new();
+) -> builtins::Calls<builtins::RoutineCall> {
+    let mut out = builtins::Calls::default();
     for i in find_all_keywords(body, "EXECUTE") {
-        let rest = body[i + "EXECUTE".len()..].trim_start();
+        let rest = body[i + "EXECUTE".len()..].sql_trim_start();
         let name_part = if starts_with_keyword(rest, "FUNCTION") {
-            rest["FUNCTION".len()..].trim_start()
+            rest["FUNCTION".len()..].sql_trim_start()
         } else if starts_with_keyword(rest, "PROCEDURE") {
-            rest["PROCEDURE".len()..].trim_start()
+            rest["PROCEDURE".len()..].sql_trim_start()
         } else {
             continue;
         };
@@ -2170,7 +2191,11 @@ fn extract_execute_targets(
         };
         // split_name은 부분이 하나 이상일 때만 돌려준다.
         let name = parts.pop().unwrap_or_default();
-        out.push((parts.pop(), name));
+        out.record(builtins::RoutineCall {
+            schema: parts.pop(),
+            name,
+            arguments: None,
+        });
     }
     out
 }
@@ -2190,10 +2215,10 @@ fn extract_trigger_inner(body: &str) -> Option<&str> {
     // 오프셋을 바꿔 슬라이스를 틀어뜨린다. 원문에서 case-insensitive로 찾는다.
     let begin = find_all_keywords(body, "BEGIN").first().copied()? + "BEGIN".len();
     let end = find_all_keywords(body, "END").last().copied()?;
-    let mut inner = body.get(begin..end)?.trim();
+    let mut inner = body.get(begin..end)?.sql_trim();
     // SQL/PSM의 BEGIN ATOMIC — ATOMIC은 문장이 아니라 벗겨야 파싱된다.
     if starts_with_keyword(inner, "ATOMIC") {
-        inner = inner["ATOMIC".len()..].trim_start();
+        inner = inner["ATOMIC".len()..].sql_trim_start();
     }
     (!inner.is_empty()).then_some(inner)
 }
@@ -2546,7 +2571,7 @@ impl ExtractionState {
         if self.dialect != constant_sql::TextDialect::MsSql {
             return;
         }
-        let spelling = name.trim().trim_start_matches('@');
+        let spelling = name.sql_trim().trim_start_matches('@');
         let known = self
             .spellings
             .entry(key.to_owned())
@@ -2565,12 +2590,12 @@ impl ExtractionState {
     /// 값도 바뀌었을 수 있으므로 그 값을 버린다.
     fn invalidate_variable(&mut self, name: &str) {
         let key = constant_sql::variable_key(name, self.dialect);
-        if key.is_none() && identifiers::unicode_body(name.trim()).is_some() {
+        if key.is_none() && identifiers::unicode_body(name.sql_trim()).is_some() {
             self.invalidate_all_variables();
             return;
         }
         let key = key.unwrap_or_else(|| {
-            identifiers::name_part(name.trim(), identifiers::Folding::Preserve)
+            identifiers::name_part(name.sql_trim(), identifiers::Folding::Preserve)
                 .map_or_else(String::new, |(value, _)| value.to_ascii_lowercase())
         });
         match self.storage_key(key) {
@@ -2686,8 +2711,8 @@ fn parse_procedural_body(
         cte_writes: Vec::new(),
         reads: Vec::new(),
         fired_columns: Vec::new(),
-        calls: Vec::new(),
-        builtin_calls: builtins::BuiltinCalls::default(),
+        calls: builtins::Calls::default(),
+        builtin_calls: builtins::Calls::default(),
         shadowed_sequences: Vec::new(),
         ignored_relations: BTreeSet::new(),
         qualified_reads: Vec::new(),
@@ -2818,7 +2843,7 @@ fn collect_extracted_piece(
             *unextracted += 1;
             // 값을 읽지 못한 경로 변경(`SET search_path FROM CURRENT`)도 뒤 이름의 스키마를 바꾼다.
             parsed.path_changed |= body.dialect.is::<PostgreSqlDialect>()
-                && starts_with_keyword(piece.trim_start(), "SET")
+                && starts_with_keyword(piece.sql_trim_start(), "SET")
                 && !find_all_keywords(piece, "search_path").is_empty();
             return Vec::new();
         }
@@ -2964,9 +2989,9 @@ fn extract_procedural_statements(
                     rest = &rest[wlen..];
                     // END IF/LOOP/CASE 또는 END <label> — 꼬리 한 단어를 소비한다. T-SQL에서는
                     // 다음 문장의 머리를 꼬리로 먹지 않는다(`end_consumes_tail`).
-                    let (_tail_word, tail_len) = head_word(rest.trim_start());
-                    if tail_len > 0 && end_consumes_tail(rest.trim_start(), state) {
-                        rest = &rest.trim_start()[tail_len..];
+                    let (_tail_word, tail_len) = head_word(rest.sql_trim_start());
+                    if tail_len > 0 && end_consumes_tail(rest.sql_trim_start(), state) {
+                        rest = &rest.sql_trim_start()[tail_len..];
                     }
                 }
                 // T-SQL의 TRY/CATCH·TRAN/TRANSACTION은 BEGIN/END의 꼬리로만
@@ -3001,18 +3026,18 @@ fn extract_procedural_statements(
                     state.invalidate_control_flow();
                     rest = strip_condition(rest, wlen, &["END"], &mut stmts, &mut unextracted);
                 }
-                "FOR" => {
+                "FOR" | "FOREACH" => {
                     state.invalidate_control_flow();
                     rest = strip_for(rest, wlen, &mut stmts, &mut unextracted, state)
                 }
                 "CASE" => {
                     state.invalidate_control_flow();
-                    rest = strip_case_operand(rest, wlen, &mut unextracted)
+                    rest = strip_case_operand(rest, wlen, &mut stmts, &mut unextracted)
                 }
                 "RETURN" => rest = strip_return(rest, wlen, &mut stmts, &mut unextracted, state),
                 "PERFORM" => {
                     // PERFORM은 결과를 버리는 SELECT — 몸체로는 SELECT와 같다.
-                    let target = rest[wlen..].trim();
+                    let target = rest[wlen..].sql_trim();
                     if !target.is_empty() {
                         stmts.push(format!("SELECT {target}"));
                     }
@@ -3057,10 +3082,10 @@ fn extract_procedural_statements(
                     // 다음 문장이 붙으므로(`SET @n = 1 UPDATE audit …`) 그 앞에서 끝내고 계속 꺼낸다.
                     let end = tsql_statement_end(&rest[wlen..], state).map(|at| wlen + at);
                     let statement = &rest[..end.unwrap_or(rest.len())];
-                    let tail = statement[wlen..].trim_start();
+                    let tail = statement[wlen..].sql_trim_start();
                     if tail.starts_with('@') {
                         if let Some(eq) = find_top_level(tail, "=", false) {
-                            let rhs = tail[eq + 1..].trim();
+                            let rhs = tail[eq + 1..].sql_trim();
                             let name = variable_name(&tail[..eq]);
                             if let Some(name) = name {
                                 assign_tsql_variable(name, &tail[..eq], rhs, state);
@@ -3070,7 +3095,7 @@ fn extract_procedural_statements(
                             }
                         }
                     } else {
-                        stmts.push(statement.trim().to_owned());
+                        stmts.push(statement.sql_trim().to_owned());
                     }
                     let Some(end) = end else {
                         break;
@@ -3101,7 +3126,7 @@ fn extract_procedural_statements(
                         {
                             state.invalidate_control_flow();
                         }
-                        stmts.push(rest.trim().to_owned());
+                        stmts.push(rest.sql_trim().to_owned());
                         break;
                     }
                 }
@@ -3137,12 +3162,19 @@ fn extract_procedural_statements(
                         }
                     }
                     invalidate_assigned_names(clause, state);
+                    if state.dialect == constant_sql::TextDialect::Postgres {
+                        match word.to_ascii_uppercase().as_str() {
+                            "RAISE" => strip_raise(clause, &mut stmts, &mut unextracted),
+                            "FETCH" | "MOVE" => strip_cursor_direction(clause, &mut stmts),
+                            _ => {}
+                        }
+                    }
                     // `PRINT (SELECT COUNT(*) FROM audit)`의 하위 질의는 읽기다. 절을 버리면 그 읽기가
                     // 빠진 채 `complete`가 되므로 식으로 꺼낸다(T-SQL `PRINT`의 인자는 식 하나다).
                     if word.eq_ignore_ascii_case("PRINT")
                         && !find_all_keywords(clause, "SELECT").is_empty()
                     {
-                        stmts.push(format!("SELECT {}", clause.trim()));
+                        stmts.push(format!("SELECT {}", clause.sql_trim()));
                     }
                     let Some(end) = clause_end else {
                         break;
@@ -3187,10 +3219,10 @@ fn extract_procedural_statements(
                                 "INSERT" | "UPDATE" | "DELETE" => {
                                     match find_top_level(statement, "RETURNING", true) {
                                         Some(r) => strip_returning_into(statement, r),
-                                        None => statement.trim().to_owned(),
+                                        None => statement.sql_trim().to_owned(),
                                     }
                                 }
-                                _ => statement.trim().to_owned(),
+                                _ => statement.sql_trim().to_owned(),
                             });
                         if !stmt.is_empty() {
                             stmts.push(stmt);
@@ -3261,7 +3293,7 @@ fn record_assignment(
     unextracted: &mut usize,
     state: &mut ExtractionState,
 ) {
-    let value = value.trim();
+    let value = value.sql_trim();
     // 첨자도 실행할 때 평가하는 식이다(`v[s.f(1)] := 22`).
     let subscripts = subscript_expressions(target);
     // PL/pgSQL의 대상은 이름과 첨자뿐이다. 다른 모양이면 거기 적힌 식을 놓쳤을 수 있다.
@@ -3276,7 +3308,7 @@ fn record_assignment(
         .flatten()
         .filter(|text| may_depend(text))
     {
-        stmts.push(format!("SELECT {}", expression.trim()));
+        stmts.push(format!("SELECT {}", expression.sql_trim()));
     }
     match read_target(target).names.as_slice() {
         [name] => state.assign(name, value),
@@ -3299,7 +3331,7 @@ fn record_assignment(
 /// 않아 `SET @s += N' WHERE 1 = 0'`이 `@s`를 덧붙인 조각으로 덮어썼다. 다른 복합 대입(`-=`·`*=` 등)은
 /// 값을 따라가지 않고 버린다.
 fn assign_tsql_variable(name: &str, lhs: &str, rhs: &str, state: &mut ExtractionState) {
-    match lhs.trim_end().chars().last() {
+    match lhs.sql_trim_end().chars().last() {
         Some('+') => state.assign(name, &format!("{name} + {rhs}")),
         Some('-' | '*' | '/' | '%' | '&' | '|' | '^') => state.invalidate_variable(name),
         _ => state.assign(name, rhs),
@@ -4204,7 +4236,7 @@ fn q_quote_delimiter(s: &str, i: usize) -> Option<(char, usize)> {
 /// 중첩 주석은 `comments::flatten`이 미리 폈으므로 첫 `*/`가 끝이다.
 fn skip_ws_comments(mut s: &str) -> &str {
     loop {
-        s = s.trim_start();
+        s = s.sql_trim_start();
         if s.starts_with("--") {
             s = &s[skip_line_comment(s, 0)..];
         } else if let Some(rest) = s.strip_prefix("/*") {
@@ -4255,14 +4287,11 @@ fn strip_condition<'a>(
     unextracted: &mut usize,
 ) -> &'a str {
     let tail = &rest[kwlen..];
-    let hit = find_first_top_level(tail, terms, true).map(|(p, term)| (p, term.len()));
-    match hit {
-        Some((p, tlen)) => {
-            let cond = tail[..p].trim();
-            if may_depend(cond) {
-                stmts.push(format!("SELECT {cond}"));
-            }
-            &tail[p + tlen..]
+    // 조건 안 `CASE WHEN … THEN … END`의 THEN은 종결자가 아니다.
+    match find_top_level_word(tail, |word, _| terms.contains(&word)) {
+        Some(p) => {
+            push_expression(&tail[..p], stmts);
+            &tail[p + head_word(&tail[p..]).1..]
         }
         None => {
             *unextracted += 1;
@@ -4300,8 +4329,10 @@ fn strip_exec_call(
     }
 }
 
-/// `FOR <var> IN <질의|범위|EXECUTE> LOOP` — IN 뒤가 질의면 문장으로 살리고,
-/// EXECUTE도 문자열이 확정되면 복구한다. 숫자 범위는 의존이 없어 넘긴다.
+/// `FOR <var> IN <질의|범위|커서|EXECUTE> LOOP`와 `FOREACH <var> IN ARRAY <식> LOOP`의 IN 뒤를 꺼낸다.
+///
+/// 질의는 `DELETE … RETURNING`까지 문장으로 살리고, EXECUTE는 문자열이 확정되면 복구한다. 범위의 양 끝과 `BY`,
+/// 커서 인자는 식이라 함수 호출과 하위 질의를 담을 수 있다. 어느 모양도 아니면 미추출로 센다.
 fn strip_for<'a>(
     rest: &'a str,
     kwlen: usize,
@@ -4319,20 +4350,137 @@ fn strip_for<'a>(
         *unextracted += 1;
         return "";
     };
-    let inner = after_in[..loop_pos].trim();
+    let inner = after_in[..loop_pos].sql_trim();
     if starts_with_keyword(inner, "EXECUTE") {
         strip_execute(inner, "EXECUTE".len(), stmts, unextracted, state);
-    } else if is_query_text(inner) {
+    } else if let Some(array) = starts_with_keyword(inner, "ARRAY")
+        .then(|| &inner["ARRAY".len()..])
+        .filter(|_| starts_with_keyword(rest, "FOREACH"))
+    {
+        push_expression(array, stmts);
+    } else if is_cursor_query(inner) && !inner.starts_with('(') {
         stmts.push(inner.to_owned());
+    } else if find_top_level(inner, "..", false).is_some() {
+        strip_range(inner, stmts, unextracted);
+    } else if inner.starts_with('(') {
+        stmts.push(inner.to_owned());
+    } else {
+        strip_cursor_arguments(inner, stmts, unextracted);
     }
     &after_in[loop_pos + "LOOP".len()..]
 }
 
-/// `CASE <피연산자> WHEN` — 피연산자를 건너뛰고 첫 WHEN부터 다시 처리한다.
-fn strip_case_operand<'a>(rest: &'a str, kwlen: usize, unextracted: &mut usize) -> &'a str {
+/// 정수 범위 `[REVERSE] lo .. hi [BY step]`의 식을 꺼낸다. 비어 있는 자리는 읽지 못한 것이다.
+fn strip_range(range: &str, stmts: &mut Vec<String>, unextracted: &mut usize) {
+    let mut rest = range;
+    if starts_with_keyword(rest, "REVERSE") {
+        rest = &rest["REVERSE".len()..];
+    }
+    let step = find_top_level_word(rest, |word, _| word == "BY");
+    let (mut bounds, step) = match step {
+        Some(at) => (&rest[..at], Some(&rest[at + "BY".len()..])),
+        None => (rest, None),
+    };
+    let mut expressions = Vec::new();
+    while let Some(at) = find_top_level(bounds, "..", false) {
+        expressions.push(&bounds[..at]);
+        bounds = &bounds[at + "..".len()..];
+    }
+    expressions.push(bounds);
+    expressions.extend(step);
+    for expression in expressions {
+        if skip_ws_comments(expression).is_empty() {
+            *unextracted += 1;
+        }
+        push_expression(expression, stmts);
+    }
+}
+
+/// 커서 이름 뒤 인자 목록(`c(1, p => f(2))`)의 식을 꺼낸다. 이름과 인자 말고 다른 것이 있으면 미추출로 센다.
+fn strip_cursor_arguments(cursor: &str, stmts: &mut Vec<String>, unextracted: &mut usize) {
+    let after = skip_ws_comments(cursor).trim_start_matches([':', '@']);
+    let Some((_, after)) = identifiers::split_name(after, identifiers::Folding::Preserve) else {
+        *unextracted += 1;
+        return;
+    };
+    let after = skip_ws_comments(after);
+    if after.is_empty() {
+        return;
+    }
+    let end = after
+        .starts_with('(')
+        .then(|| find_parameter_list_end(after))
+        .flatten()
+        .filter(|end| skip_ws_comments(&after[*end..]).is_empty());
+    let Some(end) = end else {
+        *unextracted += 1;
+        return;
+    };
+    for argument in split_top_level_commas(&after[1..end - 1]) {
+        push_expression(actual_argument(argument), stmts);
+    }
+}
+
+/// 식 하나에 의존이 있을 수 있으면 `SELECT`로 싸서 꺼낸다.
+fn push_expression(expression: &str, stmts: &mut Vec<String>) {
+    let expression = expression.sql_trim();
+    if may_depend(expression) {
+        stmts.push(format!("SELECT {expression}"));
+    }
+}
+
+/// PL/pgSQL `RAISE [수준] '형식' [, 식 …] [USING 항목 = 식 …]`의 식을 꺼낸다.
+///
+/// 형식 인자와 `USING`의 값은 메시지를 만들 때 실행된다. `RAISE SQLSTATE '…'`·`RAISE 조건이름`에는 인자가 없다.
+fn strip_raise(clause: &str, stmts: &mut Vec<String>, unextracted: &mut usize) {
+    let using = find_top_level_word(clause, |word, _| word == "USING");
+    for argument in split_top_level_commas(&clause[..using.unwrap_or(clause.len())])
+        .into_iter()
+        .skip(1)
+    {
+        push_expression(argument, stmts);
+    }
+    let Some(using) = using else {
+        return;
+    };
+    for option in split_top_level_commas(&clause[using + "USING".len()..]) {
+        let option = skip_ws_comments(option);
+        let (_, length) = head_word(option);
+        let sign = skip_ws_comments(&option[length..]);
+        match sign.strip_prefix(":=").or_else(|| sign.strip_prefix('=')) {
+            Some(value) if length > 0 => push_expression(value, stmts),
+            _ => *unextracted += 1,
+        }
+    }
+}
+
+/// PL/pgSQL `FETCH|MOVE ABSOLUTE <식> FROM c`처럼 방향에 적은 행 수의 식을 꺼낸다.
+fn strip_cursor_direction(clause: &str, stmts: &mut Vec<String>) {
+    let Some(end) = find_top_level_word(clause, |word, _| matches!(word, "FROM" | "IN")) else {
+        return;
+    };
+    let direction = skip_ws_comments(&clause[..end]);
+    let (word, length) = head_word(direction);
+    let counted = ["ABSOLUTE", "RELATIVE", "FORWARD", "BACKWARD"];
+    if counted.iter().any(|known| word.eq_ignore_ascii_case(known)) {
+        push_expression(&direction[length..], stmts);
+    }
+}
+
+/// `CASE <피연산자> WHEN` — 피연산자의 식을 꺼내고 첫 WHEN부터 다시 처리한다.
+fn strip_case_operand<'a>(
+    rest: &'a str,
+    kwlen: usize,
+    stmts: &mut Vec<String>,
+    unextracted: &mut usize,
+) -> &'a str {
     let tail = &rest[kwlen..];
-    match find_top_level(tail, "WHEN", true) {
-        Some(p) => &tail[p..],
+    // 피연산자가 `CASE` 식이면 그 안의 WHEN은 이 문장의 갈래가 아니다.
+    match find_top_level_word(tail, |word, _| word == "WHEN") {
+        Some(p) => {
+            push_expression(&tail[..p], stmts);
+            &tail[p..]
+        }
         None => {
             *unextracted += 1;
             ""
@@ -4349,9 +4497,9 @@ fn strip_return<'a>(
     unextracted: &mut usize,
     state: &mut ExtractionState,
 ) -> &'a str {
-    let mut tail = rest[kwlen..].trim_start();
+    let mut tail = rest[kwlen..].sql_trim_start();
     if starts_with_keyword(tail, "QUERY") {
-        tail = tail["QUERY".len()..].trim_start();
+        tail = tail["QUERY".len()..].sql_trim_start();
         if starts_with_keyword(tail, "EXECUTE") {
             strip_execute(tail, "EXECUTE".len(), stmts, unextracted, state);
         } else if !tail.is_empty() {
@@ -4360,7 +4508,7 @@ fn strip_return<'a>(
         return "";
     }
     if starts_with_keyword(tail, "NEXT") {
-        tail = tail["NEXT".len()..].trim_start();
+        tail = tail["NEXT".len()..].sql_trim_start();
     }
     if may_depend(tail) {
         stmts.push(format!("SELECT {tail}"));
@@ -4368,7 +4516,7 @@ fn strip_return<'a>(
     ""
 }
 
-/// `OPEN <cursor> FOR <질의>` — FOR 뒤의 질의를 살린다.
+/// `OPEN <cursor> FOR <질의>` — FOR 뒤의 질의를 살린다. 선언한 커서를 여는 `OPEN c(식, …)`은 인자를 꺼낸다.
 fn strip_open<'a>(
     rest: &'a str,
     kwlen: usize,
@@ -4378,15 +4526,17 @@ fn strip_open<'a>(
 ) -> &'a str {
     let tail = &rest[kwlen..];
     if let Some(p) = find_top_level(tail, "FOR", true) {
-        let inner = tail[p + "FOR".len()..].trim();
+        let inner = tail[p + "FOR".len()..].sql_trim();
         if starts_with_keyword(inner, "EXECUTE") {
             strip_execute(inner, "EXECUTE".len(), stmts, unextracted, state);
-        } else if is_query_text(inner) {
+        } else if is_cursor_query(inner) {
             stmts.push(inner.to_owned());
         } else {
             // Oracle OPEN .. FOR는 EXECUTE 없이 문자열을 직접 받는다.
             push_dynamic_sql(inner, true, stmts, unextracted, state);
         }
+    } else if may_depend(tail) {
+        strip_cursor_arguments(tail, stmts, unextracted);
     }
     ""
 }
@@ -4408,7 +4558,7 @@ fn strip_execute(
     }
     for kw in ["FUNCTION", "PROCEDURE"] {
         if starts_with_keyword(tail, kw) {
-            let name = tail[kw.len()..].trim_start();
+            let name = tail[kw.len()..].sql_trim_start();
             let len = dotted_name_len(name);
             if len > 0 {
                 invalidate_call_arguments(&name[len..], state);
@@ -4485,8 +4635,8 @@ fn split_dynamic_expression(rest: &str) -> Option<(&str, &str)> {
         Some(position) => (&rest[..position], &rest[position..]),
         None => (rest, ""),
     };
-    let expression = expression.trim();
-    (!expression.is_empty()).then_some((expression, remaining.trim_start()))
+    let expression = expression.sql_trim();
+    (!expression.is_empty()).then_some((expression, remaining.sql_trim_start()))
 }
 
 /// INTO 대상·USING 인자는 SQL 문자열 밖의 식이다. 함수 호출이 있으면
@@ -4554,13 +4704,13 @@ fn collect_dynamic_bindings(
             .map_or(expressions.len(), |at| names + at);
         let mut arguments = Vec::new();
         for argument in split_top_level_commas(&expressions[..end]) {
-            let (mode, value) = split_call_mode(argument.trim());
+            let (mode, value) = split_call_mode(argument.sql_trim());
             if (into || mode.is_some_and(CallMode::writes))
                 && state.invalidate_target(value) != TargetReading::Named
             {
                 state.invalidate_all_variables();
             }
-            arguments.push(value.trim());
+            arguments.push(value.sql_trim());
         }
         // 인자 끝의 줄 주석이 다음 인자를 삼키지 않게 줄을 바꿔 잇는다.
         stmts.push(format!("SELECT {}", arguments.join("\n, ")));
@@ -4572,13 +4722,11 @@ fn collect_dynamic_bindings(
 /// 있으면 서브쿼리·호출이 있을 수 있어 SELECT로 싼다.
 fn strip_tail_condition(rest: &str, kwlen: usize, stmts: &mut Vec<String>) {
     let tail = &rest[kwlen..];
-    let cond = match find_top_level(tail, "WHEN", true) {
-        Some(p) => tail[p + "WHEN".len()..].trim(),
-        None => tail.trim(),
+    let cond = match find_top_level_word(tail, |word, _| word == "WHEN") {
+        Some(p) => &tail[p + "WHEN".len()..],
+        None => tail,
     };
-    if may_depend(cond) {
-        stmts.push(format!("SELECT {cond}"));
-    }
+    push_expression(cond, stmts);
 }
 
 /// 몸체를 꺼내 따라 내려갈 중첩 DO 블록의 최대 깊이.
@@ -4614,7 +4762,7 @@ fn strip_do<'a>(
 
 /// DO 뒤 인용 몸체. dollar-quote는 원문을 빌려 단계마다 남은 몸체를 복사하지 않는다.
 fn do_block_body(tail: &str) -> Option<std::borrow::Cow<'_, str>> {
-    let tail = tail.trim_start();
+    let tail = tail.sql_trim_start();
     if tail.starts_with('$') {
         undollar_quote(tail)
     } else if tail.starts_with('\'') {
@@ -4671,19 +4819,19 @@ fn tsql_routine_body_as(tail: &str) -> Option<usize> {
 /// `CREATE [OR REPLACE] PROCEDURE/FUNCTION/PACKAGE` 꼴이면 routine 헤더다 —
 /// CREATE TABLE 같은 진짜 DDL과 구분해 헤더만 건너뛰게 한다.
 fn create_is_routine_header(rest: &str) -> bool {
-    let mut tail = rest["CREATE".len()..].trim_start();
+    let mut tail = rest["CREATE".len()..].sql_trim_start();
     for _ in 0..6 {
         if let Some(t) = tail.strip_prefix('=') {
             // DEFINER=user 같은 절의 값 부분을 건너뛴다.
-            let t = t.trim_start();
+            let t = t.sql_trim_start();
             let (_, l) = head_word(t);
-            tail = t[l..].trim_start();
+            tail = t[l..].sql_trim_start();
         }
         let (w, l) = head_word(tail);
         match w.to_ascii_uppercase().as_str() {
             "OR" | "REPLACE" | "NONEDITIONABLE" | "EDITIONABLE" | "GLOBAL" | "TEMPORARY"
             | "DEFINER" | "ALGORITHM" | "SQL" | "SECURITY" | "INVOKER" => {
-                tail = tail[l..].trim_start();
+                tail = tail[l..].sql_trim_start();
             }
             "PROCEDURE" | "FUNCTION" | "PACKAGE" => return true,
             _ => return false,
@@ -4777,15 +4925,15 @@ fn record_select_assignments(stmt: &str, head: &str, state: &mut ExtractionState
     let mut saw_assignment = false;
     let mut unmodeled = false;
     for item in split_top_level_commas(&after_head[..end]) {
-        let item = item.trim();
+        let item = item.sql_trim();
         let Some(eq) = find_top_level(item, "=", false) else {
             if saw_assignment && !item.is_empty() {
                 unmodeled = true;
             }
             continue;
         };
-        let lhs = item[..eq].trim();
-        let Some(name) = variable_name(lhs).filter(|name| lhs[name.len()..].trim().is_empty())
+        let lhs = item[..eq].sql_trim();
+        let Some(name) = variable_name(lhs).filter(|name| lhs[name.len()..].sql_trim().is_empty())
         else {
             if saw_assignment {
                 unmodeled = true;
@@ -4793,7 +4941,7 @@ fn record_select_assignments(stmt: &str, head: &str, state: &mut ExtractionState
             continue;
         };
         saw_assignment = true;
-        assignments.push((name.to_owned(), item[eq + 1..].trim().to_owned()));
+        assignments.push((name.to_owned(), item[eq + 1..].sql_trim().to_owned()));
     }
     if unmodeled {
         state.invalidate_all_variables();
@@ -4990,7 +5138,7 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
 fn invalidate_call_arguments(rest: &str, state: &mut ExtractionState) {
     let arguments = parenthesized_arguments(rest).unwrap_or(rest);
     for argument in split_top_level_commas(arguments) {
-        let (_, value) = split_call_mode(actual_argument(argument.trim()));
+        let (_, value) = split_call_mode(actual_argument(argument.sql_trim()));
         state.invalidate_possible_output(value);
     }
 }
@@ -5007,7 +5155,7 @@ fn actual_argument(argument: &str) -> &str {
     }
     // 다른 방언의 `a = b`는 비교식인 위치 인자다.
     let named = |name: &str| {
-        name.starts_with('@') && variable_name(name).is_some_and(|read| read == name.trim_end())
+        name.starts_with('@') && variable_name(name).is_some_and(|read| read == name.sql_trim_end())
     };
     match value_after("=") {
         Some((name, value)) if named(name) => value,
@@ -5131,7 +5279,7 @@ fn plpgsql_into(stmt: &str) -> Option<(usize, &str)> {
 /// 남긴다. 앞뒤 줄바꿈은 줄 주석을 끝내므로 지우지 않는다.
 fn strip_plpgsql_into(stmt: &str) -> Option<String> {
     let Some((into, list)) = plpgsql_into(stmt) else {
-        return Some(stmt.trim().to_owned());
+        return Some(stmt.sql_trim().to_owned());
     };
     let (_, Ok(rest)) = output_targets(list, constant_sql::TextDialect::Postgres) else {
         return None;
@@ -5142,7 +5290,7 @@ fn strip_plpgsql_into(stmt: &str) -> Option<String> {
         .map(|c| if matches!(c, '\r' | '\n') { c } else { ' ' })
         .collect();
     let stripped = format!("{}{blank}{rest}", &stmt[..into]);
-    Some(stripped.trim_end().to_owned())
+    Some(stripped.sql_trim_end().to_owned())
 }
 
 /// `SELECT .. [BULK COLLECT] INTO <변수> [FROM ..]` — plsql의 변수
@@ -5150,12 +5298,12 @@ fn strip_plpgsql_into(stmt: &str) -> Option<String> {
 fn strip_select_into(stmt: &str) -> String {
     let cut = find_top_level(stmt, "BULK", true).or_else(|| find_top_level(stmt, "INTO", true));
     let Some(cut) = cut else {
-        return stmt.trim().to_owned();
+        return stmt.sql_trim().to_owned();
     };
     match find_top_level(&stmt[cut..], "FROM", true).map(|p| cut + p) {
         // 앞의 줄바꿈은 줄 주석을 끝내므로 남긴다.
         Some(f) => format!("{} {}", &stmt[..cut], &stmt[f..]),
-        None => stmt[..cut].trim_end().to_owned(),
+        None => stmt[..cut].sql_trim_end().to_owned(),
     }
 }
 
@@ -5165,15 +5313,15 @@ fn strip_returning_into(stmt: &str, returning_pos: usize) -> String {
     let after = &stmt[returning_pos + "RETURNING".len()..];
     match find_top_level(after, "INTO", true) {
         Some(p) => stmt[..returning_pos + "RETURNING".len() + p]
-            .trim_end()
+            .sql_trim_end()
             .to_owned(),
-        None => stmt.trim().to_owned(),
+        None => stmt.sql_trim().to_owned(),
     }
 }
 
 /// 방언 표기(`@name`)와 관계없이 변수 환경에서 사용할 키를 만든다.
 fn normalize_variable_name(name: &str) -> String {
-    name.trim().trim_start_matches('@').to_ascii_lowercase()
+    name.sql_trim().trim_start_matches('@').to_ascii_lowercase()
 }
 
 /// routine header의 parameter 이름을 비교 키로 모은다.
@@ -5223,7 +5371,7 @@ fn parameter_header_end(tail: &str) -> usize {
     let mut from = 0;
     while let Some((position, keyword)) = find_first_top_level(&tail[from..], &["AS", "IS"], true) {
         let position = from + position;
-        let before = tail[..position].trim_end();
+        let before = tail[..position].sql_trim_end();
         let name = before
             .rfind(|c| !identifiers::Spelling::current().continues(c))
             .filter(|&at| at + 1 < before.len());
@@ -5481,7 +5629,7 @@ fn declaration_type<'a>(chunk: &'a str, name: &str) -> &'a str {
         .or_else(|| find_top_level(after_name, "DEFAULT", true))
         .or_else(|| find_top_level(after_name, "=", false))
         .unwrap_or(after_name.len());
-    after_name[..end].trim()
+    after_name[..end].sql_trim()
 }
 
 /// 선언 조각에서 의존이 될 수 있는 질의만 꺼낸다 — `:=`·`DEFAULT`의
@@ -5521,7 +5669,7 @@ fn extract_variable_default(chunk: &str, stmts: &mut Vec<String>, state: &mut Ex
         .or_else(|| find_top_level(chunk, "=", false).map(|p| &chunk[p + 1..]));
     if let Some(name) = declared_name(chunk) {
         let type_text = declaration_type(chunk, name);
-        if let Some(rhs) = rhs.map(str::trim).filter(|rhs| !rhs.is_empty()) {
+        if let Some(rhs) = rhs.map(SqlTrim::sql_trim).filter(|rhs| !rhs.is_empty()) {
             state.declare(name, type_text, Some(rhs));
             if may_depend(rhs) && !is_constant_text(rhs, state) {
                 stmts.push(format!("SELECT {rhs}"));
@@ -5531,14 +5679,14 @@ fn extract_variable_default(chunk: &str, stmts: &mut Vec<String>, state: &mut Ex
             state.declare(name, type_text, None);
         }
     }
-    if let Some(rhs) = rhs.map(str::trim).filter(|r| may_depend(r)) {
+    if let Some(rhs) = rhs.map(SqlTrim::sql_trim).filter(|r| may_depend(r)) {
         if !is_constant_text(rhs, state) {
             stmts.push(format!("SELECT {rhs}"));
         }
         return;
     }
     if let Some(p) = find_top_level(chunk, "FOR", true) {
-        let tail = chunk[p + "FOR".len()..].trim();
+        let tail = chunk[p + "FOR".len()..].sql_trim();
         if is_query_text(tail) {
             stmts.push(tail.to_owned());
         }
@@ -5612,8 +5760,8 @@ fn cursor_declaration(chunk: &str) -> Option<CursorDeclaration<'_>> {
     }
     let query = match find_first_top_level(tail, &["IS", "FOR"], true) {
         Some((position, keyword)) => {
-            let query = skip_ws_comments(&tail[position + keyword.len()..]).trim_end();
-            if is_query_text(query) {
+            let query = skip_ws_comments(&tail[position + keyword.len()..]).sql_trim_end();
+            if is_cursor_query(query) {
                 CursorQuery::Text(query)
             } else if query.is_empty() && keyword == "FOR" {
                 CursorQuery::Absent
@@ -5623,7 +5771,7 @@ fn cursor_declaration(chunk: &str) -> Option<CursorDeclaration<'_>> {
         }
         None if plsql => {
             let rest = skip_ws_comments(tail);
-            if rest.trim_end().is_empty() || starts_with_keyword(rest, "RETURN") {
+            if rest.sql_trim_end().is_empty() || starts_with_keyword(rest, "RETURN") {
                 CursorQuery::Absent
             } else if find_first_top_level(rest, &[":=", "="], false).is_some() {
                 // `cursor text := …`은 이름이 cursor인 변수 선언이다(PL/pgSQL).
@@ -5642,9 +5790,9 @@ fn cursor_declaration(chunk: &str) -> Option<CursorDeclaration<'_>> {
 /// resolve 단계에서 내장 함수·미수집으로 걸러진다.
 fn bare_call(rest: &str, stmts: &mut Vec<String>, state: &mut ExtractionState) -> bool {
     let n = dotted_name_len(rest);
-    if n > 0 && rest[n..].trim_start().starts_with('(') {
+    if n > 0 && rest[n..].sql_trim_start().starts_with('(') {
         invalidate_call_arguments(&rest[n..], state);
-        stmts.push(format!("CALL {}", rest.trim()));
+        stmts.push(format!("CALL {}", rest.sql_trim()));
         true
     } else {
         false
@@ -5699,14 +5847,23 @@ fn is_statement_head(word: &str) -> bool {
     )
 }
 
-/// 텍스트가 질의문인지 — FOR .. IN이나 OPEN .. FOR 뒤를 걸러내는 데 쓴다.
+/// 커서로 열 수 있는 문장인가. 행을 돌려주는 `DELETE … RETURNING`도 `FOR r IN … LOOP`로 돈다.
+fn is_cursor_query(s: &str) -> bool {
+    let (head, _) = head_word(s.sql_trim_start());
+    is_query_text(s)
+        || ["INSERT", "UPDATE", "DELETE", "MERGE"]
+            .iter()
+            .any(|word| head.eq_ignore_ascii_case(word))
+}
+
+/// 텍스트가 질의문인지 — 선언의 FOR 뒤를 걸러내는 데 쓴다.
 fn is_query_text(s: &str) -> bool {
-    let (w, _) = head_word(s.trim_start());
+    let (w, _) = head_word(s.sql_trim_start());
     w.eq_ignore_ascii_case("select")
         || w.eq_ignore_ascii_case("with")
         || w.eq_ignore_ascii_case("values")
         || w.eq_ignore_ascii_case("table")
-        || s.trim_start().starts_with('(')
+        || s.sql_trim_start().starts_with('(')
 }
 
 /// 몸체 문장을 모을 때 방언과 몸체 종류에 따라 달라지는 판정이다.
@@ -5844,7 +6001,7 @@ fn collect_trigger_stmt(stmt: Statement, parsed: &mut ParsedTrigger, rules: Coll
     // 이 문장 앞에서 search_path가 바뀌었으면 한 부분 이름의 컬럼도 확정하지 않는다.
     let settled = !parsed.path_changed || !names_unqualified_relation(&stmt);
     collect_trigger_facts(&stmt, parsed, rules);
-    if retains_for_column_analysis(&stmt) {
+    if retains_for_column_analysis(&stmt, rules.mssql) {
         if settled {
             parsed.retain_dml_statement(stmt);
         }
@@ -5859,7 +6016,7 @@ fn collect_trigger_stmt(stmt: Statement, parsed: &mut ParsedTrigger, rules: Coll
 fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: CollectRules) {
     // 임시 relation은 만든 문장 뒤에서만 같은 이름의 실제 테이블을 가린다. 만드는 문장의 원천
     // (`CREATE TEMP TABLE t AS SELECT … FROM t`)은 아직 실제 테이블이므로 끝에서 등록한다.
-    let own_target = local_declaration(stmt).and_then(relation_name_parts);
+    let own_target = local_declaration(stmt, rules.mssql).and_then(relation_name_parts);
     if matches!(
         stmt,
         Statement::If(_) | Statement::While(_) | Statement::Case(_)
@@ -5867,7 +6024,9 @@ fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: Co
         // 블록의 참조는 부모 문장에서 한꺼번에 모이므로 안쪽 선언을 먼저 등록하고, 순서와 실행 여부를
         // 모른다고 표시한다.
         let _ = visit_statements(stmt, |nested| {
-            if let Some(target) = local_declaration(nested).and_then(relation_name_parts) {
+            if let Some(target) =
+                local_declaration(nested, rules.mssql).and_then(relation_name_parts)
+            {
                 parsed.local_relations.insert(target);
                 parsed.conditional_locals = true;
             }
@@ -6009,7 +6168,9 @@ fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: Co
     });
     // CALL proc(...) 문장 — sqlparser가 파싱하는 방언이면 여기 잡힌다.
     if let Statement::Call(call) = stmt {
-        parsed.record_call(object_name_parts(&call.name));
+        let postgres = rules.folding == identifiers::Folding::AsciiLower;
+        let arguments = postgres.then(|| call_arguments(call));
+        parsed.record_call(object_name_parts(&call.name), arguments);
     }
     parsed.local_relations.extend(own_target);
     parsed.path_changed |= changes_path;
@@ -6027,7 +6188,7 @@ fn created_relation(stmt: &Statement) -> Option<&ObjectName> {
 }
 
 /// 문장이 만드는 임시 relation의 이름 — `CREATE TEMP TABLE`·`CREATE TABLE #t`·`SELECT … INTO #t`.
-fn local_declaration(stmt: &Statement) -> Option<&ObjectName> {
+fn local_declaration(stmt: &Statement, mssql: bool) -> Option<&ObjectName> {
     let (name, temporary) = match stmt {
         Statement::CreateTable(create) => (&create.name, create.temporary),
         _ => {
@@ -6035,7 +6196,7 @@ fn local_declaration(stmt: &Statement) -> Option<&ObjectName> {
             (&into.name, into.temporary)
         }
     };
-    (temporary || ddl::is_hash_temporary(name)).then_some(name)
+    (temporary || (mssql && ddl::is_hash_name(name))).then_some(name)
 }
 
 /// 호출에 적은 인자들이다.
@@ -6141,7 +6302,7 @@ fn sets_search_path_by_function(expr: &Expr, rules: CollectRules) -> bool {
     rules.folding == identifiers::Folding::AsciiLower
         && object_name_parts(&function.name).1 == "set_config"
         && sequences::literal_argument(&function.args)
-            .is_none_or(|setting| setting.trim().eq_ignore_ascii_case("search_path"))
+            .is_none_or(|setting| setting.sql_trim().eq_ignore_ascii_case("search_path"))
 }
 
 /// 절차형 블록(IF/WHILE/CASE) 안의 문장을 nested_statements와 같은 순서로 옮겨 꺼낸다.
@@ -6193,13 +6354,13 @@ fn is_column_dml_statement(stmt: &Statement) -> bool {
 /// 컬럼 DML에 더해, 앞에 WITH가 붙은 DELETE도 보낸다 — CTE 몸체가 읽는 컬럼은 사실이고, 읽기
 /// 경로로 보내던 때에도 남았다. DELETE 자체는 컬럼 DML이 아니므로 절차형 블록 판정
 /// (`SG_DML_CONTROL_FLOW`)에는 WITH 없는 DELETE처럼 세지 않는다.
-fn retains_for_column_analysis(stmt: &Statement) -> bool {
+fn retains_for_column_analysis(stmt: &Statement, mssql: bool) -> bool {
     is_column_dml_statement(stmt)
         || matches!(stmt, Statement::Query(query)
             if query.with.is_some() && query_dml_statement(query).is_some())
         // 질의 없는 임시 테이블도 같은 이름의 실제 테이블을 가리므로 컬럼 분석이 순서를 알아야 한다.
         || matches!(stmt, Statement::CreateTable(create) if create.query.is_none())
-            && local_declaration(stmt).is_some()
+            && local_declaration(stmt, mssql).is_some()
 }
 
 /// `WITH … INSERT|UPDATE|DELETE …`의 DML 문장이다.
@@ -6307,7 +6468,7 @@ fn write_targets_shallow(stmt: &Statement, rules: CollectRules) -> Vec<(Option<S
             .into_iter()
             .filter_map(relation_name_parts)
             .collect(),
-        _ => ddl::written_relations(stmt)
+        _ => ddl::written_relations(stmt, rules.mssql)
             .into_iter()
             .filter_map(relation_name_parts)
             .collect(),
@@ -6652,7 +6813,11 @@ fn qualified_write_targets(stmt: &Statement, rules: CollectRules) -> Vec<ObjectN
         Statement::Truncate { table_names, .. } => {
             names.extend(table_names.iter().map(|target| target.name.clone()))
         }
-        _ => names.extend(ddl::written_relations(stmt).into_iter().cloned()),
+        _ => names.extend(
+            ddl::written_relations(stmt, rules.mssql)
+                .into_iter()
+                .cloned(),
+        ),
     }
     names
         .into_iter()
@@ -7644,18 +7809,19 @@ fn apply_call_edges(
     g: &mut Graph,
     namespace: Namespace<'_>,
     from: &VertexId,
-    calls: &[(Option<String>, String)],
+    calls: &builtins::Calls<builtins::RoutineCall>,
     out: CallNotes<'_>,
     (catalog, ci): (&scope::CatalogIndex<'_>, bool),
 ) {
     let CallNotes { notes, diagnostics } = out;
     let schema = namespace.schema;
-    for (ref_schema, name) in calls {
+    for call in calls.iter() {
+        let (ref_schema, name) = (&call.schema, &call.name);
         let lookup = catalog.lookup(ci).for_routines();
         let (target, hit) = match (ref_schema, namespace.search_path) {
             // 선언된 search_path는 경로의 모든 수집 스키마에서 후보를 모은다. 수집한 스키마가
             // 없으면 SearchPath::notes가 한 번에 알린다.
-            (None, Some(path)) => match path.routine_hit(g, name, lookup) {
+            (None, Some(path)) => match path.routine_hit(g, catalog, name, lookup) {
                 Some(hit) => (path.routine_label(name), hit),
                 None => continue,
             },
@@ -7674,6 +7840,20 @@ fn apply_call_edges(
                 };
                 (format!("{target_schema}.{name}"), hit)
             }
+        };
+        // 인자 수를 받지 못하는 오버로드는 부를 수 없다. 모두 그렇다면 대상이 문서에 없으므로 후보도 남기지 않는다.
+        let hit = match &call.arguments {
+            Some(arguments) => match builtins::narrow(g, catalog, hit, arguments) {
+                builtins::Narrowed::Hit(hit) => hit,
+                builtins::Narrowed::Rejected => {
+                    notes.push(format!(
+                        "{from} calls {target} with {} argument(s), which no collected overload takes; edge omitted",
+                        arguments.count
+                    ));
+                    continue;
+                }
+            },
+            None => hit,
         };
         match hit {
             RoutineHit::One(target) => {

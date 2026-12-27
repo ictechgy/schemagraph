@@ -1098,8 +1098,13 @@ fn a_reachable_user_function_is_not_dismissed_as_a_builtin() {
     let graph = run("s", after, vec![generate_series("integer")]);
     assert_eq!(candidates(&graph, "s.p"), ["s.generate_series(integer)"]);
     assert_eq!(state(&graph, "s.p"), AnalysisState::Partial);
-    let graph = run("s", after, vec![]);
+    let builtin = "SET search_path TO x; PERFORM generate_series(1, 2)";
+    let graph = run("s", builtin, vec![]);
     assert_eq!(state(&graph, "s.p"), AnalysisState::Complete);
+    // 내장 함수가 받지 못하는 인자 수면 문서에 없는 함수를 부르는 것이다.
+    let graph = run("s", after, vec![]);
+    assert_eq!(state(&graph, "s.p"), AnalysisState::Partial);
+    assert!(candidates(&graph, "s.p").is_empty());
 }
 
 /// 인용한 소문자 `"nextval"`은 언제나 컬럼이고, 의사 열 철자도 별칭의 관계에 그 컬럼이 있으면 컬럼이다.
@@ -3187,4 +3192,422 @@ fn subscripts_of_an_assignment_target_are_read() {
         "BEGIN V((SELECT ID FROM T)) := 1; END;",
     );
     assert_eq!(edges(&graph, "S.P"), ["Reads S.T"]);
+}
+
+/// `search_path`를 선언한 PL/pgSQL 함수 `s.p`가 `routines`가 있는 스키마들에서 부르는 대상.
+fn calls_through(path: &str, statement: &str, routines: &[(&str, Value)]) -> Graph {
+    let body = format!(
+        "CREATE FUNCTION s.p() RETURNS void LANGUAGE plpgsql SET search_path = {path} AS $$ BEGIN {statement}; END $$"
+    );
+    let mut fixture =
+        Fixture::new("postgres").schema("s", vec![], vec![procedure("p", "plpgsql", &body)]);
+    let mut names: Vec<&str> = routines.iter().map(|(schema, _)| *schema).collect();
+    names.dedup();
+    for name in names {
+        let owned = routines.iter().filter(|(schema, _)| *schema == name);
+        fixture = fixture.schema(
+            name,
+            vec![],
+            owned.map(|(_, routine)| routine.clone()).collect(),
+        );
+    }
+    fixture.graph()
+}
+
+fn signed(name: &str, signature: Option<&str>) -> Value {
+    let mut value = function(name, "SELECT 1");
+    if let Some(signature) = signature {
+        value["signature"] = json!(signature);
+    }
+    value
+}
+
+/// 뷰를 만든 세션의 경로는 문서에 없다. 소유 스키마의 함수가 인자 수로 걸러져도 다른 스키마의 오버로드는 남는다.
+#[test]
+fn a_view_collects_overloads_from_every_schema() {
+    let run = |body: &str, app: Value, public: Value| {
+        Fixture::new("postgres")
+            .schema("app", vec![view("items_b", body)], vec![app])
+            .schema("public", vec![], vec![public])
+            .graph()
+    };
+    let graph = run(
+        "SELECT lower(1) AS id",
+        signed("lower", Some("")),
+        signed("lower", Some("integer")),
+    );
+    assert!(edges(&graph, "app.items_b").is_empty());
+    assert_eq!(candidates(&graph, "app.items_b"), ["public.lower(integer)"]);
+    assert_eq!(state(&graph, "app.items_b"), AnalysisState::Partial);
+    // 내장 함수가 아닌 이름도 같다.
+    let calc = |app: &str, public: &str| {
+        run(
+            "SELECT calc(1) AS id",
+            signed("calc", Some(app)),
+            signed("calc", Some(public)),
+        )
+    };
+    let graph = calc("", "integer");
+    assert_eq!(edges(&graph, "app.items_b"), ["Calls public.calc(integer)"]);
+    assert_eq!(state(&graph, "app.items_b"), AnalysisState::Complete);
+    let graph = calc("integer", "bigint");
+    assert!(edges(&graph, "app.items_b").is_empty());
+    assert_eq!(
+        candidates(&graph, "app.items_b"),
+        ["app.calc(integer)", "public.calc(bigint)"]
+    );
+    let graph = calc("", "");
+    assert!(edges(&graph, "app.items_b").is_empty());
+    assert!(candidates(&graph, "app.items_b").is_empty());
+    assert_eq!(state(&graph, "app.items_b"), AnalysisState::Partial);
+}
+
+/// 시그니처를 모르는 함수는 인자 없는 함수와 같다고 증명되지 않아 서로를 가리지 않는다.
+#[test]
+fn an_unknown_signature_neither_hides_nor_is_hidden() {
+    for (a, b) in [(Some(""), None), (None, Some("")), (None, None)] {
+        let graph = calls_through(
+            "a, b, pg_catalog",
+            "PERFORM lower()",
+            &[("a", signed("lower", a)), ("b", signed("lower", b))],
+        );
+        assert_eq!(
+            candidates(&graph, "s.p"),
+            ["a.lower", "b.lower"],
+            "{a:?} {b:?}"
+        );
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Partial);
+    }
+    let graph = calls_through(
+        "a, b, pg_catalog",
+        "PERFORM lower(1)",
+        &[
+            ("a", signed("lower", Some(""))),
+            ("b", signed("lower", None)),
+        ],
+    );
+    assert_eq!(candidates(&graph, "s.p"), ["b.lower"]);
+    assert_eq!(state(&graph, "s.p"), AnalysisState::Partial);
+    // 둘 다 인자가 없다고 밝혔으면 앞 스키마가 가린다.
+    for (signature, call, target) in [
+        ("", "calc()", "Calls a.calc"),
+        ("integer", "calc(1)", "Calls a.calc(integer)"),
+    ] {
+        let graph = calls_through(
+            "a, b",
+            &format!("PERFORM {call}"),
+            &[
+                ("a", signed("calc", Some(signature))),
+                ("b", signed("calc", Some(signature))),
+            ],
+        );
+        assert_eq!(edges(&graph, "s.p"), [target]);
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Complete);
+    }
+}
+
+/// `agg(*)`는 인자 없는 집계를 부른다. `agg(식)`은 인자 하나다.
+#[test]
+fn a_star_argument_calls_the_aggregate_without_parameters() {
+    let zero = [("app", signed("count", Some("")))];
+    let graph = calls_through("app, pg_catalog", "PERFORM count(*)", &zero);
+    assert_eq!(candidates(&graph, "s.p"), ["app.count"]);
+    assert_eq!(state(&graph, "s.p"), AnalysisState::Partial);
+    let graph = calls_through("app, pg_catalog", "PERFORM count(1)", &zero);
+    assert!(candidates(&graph, "s.p").is_empty());
+    assert_eq!(state(&graph, "s.p"), AnalysisState::Complete);
+
+    let tally = [
+        ("app", signed("tally", Some(""))),
+        ("app", signed("tally", Some("integer"))),
+    ];
+    let graph = calls_through("app", "PERFORM tally(1), app.tally(1)", &tally);
+    assert_eq!(edges(&graph, "s.p"), ["Calls app.tally(integer)"]);
+    let graph = calls_through("app", "PERFORM app.tally(*)", &tally[..1]);
+    assert_eq!(edges(&graph, "s.p"), ["Calls app.tally"]);
+    assert_eq!(state(&graph, "s.p"), AnalysisState::Complete);
+
+    let graph = Fixture::new("postgres")
+        .schema(
+            "app",
+            vec![table("t"), view("v", "SELECT count(*) AS id FROM app.t")],
+            vec![signed("count", Some(""))],
+        )
+        .graph();
+    assert_eq!(candidates(&graph, "app.v"), ["app.count"]);
+}
+
+/// 스키마로 한정한 호출도 인자 수를 받지 못하는 함수에 잇지 않는다.
+#[test]
+fn a_call_no_overload_can_take_is_unresolved() {
+    let only = |name: &str| [("app", signed(name, Some("")))];
+    for (name, call) in [
+        ("lower", "app.lower(1, 2)"),
+        ("lower", "lower(1, 2)"),
+        ("calc", "app.calc(1, 2)"),
+        ("calc", "calc(1, 2)"),
+    ] {
+        let graph = calls_through("app", &format!("PERFORM {call}"), &only(name));
+        assert!(edges(&graph, "s.p").is_empty(), "{call}");
+        assert!(candidates(&graph, "s.p").is_empty(), "{call}");
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Partial, "{call}");
+    }
+    let graph = calls_through("app", "PERFORM app.calc()", &only("calc"));
+    assert_eq!(edges(&graph, "s.p"), ["Calls app.calc"]);
+    assert_eq!(state(&graph, "s.p"), AnalysisState::Complete);
+    // 기본값이 있을 수 있는 매개변수는 생략할 수 있고, 프로시저의 OUT 자리는 호출에 적는다.
+    let graph = calls_through(
+        "app",
+        "PERFORM app.calc(1)",
+        &[("app", signed("calc", Some("integer, integer")))],
+    );
+    assert_eq!(edges(&graph, "s.p"), ["Calls app.calc(integer, integer)"]);
+    let mut out = procedure("save", "sql", "SELECT 1");
+    out["signature"] = json!("IN a integer, OUT b integer");
+    let graph = calls_through("app", "CALL app.save(1, NULL)", &[("app", out)]);
+    assert_eq!(
+        edges(&graph, "s.p"),
+        ["Calls app.save(IN a integer, OUT b integer)"]
+    );
+}
+
+/// PostgreSQL의 공백은 ASCII뿐이다. 이름 끝의 U+00A0을 잘라 내면 다른 변수가 된다.
+#[test]
+fn a_no_break_space_stays_part_of_a_postgres_name() {
+    let run = |alias: &str, target: &str| {
+        let body = format!(
+            "CREATE PROCEDURE s.p() LANGUAGE plpgsql AS $$ DECLARE sql_cmd text := 'UPDATE s.audit SET id = 1'; {alias} ALIAS FOR sql_cmd; BEGIN {target} := 'SELECT id FROM s.orders'; EXECUTE sql_cmd; END $$"
+        );
+        Fixture::new("postgres")
+            .schema(
+                "s",
+                vec![table("audit"), table("orders")],
+                vec![procedure("p", "plpgsql", &body)],
+            )
+            .graph()
+    };
+    for (alias, target) in [
+        ("\"alt\u{a0}\"", "alt\u{a0}"),
+        ("alt\u{a0}", "\"alt\u{a0}\""),
+        ("\"\u{a0}alt\"", "\u{a0}alt"),
+    ] {
+        // 별칭으로 넣은 새 값이 원래 변수에 보인다.
+        let graph = run(alias, target);
+        assert_eq!(
+            edges(&graph, "s.p"),
+            ["Reads s.orders"],
+            "{alias:?} {target:?}"
+        );
+    }
+    // U+00A0이 붙은 이름은 `alt`와 다른 변수다.
+    let graph = run("alt", "alt\u{a0}");
+    assert_eq!(edges(&graph, "s.p"), ["Writes s.audit"]);
+}
+
+/// 몸체 `statement`가 닿는 대상. `s.f(integer)`, 커서 `c`, 테이블 `orders`·`audit`가 있다.
+fn loop_body(statement: &str) -> Graph {
+    let body = format!(
+        "CREATE PROCEDURE s.p() LANGUAGE plpgsql AS $$ DECLARE c CURSOR (p integer) FOR SELECT p; r record; i integer; BEGIN {statement} END $$"
+    );
+    let named = |name: &str| signed(name, Some("integer"));
+    Fixture::new("postgres")
+        .schema(
+            "s",
+            vec![table("orders"), table("audit")],
+            vec![
+                named("f"),
+                named("g"),
+                named("h"),
+                procedure("p", "plpgsql", &body),
+            ],
+        )
+        .graph()
+}
+
+#[test]
+fn every_kind_of_for_loop_source_is_read() {
+    for (statement, expected) in [
+        (
+            "FOR r IN DELETE FROM s.orders WHERE id = 1 RETURNING id LOOP NULL; END LOOP;",
+            vec!["Writes s.orders"],
+        ),
+        (
+            "FOR r IN UPDATE s.orders SET id = s.f(1) RETURNING id LOOP NULL; END LOOP;",
+            vec!["Calls s.f(integer)", "Writes s.orders"],
+        ),
+        (
+            "FOR r IN INSERT INTO s.audit (id) SELECT id FROM s.orders RETURNING id LOOP NULL; END LOOP;",
+            vec!["Reads s.orders", "Writes s.audit"],
+        ),
+        (
+            "FOR r IN VALUES (s.f(1)) LOOP NULL; END LOOP;",
+            vec!["Calls s.f(integer)"],
+        ),
+        (
+            "FOR i IN s.f(1) .. s.g(2) BY s.h(3) LOOP NULL; END LOOP;",
+            vec!["Calls s.f(integer)", "Calls s.g(integer)", "Calls s.h(integer)"],
+        ),
+        (
+            "FOR i IN REVERSE (SELECT max(id) FROM s.orders)..s.f(1) LOOP NULL; END LOOP;",
+            vec!["Calls s.f(integer)", "Reads s.orders"],
+        ),
+        (
+            "FOR r IN c(p := s.f(1)) LOOP NULL; END LOOP;",
+            vec!["Calls s.f(integer)"],
+        ),
+        (
+            "FOREACH i IN ARRAY ARRAY[s.f(1)] LOOP DELETE FROM s.audit; END LOOP;",
+            vec!["Calls s.f(integer)", "Writes s.audit"],
+        ),
+        ("FOR i IN 1..10 LOOP NULL; END LOOP;", vec![]),
+        ("FOR r IN c LOOP NULL; END LOOP;", vec![]),
+    ] {
+        let graph = loop_body(statement);
+        assert_eq!(edges(&graph, "s.p"), expected, "{statement}");
+        assert_eq!(
+            state(&graph, "s.p"),
+            AnalysisState::Complete,
+            "{statement}"
+        );
+    }
+    // MERGE의 대상과 원천도 남는다.
+    let graph = loop_body(
+        "FOR r IN MERGE INTO s.audit a USING s.orders o ON a.id = o.id WHEN MATCHED THEN DELETE RETURNING a.id LOOP NULL; END LOOP;",
+    );
+    let found = edges(&graph, "s.p");
+    assert!(
+        found.contains(&"Writes s.audit".to_owned())
+            || state(&graph, "s.p") == AnalysisState::Partial,
+        "{found:?}"
+    );
+    for unread in [
+        "FOR r IN DELETE FROM WHERE RETURNING id LOOP NULL; END LOOP;",
+        "FOR i IN 1.. LOOP NULL; END LOOP;",
+        "FOR i IN s.f( .. 2 LOOP NULL; END LOOP;",
+        "FOR r IN c s.f(1) LOOP NULL; END LOOP;",
+    ] {
+        let graph = loop_body(unread);
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Partial, "{unread}");
+    }
+}
+
+#[test]
+fn expressions_of_case_raise_and_open_are_read() {
+    for (statement, expected) in [
+        (
+            "CASE s.f(1) WHEN s.g(2), 3 THEN NULL; WHEN s.h(4) THEN NULL; ELSE NULL; END CASE;",
+            vec![
+                "Calls s.f(integer)",
+                "Calls s.g(integer)",
+                "Calls s.h(integer)",
+            ],
+        ),
+        (
+            "CASE CASE WHEN true THEN s.f(1) END WHEN 1 THEN DELETE FROM s.audit; END CASE;",
+            vec!["Calls s.f(integer)", "Writes s.audit"],
+        ),
+        (
+            "IF CASE WHEN true THEN s.f(1) ELSE 2 END = 1 THEN DELETE FROM s.audit; END IF;",
+            vec!["Calls s.f(integer)", "Writes s.audit"],
+        ),
+        (
+            "RAISE NOTICE 'a, (%) %', s.f(1), (SELECT max(id) FROM s.orders);",
+            vec!["Calls s.f(integer)", "Reads s.orders"],
+        ),
+        (
+            "RAISE EXCEPTION '%', s.f(1) USING HINT = s.g(2), DETAIL := s.h(3);",
+            vec![
+                "Calls s.f(integer)",
+                "Calls s.g(integer)",
+                "Calls s.h(integer)",
+            ],
+        ),
+        ("RAISE USING MESSAGE = s.f(1);", vec!["Calls s.f(integer)"]),
+        (
+            "RAISE unique_violation USING MESSAGE = s.f(1);",
+            vec!["Calls s.f(integer)"],
+        ),
+        ("RAISE NOTICE 'using (x)';", vec![]),
+        ("OPEN c(s.f(1));", vec!["Calls s.f(integer)"]),
+        ("OPEN c(p := s.f(1));", vec!["Calls s.f(integer)"]),
+        ("OPEN c(p => s.f(1));", vec!["Calls s.f(integer)"]),
+        (
+            "OPEN c(1); FETCH ABSOLUTE s.f(1) FROM c INTO i;",
+            vec!["Calls s.f(integer)"],
+        ),
+        (
+            "OPEN c FOR DELETE FROM s.orders RETURNING id;",
+            vec!["Writes s.orders"],
+        ),
+    ] {
+        let graph = loop_body(statement);
+        assert_eq!(edges(&graph, "s.p"), expected, "{statement}");
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Complete, "{statement}");
+    }
+    for unread in [
+        "CASE s.f( WHEN 1 THEN NULL; END CASE;",
+        "RAISE NOTICE '%', s.f(;",
+        "RAISE EXCEPTION USING s.f(1);",
+        "OPEN c(s.f(1)) s.g(2);",
+    ] {
+        let graph = loop_body(unread);
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Partial, "{unread}");
+    }
+}
+
+/// `#`이 임시 테이블을 뜻하는 것은 SQL Server뿐이다.
+#[test]
+fn a_hash_name_is_a_permanent_table_outside_sql_server() {
+    let run = |sql: &str| {
+        Fixture::new("postgres")
+            .schema(
+                "s",
+                vec![table("#perm"), table("orders")],
+                vec![procedure("p", "plpgsql", sql)],
+            )
+            .graph()
+    };
+    for (statement, expected) in [
+        ("DROP TABLE \"#perm\";", vec!["Writes s.#perm"]),
+        (
+            "ALTER TABLE s.\"#perm\" ADD COLUMN extra integer;",
+            vec!["Writes s.#perm"],
+        ),
+        (
+            "CREATE TABLE \"#perm\" (id integer); INSERT INTO s.orders (id) SELECT id FROM \"#perm\";",
+            vec!["Reads s.#perm", "Writes s.#perm", "Writes s.orders"],
+        ),
+    ] {
+        let graph = run(&format!("BEGIN {statement} END"));
+        assert_eq!(edges(&graph, "s.p"), expected, "{statement}");
+    }
+    let graph = body(
+        "sqlserver",
+        "dbo",
+        &["#perm", "orders"],
+        "p",
+        "CREATE PROCEDURE p AS BEGIN CREATE TABLE #perm (id int); INSERT INTO orders (id) SELECT id FROM #perm; DROP TABLE #perm; END",
+    );
+    let found = edges(&graph, "dbo.p");
+    assert!(found.contains(&"Writes dbo.orders".to_owned()), "{found:?}");
+    assert!(!found.contains(&"Writes dbo.#perm".to_owned()), "{found:?}");
+}
+
+/// 인자 수를 받지 못하는 함수는 DEFAULT가 부를 수 없으므로 후보로도 남기지 않는다.
+#[test]
+fn a_default_no_function_can_take_has_no_candidates() {
+    for default in ["app.calc_total(1)", "calc_total(1)"] {
+        let mut owner = table("t");
+        owner["columns"][0]["default"] = json!(default);
+        let graph = Fixture::new("postgres")
+            .schema("app", vec![owner], vec![signed("calc_total", Some(""))])
+            .graph();
+        assert!(edges(&graph, "app.t.id").is_empty(), "{default}");
+        assert!(candidates(&graph, "app.t.id").is_empty(), "{default}");
+        assert_eq!(
+            state(&graph, "app.t.id"),
+            AnalysisState::Partial,
+            "{default}"
+        );
+    }
 }

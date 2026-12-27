@@ -8,8 +8,8 @@ use sqlparser::ast::{ObjectName, ObjectType, Statement};
 /// 문장이 구조를 바꾸는 기존 관계의 이름. DDL이 아니면 비어 있다.
 ///
 /// `CREATE TABLE … AS`와 임시 테이블은 값의 출처와 가림을 따로 다루므로 여기 없다. `#`로 시작하는
-/// T-SQL 임시 테이블은 카탈로그 관계가 아니다.
-pub(crate) fn written_relations(statement: &Statement) -> Vec<&ObjectName> {
+/// T-SQL 임시 테이블은 카탈로그 관계가 아니다. 다른 방언의 `"#t"`는 이름이 그럴 뿐 실제 테이블이다.
+pub(crate) fn written_relations(statement: &Statement, mssql: bool) -> Vec<&ObjectName> {
     let names: Vec<&ObjectName> = match statement {
         Statement::Drop {
             object_type: ObjectType::Table | ObjectType::View | ObjectType::MaterializedView,
@@ -26,12 +26,12 @@ pub(crate) fn written_relations(statement: &Statement) -> Vec<&ObjectName> {
     };
     names
         .into_iter()
-        .filter(|name| !is_hash_temporary(name))
+        .filter(|name| !(mssql && is_hash_name(name)))
         .collect()
 }
 
-/// T-SQL 임시 테이블 이름(`#t`·`##t`)인가.
-pub(crate) fn is_hash_temporary(name: &ObjectName) -> bool {
+/// SQL Server에서 임시 테이블을 뜻하는 이름(`#t`·`##t`)인가.
+pub(crate) fn is_hash_name(name: &ObjectName) -> bool {
     name.0
         .last()
         .and_then(|part| part.as_ident())

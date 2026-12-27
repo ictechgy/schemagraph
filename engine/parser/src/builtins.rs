@@ -4,8 +4,9 @@
 //! 의존자 없는 후보로 보고된다. 카탈로그에 같은 이름의 routine이 있을 때만 인자 수로 다시 본다.
 
 use std::collections::HashSet;
+use std::hash::Hash;
 
-use schemagraph_core::{EdgeKind, Graph, VertexId};
+use schemagraph_core::{EdgeKind, Graph, VertexId, VertexKind};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, Value,
 };
@@ -13,6 +14,16 @@ use sqlparser::ast::{
 use super::identifiers::{name_part, Folding};
 use super::{body_edge, resolve_routine, scope, split_top_level_commas};
 use super::{CallNotes, Namespace, RoutineHit};
+
+/// 이름으로 적은 routine 호출.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct RoutineCall {
+    pub(crate) schema: Option<String>,
+    pub(crate) name: String,
+    /// 호출에 적은 인자들. trigger의 `EXECUTE FUNCTION f('x')`처럼 인자가 함수에 전달되지 않거나 오버로드를 인자
+    /// 수로 가르지 않는 방언이면 None이다.
+    pub(crate) arguments: Option<CallArguments>,
+}
 
 /// 내장 함수와 이름이 같은 한 부분 호출.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -24,14 +35,23 @@ pub(crate) struct BuiltinCall {
 }
 
 /// 서로 다른 호출을 처음 나온 순서대로 모은다. 같은 호출인지는 해시로 찾아 호출 수의 제곱이 되지 않게 한다.
-#[derive(Debug, Default)]
-pub(crate) struct BuiltinCalls {
-    ordered: Vec<BuiltinCall>,
-    seen: HashSet<BuiltinCall>,
+#[derive(Debug)]
+pub(crate) struct Calls<T> {
+    ordered: Vec<T>,
+    seen: HashSet<T>,
 }
 
-impl BuiltinCalls {
-    pub(crate) fn record(&mut self, call: BuiltinCall) {
+impl<T> Default for Calls<T> {
+    fn default() -> Self {
+        Self {
+            ordered: Vec::new(),
+            seen: HashSet::new(),
+        }
+    }
+}
+
+impl<T: Clone + Eq + Hash> Calls<T> {
+    pub(crate) fn record(&mut self, call: T) {
         if !self.seen.contains(&call) {
             self.seen.insert(call.clone());
             self.ordered.push(call);
@@ -40,6 +60,10 @@ impl BuiltinCalls {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.ordered.is_empty()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        self.ordered.iter()
     }
 }
 
@@ -78,6 +102,7 @@ impl CallArguments {
     pub(crate) fn of(name: &ObjectName, arguments: &FunctionArguments) -> Self {
         match arguments {
             FunctionArguments::List(list) => Self::listed(name, &list.args),
+            // 괄호 없는 이름과 서브쿼리 인자.
             other => Self {
                 count: argument_count(other),
                 types: Vec::new(),
@@ -93,8 +118,10 @@ impl CallArguments {
             .last()
             .and_then(|part| part.as_ident())
             .is_some_and(|name| !sequence_parameters(&name.value.to_ascii_lowercase()).is_empty());
+        // `count(*)`의 `*`는 인자가 아니라 인자 없는 집계를 부르는 문법이다. `count(t.*)`는 행 하나를 넘긴다.
+        let star = matches!(arguments, [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]);
         Self {
-            count: arguments.len(),
+            count: if star { 0 } else { arguments.len() },
             types: if typed {
                 arguments.iter().map(argument_type).collect()
             } else {
@@ -296,20 +323,36 @@ enum Fit {
     No,
 }
 
-/// 정점 id의 시그니처(`s.f(integer, text)`)가 받는 입력 매개변수들. 시그니처가 없으면 None이다.
-fn input_parameters<'a>(graph: &Graph, id: &'a VertexId) -> Option<Vec<&'a str>> {
-    let base = graph
+/// 정점 id에 적힌 시그니처(`s.f(integer, text)`의 `integer, text`). 없으면 None이다.
+fn written_signature<'a>(graph: &Graph, id: &'a VertexId) -> Option<&'a str> {
+    let vertex = graph.vertex(id)?;
+    let base = VertexId::object(&vertex.schema, &vertex.name);
+    let rest = id.as_str().strip_prefix(base.as_str())?.strip_prefix('(')?;
+    rest.rfind(')').map(|end| &rest[..end])
+}
+
+/// 문서가 밝힌 시그니처. 인자가 없다고 밝힌 routine은 빈 문자열이고, 시그니처를 모르면 None이다.
+///
+/// 정점 id는 두 경우 모두 `s.f`라 id만 비교하면 모르는 시그니처를 인자 없는 것과 같다고 보게 된다.
+pub(crate) fn known_signature<'a>(
+    graph: &Graph,
+    catalog: &scope::CatalogIndex<'_>,
+    id: &'a VertexId,
+) -> Option<&'a str> {
+    written_signature(graph, id).or_else(|| catalog.takes_no_arguments(graph, id).then_some(""))
+}
+
+/// 호출이 값을 적어야 하는 매개변수들. 시그니처가 없으면 None이다.
+fn call_parameters<'a>(graph: &Graph, id: &'a VertexId) -> Option<Vec<&'a str>> {
+    let signature = written_signature(graph, id)?;
+    // 함수 호출에는 OUT 매개변수를 적지 않지만, 프로시저의 `CALL p(1, NULL)`은 그 자리도 적는다.
+    let procedure = graph
         .vertex(id)
-        .map(|vertex| VertexId::object(&vertex.schema, &vertex.name));
-    let signature = base
-        .as_ref()
-        .and_then(|base| id.as_str().strip_prefix(base.as_str()))
-        .and_then(|rest| rest.strip_prefix('('))
-        .and_then(|rest| rest.rfind(')').map(|end| &rest[..end]))?;
+        .is_some_and(|vertex| vertex.kind == VertexKind::Procedure);
     let parameters = split_top_level_commas(signature).into_iter().map(str::trim);
     Some(
         parameters
-            .filter(|parameter| !parameter.is_empty() && !has_mode(parameter, "OUT"))
+            .filter(|parameter| !parameter.is_empty() && (procedure || !has_mode(parameter, "OUT")))
             .collect(),
     )
 }
@@ -330,7 +373,7 @@ fn fit(
     arguments: &CallArguments,
 ) -> Fit {
     let count = arguments.count;
-    let Some(parameters) = input_parameters(graph, id) else {
+    let Some(parameters) = call_parameters(graph, id) else {
         // 인자 없는 함수의 id에는 괄호가 없고, 시그니처를 싣지 않은 문서도 그렇다.
         return if count == 0 {
             Fit::Exact
@@ -387,7 +430,7 @@ fn rejects(parameter: &str, argument: &str) -> bool {
 
 /// 타입을 아는 인자 가운데 이 routine의 매개변수가 받지 못하는 것이 있는가. 시그니처를 모르면 없다고 본다.
 fn rejects_any(graph: &Graph, id: &VertexId, arguments: &CallArguments) -> bool {
-    let Some(parameters) = input_parameters(graph, id) else {
+    let Some(parameters) = call_parameters(graph, id) else {
         return false;
     };
     let last = parameters
@@ -399,29 +442,31 @@ fn rejects_any(graph: &Graph, id: &VertexId, arguments: &CallArguments) -> bool 
     })
 }
 
-/// 이름으로 찾은 함수 가운데 이 호출의 인자 수를 받을 수 없는 것을 뺀다.
-///
-/// 모두 빠지면 실제 대상이 문서에 없는 것이다. 어느 것에도 잇지 않게, 하나뿐이어도 후보로만 남긴다.
+/// 이름으로 찾은 routine을 호출의 인자 수로 거른 결과.
+pub(crate) enum Narrowed {
+    /// 부를 수 있는 routine들. 이름이 문서에 없으면 [`RoutineHit::None`]이다.
+    Hit(RoutineHit),
+    /// 이름은 있지만 어느 것도 이 인자 수를 받지 못한다. 실제 대상이 문서에 없으므로 후보도 아니다.
+    Rejected,
+}
+
+/// 이름으로 찾은 routine 가운데 이 호출의 인자 수를 받을 수 없는 것을 뺀다.
 pub(crate) fn narrow(
     graph: &Graph,
     catalog: &scope::CatalogIndex<'_>,
     hit: RoutineHit,
     arguments: &CallArguments,
-) -> RoutineHit {
-    let all = match hit {
+) -> Narrowed {
+    let mut fitting = match hit {
         RoutineHit::Ambiguous(all) => all,
         RoutineHit::One(id) => vec![id],
-        RoutineHit::None => return RoutineHit::None,
+        RoutineHit::None => return Narrowed::Hit(RoutineHit::None),
     };
-    let mut fitting: Vec<VertexId> = all
-        .iter()
-        .filter(|id| fit(graph, catalog, id, arguments) != Fit::No)
-        .cloned()
-        .collect();
+    fitting.retain(|id| fit(graph, catalog, id, arguments) != Fit::No);
     match fitting.len() {
-        0 => RoutineHit::Ambiguous(all),
-        1 => RoutineHit::One(fitting.remove(0)),
-        _ => RoutineHit::Ambiguous(fitting),
+        0 => Narrowed::Rejected,
+        1 => Narrowed::Hit(RoutineHit::One(fitting.remove(0))),
+        _ => Narrowed::Hit(RoutineHit::Ambiguous(fitting)),
     }
 }
 
@@ -472,17 +517,17 @@ pub(crate) fn choose(
 ///
 /// 인자 수가 내장 함수와 맞지 않으면 사용자 routine만 부를 수 있다. 내장 함수도 받을 수 있는 인자 수면
 /// 서버는 인자 타입까지 보고 고르는데 몸체만으로는 타입을 모르므로, 후보로 남기고 간선은 만들지 않는다.
-/// 맞는 사용자 routine이 없으면 내장 호출이라 아무것도 남기지 않는다.
+/// 내장 함수만 받을 수 있으면 아무것도 남기지 않고, 어느 쪽도 받지 못하면 대상이 문서에 없다고 알린다.
 pub(crate) fn apply_builtin_calls(
     graph: &mut Graph,
     namespace: Namespace<'_>,
     from: &VertexId,
-    calls: &BuiltinCalls,
+    calls: &Calls<BuiltinCall>,
     out: CallNotes<'_>,
     catalog: &scope::CatalogIndex<'_>,
 ) -> bool {
     let mut ambiguous = false;
-    for call in &calls.ordered {
+    for call in calls.iter() {
         let lookup = catalog.lookup(false).for_routines();
         let hits = match namespace.search_path {
             Some(path) if !call.path_changed => {
@@ -493,10 +538,9 @@ pub(crate) fn apply_builtin_calls(
                         RoutineHit::None
                     )
                 });
-                if !known {
-                    continue;
-                }
-                path.routine_hit(graph, &call.name, lookup)
+                known
+                    .then(|| path.routine_hit(graph, catalog, &call.name, lookup))
+                    .flatten()
                     .into_iter()
                     .collect()
             }
@@ -512,7 +556,14 @@ pub(crate) fn apply_builtin_calls(
                 .is_some_and(|path| path.shadows_types());
         let arguments = call.arguments.clone().seen_through(shadowed);
         let (candidates, builtin) = match choose(graph, catalog, &call.name, &arguments, hits) {
-            Choice::Builtin | Choice::User(RoutineHit::None) => continue,
+            Choice::Builtin => continue,
+            Choice::User(RoutineHit::None) => {
+                out.notes.push(format!(
+                    "{from} calls {} with {} argument(s), which neither the built-in function nor a collected routine takes; edge omitted",
+                    call.name, call.arguments.count
+                ));
+                continue;
+            }
             Choice::User(RoutineHit::One(id)) if !call.path_changed => {
                 graph.add_edge(body_edge(from, id, EdgeKind::Calls));
                 continue;
@@ -764,8 +815,7 @@ fn postgres_builtin_arguments(name: &str) -> Option<(usize, usize)> {
         | "pg_table_is_visible"
         | "pg_function_is_visible" => (1, 1),
         "round" | "log" | "length" | "trim" | "ltrim" | "rtrim" | "btrim" | "age"
-        | "to_timestamp" | "current_setting" | "json_object" | "row_to_json"
-        | "obj_description" => (1, 2),
+        | "to_timestamp" | "current_setting" | "row_to_json" | "obj_description" => (1, 2),
         "lag" | "lead" => (1, 3),
         "mod" | "power" | "pow" | "position" | "repeat" | "left" | "right" | "strpos"
         | "string_agg" | "nullif" | "to_date" | "to_char" | "to_number" | "extract"
@@ -800,9 +850,9 @@ fn postgres_builtin_arguments(name: &str) -> Option<(usize, usize)> {
         | "json_extract_path_text"
         | "jsonb_extract_path"
         | "jsonb_extract_path_text" => (1, ANY),
-        "jsonb_build_object" | "jsonb_build_array" | "json_array" | "json_value" | "json_query"
-        | "row_number" | "rank" | "dense_rank" | "cume_dist" | "percent_rank" | "exists"
-        | "case" | "cast" => (0, ANY),
+        "jsonb_build_object" | "jsonb_build_array" | "json_array" | "json_object"
+        | "json_value" | "json_query" | "row_number" | "rank" | "dense_rank" | "cume_dist"
+        | "percent_rank" | "exists" | "case" | "cast" => (0, ANY),
         // 시퀀스 함수. 인자 수가 다르면 같은 이름의 사용자 함수다.
         "lastval" => (0, 0),
         "nextval" | "currval" => (1, 1),
@@ -1138,7 +1188,7 @@ mod tests {
 
     #[test]
     fn 같은_호출은_한_번만_모은다() {
-        let mut calls = BuiltinCalls::default();
+        let mut calls = Calls::default();
         assert!(calls.is_empty());
         for (name, path_changed) in [("b", false), ("a", false), ("b", false), ("b", true)] {
             calls.record(BuiltinCall {

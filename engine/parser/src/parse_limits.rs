@@ -15,6 +15,7 @@
 use std::borrow::Cow;
 
 use crate::comments::Lexis;
+use crate::identifiers::SqlTrim;
 use sqlparser::ast::{Expr, Statement};
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect};
 use sqlparser::keywords::Keyword;
@@ -199,7 +200,7 @@ fn mark_variadic_arguments(dialect: &dyn Dialect, sql: &str) -> Option<String> {
     let mut marked = String::new();
     let mut copied = 0;
     for start in crate::find_all_keywords(sql, "VARIADIC") {
-        if !sql[..start].trim_end().ends_with(['(', ',']) {
+        if !sql[..start].sql_trim_end().ends_with(['(', ',']) {
             continue;
         }
         marked.push_str(&sql[copied..start]);

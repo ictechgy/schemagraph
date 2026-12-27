@@ -6,7 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::identifiers::{name_len, name_part, raw_name, unicode_body, unicode_name, Folding};
+use super::identifiers::{
+    name_len, name_part, raw_name, unicode_body, unicode_name, Folding, SqlTrim,
+};
 
 /// 상수 텍스트 식을 해석할 때 적용할 SQL 방언의 차이.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -422,7 +424,7 @@ fn normalize_variable(name: &str) -> String {
 /// 따옴표를 남긴다 — 떼면 한정한 이름 `blk.v`와 같은 철자가 된다. 다른 방언은 인용 이름의 대소문자 규칙을
 /// 문서로 정할 수 없다(MySQL의 `ANSI_QUOTES`, Db2).
 pub(crate) fn variable_key(name: &str, dialect: TextDialect) -> Option<String> {
-    let name = name.trim();
+    let name = name.sql_trim();
     let unicode = unicode_body(name).is_some();
     if !unicode && !name.starts_with(['"', '`', '[']) {
         return Some(normalize_variable(name));

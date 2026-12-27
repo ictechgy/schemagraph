@@ -265,6 +265,31 @@ pub struct Evidence {
     pub detail: String,
 }
 
+/// 컬럼 DEFAULT가 부르는 대상을 하나로 고르지 못했다는 진단의 코드.
+pub const DEFAULT_PARTIAL_CODE: &str = "SG_DEFAULT_PARTIAL";
+
+impl Evidence {
+    /// 컬럼 DEFAULT 식이 대상을 쓴다는 근거. `verb`는 `depends on`처럼 관계를 적은 말이다.
+    pub fn column_default(column: &VertexId, verb: &str, target: &VertexId) -> Self {
+        Self {
+            layer: EvidenceLayer::BodyParse,
+            detail: format!("column {column} DEFAULT {verb} {target}"),
+        }
+    }
+
+    /// [`Evidence::column_default`]로 만든 근거인가.
+    ///
+    /// 객체 레벨로 투영하면 간선의 출발점이 컬럼에서 객체로 바뀌고 이 근거만 남는다. DEFAULT는 객체를 조회하지
+    /// 않아도 실행되므로, 그 뷰가 `dead` 후보라는 이유로 DEFAULT가 부르는 함수까지 후보로 보면 안 된다.
+    pub fn is_column_default(&self) -> bool {
+        self.layer == EvidenceLayer::BodyParse
+            && self
+                .detail
+                .strip_prefix("column ")
+                .is_some_and(|detail| detail.contains(" DEFAULT "))
+    }
+}
+
 /// 방향 간선 하나.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edge {
