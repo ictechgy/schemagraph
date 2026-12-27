@@ -1,6 +1,6 @@
 # schemagraph
 
-The release target is **0.9.0**. GitHub binaries, crates.io `schemagraph-cli`, and Maven artifacts are separate publication channels; confirm the exact version before installation. See [installation](INSTALLATION.md) and the [breaking changes](RELEASE-NOTES.md).
+The release target is **0.10.0**. GitHub binaries, crates.io `schemagraph-cli`, and Maven artifacts are separate publication channels; confirm the exact version before installation. See [installation](INSTALLATION.md) and the [breaking changes](RELEASE-NOTES.md).
 
 <img src="icon.png" alt="schemagraph's owl mascot" width="112" height="112" align="right">
 
@@ -39,7 +39,7 @@ schemagraph --version
 
 Cargo and GitHub binaries are published separately, and not every version is on
 every channel: crates.io has no 0.7.1, 0.8.0 or 0.8.1 (the SQLite migration helper
-and `merge`/`openlineage` reached Cargo users in 0.9.0). Use the matching binary
+and `merge`/`openlineage` reached Cargo users in 0.10.0). Use the matching binary
 archive or source tag described in [the installation guide](INSTALLATION.md), and
 check the channel table in [RELEASE-NOTES.md](RELEASE-NOTES.md#publication-channels)
 before pinning a crate version.
