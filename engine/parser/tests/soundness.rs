@@ -1813,3 +1813,373 @@ fn a_polymorphic_user_function_sharing_a_builtin_name_stays_reachable() {
         }
     }
 }
+
+/// `"user"`로 선언한 변수는 쓰기 자리에서 `user`로도 가리킨다. 값 키워드라는 이유로 옛 값을 남기지 않는다.
+#[test]
+fn a_variable_named_like_a_value_keyword_loses_its_value_when_written() {
+    for name in [
+        "user",
+        "current_date",
+        "current_user",
+        "session_user",
+        "current_schema",
+    ] {
+        for write in [
+            format!("SELECT 'DELETE FROM actual' INTO {name};"),
+            format!("CALL s.fill({name});"),
+            format!("CALL s.fill(({name}));"),
+            format!("{name} := lower('DELETE FROM actual');"),
+            format!("{name} = lower('DELETE FROM actual');"),
+        ] {
+            let graph = plpgsql(&format!(
+                "DECLARE \"{name}\" text := 'UPDATE audit SET id = 1'; BEGIN {write} EXECUTE \"{name}\"; END;"
+            ));
+            assert!(
+                !edges(&graph, "s.p").contains(&"Writes s.audit".to_owned()),
+                "{write}"
+            );
+            assert_eq!(state(&graph, "s.p"), AnalysisState::Partial, "{write}");
+        }
+        // 별칭의 대상도 그 변수다.
+        let graph = plpgsql(&format!(
+            "DECLARE \"{name}\" text := 'UPDATE audit SET id = 1'; alt ALIAS FOR {name}; BEGIN SELECT 'x' INTO alt; EXECUTE \"{name}\"; END;"
+        ));
+        assert!(edges(&graph, "s.p").is_empty(), "{name}");
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Partial, "{name}");
+        // 식 안의 `user`는 변수가 아니라 SQL 값이다.
+        let graph = plpgsql(&format!(
+            "DECLARE \"{name}\" text := 'UPDATE audit SET id = 1'; BEGIN EXECUTE {name}; END;"
+        ));
+        assert!(edges(&graph, "s.p").is_empty(), "{name}");
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Partial, "{name}");
+    }
+    // 대입한 값은 그 변수로 따라간다. 선언하지 않은 키워드 인자는 추적 값을 버리게 하지 않는다.
+    let graph = plpgsql(
+        "DECLARE \"user\" text; sql_cmd text := 'UPDATE audit SET id = 1'; BEGIN user := 'DELETE FROM actual'; CALL s.log(current_date); EXECUTE \"user\"; EXECUTE sql_cmd; END;",
+    );
+    let found = edges(&graph, "s.p");
+    for expected in ["Writes s.actual", "Writes s.audit"] {
+        assert!(found.contains(&expected.to_owned()), "{found:?}");
+    }
+}
+
+/// 점이 든 인용 이름 하나와 레이블로 한정한 이름은 다른 변수다.
+#[test]
+fn a_quoted_name_with_a_dot_is_not_a_qualified_variable() {
+    for body in [
+        "<<blk>> DECLARE \"blk.sql_cmd\" text := 'UPDATE audit SET id = 1'; sql_cmd text := 'DELETE FROM actual'; BEGIN EXECUTE blk.sql_cmd; END;",
+        "<<blk>> DECLARE \"blk.sql_cmd\" text := 'UPDATE audit SET id = 1'; sql_cmd text := 'DELETE FROM actual'; BEGIN EXECUTE blk . sql_cmd; END;",
+        "<<blk>> DECLARE sql_cmd text := 'DELETE FROM actual'; BEGIN \"blk.sql_cmd\" := 'UPDATE audit SET id = 1'; EXECUTE blk.sql_cmd; END;",
+    ] {
+        let graph = plpgsql(body);
+        assert!(
+            !edges(&graph, "s.p").contains(&"Writes s.audit".to_owned()),
+            "{body}"
+        );
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Partial, "{body}");
+    }
+    // 인용 이름 자체는 여전히 따라간다.
+    let graph = plpgsql(
+        "DECLARE \"blk.sql_cmd\" text := 'UPDATE audit SET id = 1'; BEGIN EXECUTE \"blk.sql_cmd\"; END;",
+    );
+    assert_eq!(edges(&graph, "s.p"), ["Writes s.audit"]);
+    assert_eq!(state(&graph, "s.p"), AnalysisState::Complete);
+}
+
+/// 문장 머리와 같은 단어인 이름의 대입과, 중첩 주석 뒤의 별칭 선언을 읽는다.
+#[test]
+fn an_alias_named_like_a_statement_or_after_a_nested_comment_is_followed() {
+    for (declare, write) in [
+        ("open ALIAS FOR sql_cmd;", "open := 'DELETE FROM actual';"),
+        ("open ALIAS FOR sql_cmd;", "open = 'DELETE FROM actual';"),
+        (
+            "open ALIAS FOR sql_cmd;",
+            "open /* a /* b */ c */ := 'DELETE FROM actual';",
+        ),
+        (
+            "\"select\" ALIAS FOR sql_cmd;",
+            "select := 'DELETE FROM actual';",
+        ),
+        (
+            "alt /* a /* b */ c */ ALIAS FOR sql_cmd;",
+            "alt := 'DELETE FROM actual';",
+        ),
+        (
+            "alt ALIAS /* a /* b */ */ FOR /* /* */ */ sql_cmd;",
+            "alt := 'DELETE FROM actual';",
+        ),
+    ] {
+        let graph = plpgsql(&format!(
+            "DECLARE sql_cmd text := 'UPDATE audit SET id = 1'; {declare} BEGIN {write} EXECUTE sql_cmd; END;"
+        ));
+        assert_eq!(
+            edges(&graph, "s.p"),
+            ["Writes s.actual"],
+            "{declare} {write}"
+        );
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Complete, "{declare}");
+    }
+    // 레이블로 한정하면 어느 변수인지 정하지 않고 값을 버린다.
+    let graph = plpgsql(
+        "<<blk>> DECLARE sql_cmd text := 'UPDATE audit SET id = 1'; open ALIAS FOR sql_cmd; BEGIN blk.open := 'DELETE FROM actual'; EXECUTE sql_cmd; END;",
+    );
+    assert!(edges(&graph, "s.p").is_empty());
+    assert_eq!(state(&graph, "s.p"), AnalysisState::Partial);
+    // 상수 식 안의 중첩 주석도 같은 자리에서 끝난다.
+    let graph =
+        plpgsql("BEGIN EXECUTE 'UPDATE audit' /* a /* b */ || ' SET x' */ || ' SET id = 1'; END;");
+    assert_eq!(edges(&graph, "s.p"), ["Writes s.audit"]);
+}
+
+/// `pg_catalog`가 뒤에 있는 경로에서는 앞 스키마의 도메인이 `regclass`일 수 있다.
+#[test]
+fn an_unqualified_type_may_be_shadowed_when_pg_catalog_comes_late() {
+    let run = |path: &str, call: &str, signature: &str| {
+        let name = call.split('(').next().unwrap();
+        let body = format!(
+            "CREATE PROCEDURE s.p() LANGUAGE plpgsql SET search_path TO {path} AS $$ BEGIN PERFORM {call}; END; $$"
+        );
+        Fixture::new("postgres")
+            .schema(
+                "s",
+                vec![sequence("q")],
+                vec![overload(name, signature), procedure("p", "plpgsql", &body)],
+            )
+            .graph()
+    };
+    for call in ["nextval('s.q'::regclass)", "nextval(regclass 's.q')"] {
+        let graph = run("s, pg_catalog", call, "text");
+        assert_eq!(candidates(&graph, "s.p"), ["s.nextval(text)"], "{call}");
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Partial, "{call}");
+    }
+    for (path, call) in [
+        ("s, pg_catalog", "nextval('s.q'::pg_catalog.regclass)"),
+        ("pg_catalog, s", "nextval('s.q'::regclass)"),
+        ("s", "nextval('s.q'::regclass)"),
+    ] {
+        let graph = run(path, call, "text");
+        assert_eq!(edges(&graph, "s.p"), ["UsesSequence s.q"], "{path} {call}");
+        assert_eq!(
+            state(&graph, "s.p"),
+            AnalysisState::Complete,
+            "{path} {call}"
+        );
+    }
+    // 가려질 수 있는 `text`로는 내장 `setval`을 제외하지 못한다.
+    for (path, sequence) in [("s, pg_catalog", true), ("s", false)] {
+        let graph = run(path, "setval('s.q', '1'::text)", "text, text");
+        assert_eq!(
+            edges(&graph, "s.p").contains(&"UsesSequence s.q".to_owned()),
+            sequence,
+            "{path}"
+        );
+    }
+}
+
+/// 내장 시퀀스 함수가 받지 못하는 호출의 문자열은 시퀀스 이름이 아니다.
+#[test]
+fn a_user_setval_does_not_use_the_sequence_its_text_names() {
+    let run = |call: &str, signature: &str| {
+        let mut orders = table("orders");
+        orders["columns"][0]["default"] = json!(call);
+        Fixture::new("postgres")
+            .schema(
+                "s",
+                vec![
+                    sequence("q"),
+                    orders,
+                    view("v", &format!("SELECT {call} AS id")),
+                ],
+                vec![
+                    overload("setval", signature),
+                    procedure("p", "plpgsql", &format!("BEGIN PERFORM {call}; END;")),
+                ],
+            )
+            .graph()
+    };
+    let graph = run("setval('s.q', true)", "text, boolean");
+    for owner in ["s.p", "s.v"] {
+        assert_eq!(
+            edges(&graph, owner),
+            ["Calls s.setval(text, boolean)"],
+            "{owner}"
+        );
+        assert_eq!(state(&graph, owner), AnalysisState::Complete, "{owner}");
+    }
+    assert_eq!(
+        edges(&graph, "s.orders.id"),
+        ["DependsOn s.setval(text, boolean)"]
+    );
+    // 형을 적은 이름은 사용자 함수에 넘겨도 그 시퀀스를 가리킨다.
+    let graph = run("setval('s.q'::regclass, true)", "regclass, boolean");
+    for owner in ["s.p", "s.v", "s.orders.id"] {
+        let mut found = edges(&graph, owner);
+        found.sort();
+        let verb = if owner == "s.orders.id" {
+            "DependsOn"
+        } else {
+            "Calls"
+        };
+        assert_eq!(
+            found,
+            [
+                format!("{verb} s.setval(regclass, boolean)"),
+                "UsesSequence s.q".to_owned()
+            ],
+            "{owner}"
+        );
+    }
+}
+
+/// 다른 스키마의 함수와 `VARIADIC` 인자를 쓰는 DEFAULT도 간선이나 후보를 남긴다.
+#[test]
+fn a_default_reaches_functions_outside_its_schema_and_variadic_calls() {
+    let run = |default: &str, routines: Vec<Value>, elsewhere: Vec<Value>| {
+        let mut orders = table("i");
+        orders["columns"][0]["default"] = json!(default);
+        Fixture::new("postgres")
+            .schema("d", vec![orders], vec![])
+            .schema("s", vec![sequence("q"), sequence("r")], routines)
+            .schema("t", vec![], elsewhere)
+            .graph()
+    };
+    let sorted = |graph: &schemagraph_core::Graph| {
+        let mut found = edges(graph, "d.i.id");
+        found.sort();
+        found
+    };
+    let variadic = || overload("setval", "VARIADIC regclass[]");
+    for (default, routines) in [
+        (
+            "s.setval(VARIADIC ARRAY['s.q'::regclass, 's.r'::regclass])",
+            vec![variadic()],
+        ),
+        (
+            "s.setval(VARIADIC ARRAY['s.q'::regclass, 's.r'::regclass])",
+            vec![variadic(), overload("setval", "text, boolean")],
+        ),
+        (
+            "setval( variadic ARRAY['s.q'::regclass, 's.r'::regclass])",
+            vec![variadic()],
+        ),
+    ] {
+        let graph = run(default, routines, vec![]);
+        assert_eq!(
+            sorted(&graph),
+            [
+                "DependsOn s.setval(VARIADIC regclass[])",
+                "UsesSequence s.q",
+                "UsesSequence s.r"
+            ],
+            "{default}"
+        );
+        assert!(!graph.analysis().contains_key(&VertexId::from_raw("d.i.id")));
+    }
+    let graph = run("make_id()", vec![function("make_id", "SELECT 1")], vec![]);
+    assert_eq!(sorted(&graph), ["DependsOn s.make_id"]);
+    assert!(!graph.analysis().contains_key(&VertexId::from_raw("d.i.id")));
+    // 두 스키마에 있으면 어느 쪽인지 모른다. 둘 다 후보로 남긴다.
+    for (default, name) in [
+        ("make_id()", "make_id"),
+        ("nextval('q'::regclass, 1)", "nextval"),
+    ] {
+        let routine = || {
+            if name == "nextval" {
+                overload(name, "regclass, integer")
+            } else {
+                function(name, "SELECT 1")
+            }
+        };
+        let graph = run(default, vec![routine()], vec![routine()]);
+        assert!(
+            !sorted(&graph).iter().any(|edge| edge.contains(name)),
+            "{default}"
+        );
+        assert_eq!(state(&graph, "d.i.id"), AnalysisState::Partial, "{default}");
+        assert_eq!(candidates(&graph, "d.i.id").len(), 2, "{default}");
+    }
+    // `VARIADIC`이라는 단어가 문자열이나 이름이면 바꾸지 않는다.
+    let graph = run("lower('(VARIADIC x')", vec![], vec![]);
+    assert!(sorted(&graph).is_empty());
+    assert!(!graph.analysis().contains_key(&VertexId::from_raw("d.i.id")));
+}
+
+/// 읽지 못한 DEFAULT는 컬럼의 분석에 남는다. 객체를 가리키지 않는 값과 다른 방언의 내장 함수는 남기지 않는다.
+#[test]
+fn an_unreadable_default_is_recorded_on_its_column() {
+    let run = |dialect: &str, default: &str| {
+        let mut orders = table("i");
+        orders["columns"][0]["default"] = json!(default);
+        let graph = Fixture::new(dialect)
+            .schema("s", vec![orders], vec![])
+            .graph();
+        let id = graph
+            .vertices()
+            .find(|vertex| vertex.name == "id")
+            .unwrap()
+            .id
+            .clone();
+        graph.analysis().get(&id).map(|analysis| {
+            assert_eq!(analysis.scope, "column-default");
+            assert!(analysis
+                .diagnostics
+                .iter()
+                .all(|diagnostic| !diagnostic.message.contains("secret")));
+            analysis.state
+        })
+    };
+    for (dialect, default, expected) in [
+        (
+            "postgres",
+            "s.f('secret' ~~~ (",
+            Some(AnalysisState::Unsupported),
+        ),
+        ("postgres", "s.missing(1)", Some(AnalysisState::Partial)),
+        (
+            "postgres",
+            "nextval('s.gone'::regclass)",
+            Some(AnalysisState::Partial),
+        ),
+        (
+            "postgres",
+            "nextval(lower('S.Q')::regclass)",
+            Some(AnalysisState::Partial),
+        ),
+        ("postgres", "now()", None),
+        ("postgres", "'secret'::text", None),
+        ("mysql", "two words here", None),
+        ("sqlserver", "(getdate())", None),
+    ] {
+        assert_eq!(run(dialect, default), expected, "{dialect} {default}");
+    }
+}
+
+/// 서로 다른 내장 호출이 많아도 모두 한 번씩만 해석한다.
+#[test]
+fn many_distinct_builtin_calls_are_each_resolved_once() {
+    let calls: String = (1..=300)
+        .chain(1..=300)
+        .map(|count| format!("PERFORM concat({});", vec!["TRUE"; count].join(", ")))
+        .collect();
+    let graph = Fixture::new("postgres")
+        .schema(
+            "s",
+            vec![],
+            vec![
+                overload("concat", "VARIADIC \"any\""),
+                procedure("p", "plpgsql", &format!("BEGIN {calls} END;")),
+            ],
+        )
+        .graph();
+    let analysis = &graph.analysis()[&VertexId::from_raw("s.p")];
+    let mut counts: Vec<usize> = analysis
+        .diagnostics
+        .iter()
+        .filter_map(|diagnostic| {
+            let (_, rest) = diagnostic.message.split_once("calls concat with ")?;
+            rest.split(' ').next()?.parse().ok()
+        })
+        .collect();
+    counts.sort_unstable();
+    assert_eq!(counts, (1..=300).collect::<Vec<_>>());
+}

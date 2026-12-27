@@ -3,20 +3,42 @@
 //! 이름만 보고 내장으로 넘기면 `search_path`로 닿는 사용자 함수의 호출이 소리 없이 빠지고, 그 함수가
 //! 의존자 없는 후보로 보고된다. 카탈로그에 같은 이름의 routine이 있을 때만 인자 수로 다시 본다.
 
+use std::collections::HashSet;
+
 use schemagraph_core::{EdgeKind, Graph, VertexId};
-use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Value};
+use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName, Value};
 
 use super::identifiers::{name_part, Folding};
 use super::{body_edge, resolve_routine, scope, split_top_level_commas};
 use super::{CallNotes, Namespace, RoutineHit};
 
 /// 내장 함수와 이름이 같은 한 부분 호출.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct BuiltinCall {
     pub(crate) name: String,
     pub(crate) arguments: CallArguments,
     /// 몸체가 `search_path`를 바꾼 뒤의 호출인가. 선언한 경로로 찾을 수 없다.
     pub(crate) path_changed: bool,
+}
+
+/// 서로 다른 호출을 처음 나온 순서대로 모은다. 같은 호출인지는 해시로 찾아 호출 수의 제곱이 되지 않게 한다.
+#[derive(Debug, Default)]
+pub(crate) struct BuiltinCalls {
+    ordered: Vec<BuiltinCall>,
+    seen: HashSet<BuiltinCall>,
+}
+
+impl BuiltinCalls {
+    pub(crate) fn record(&mut self, call: BuiltinCall) {
+        if !self.seen.contains(&call) {
+            self.seen.insert(call.clone());
+            self.ordered.push(call);
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ordered.is_empty()
+    }
 }
 
 /// 호출에 적은 인자 수.
@@ -28,30 +50,115 @@ pub(crate) fn argument_count(arguments: &FunctionArguments) -> usize {
     }
 }
 
-/// 호출에 적은 인자들. 식만 보고 타입을 아는 인자는 그 타입의 정식 이름을, 모르는 인자는 None을 담는다.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CallArguments(Vec<Option<&'static str>>);
+/// 타입 이름으로 내장 타입임을 아는 인자의 타입.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ArgumentType {
+    name: &'static str,
+    /// `regclass`처럼 `search_path`로 찾는 이름인가. 앞 스키마에 같은 이름의 사용자 타입이나 도메인이 있으면
+    /// 그것을 가리킨다. `integer` 같은 문법 키워드와 `pg_catalog.regclass`는 언제나 내장 타입이다.
+    shadowable: bool,
+}
+
+/// 호출에 적은 인자들.
+///
+/// 타입으로 대상을 고르는 이름은 시퀀스 함수뿐이라 그 호출만 인자마다 타입을 담는다. 다른 호출은 인자 수만 담아
+/// `concat`에 인자를 수만 개 적은 몸체도 메모리를 인자 수만큼 쓰지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CallArguments {
+    count: usize,
+    /// 식만 보고 아는 인자 타입. 모르는 인자는 None이다.
+    types: Vec<Option<ArgumentType>>,
+    /// 마지막 인자가 배열을 펼치지 않고 넘기는 `VARIADIC` 인자인가.
+    variadic: bool,
+}
 
 impl CallArguments {
-    pub(crate) fn of(arguments: &FunctionArguments) -> Self {
-        Self(match arguments {
-            FunctionArguments::List(list) => return Self::listed(&list.args),
-            other => vec![None; argument_count(other)],
-        })
+    pub(crate) fn of(name: &ObjectName, arguments: &FunctionArguments) -> Self {
+        match arguments {
+            FunctionArguments::List(list) => Self::listed(name, &list.args),
+            other => Self {
+                count: argument_count(other),
+                types: Vec::new(),
+                variadic: false,
+            },
+        }
     }
 
     /// FROM 절의 테이블 함수처럼 인자 목록만 있는 호출.
-    pub(crate) fn listed(arguments: &[FunctionArg]) -> Self {
-        Self(arguments.iter().map(argument_type).collect())
+    pub(crate) fn listed(name: &ObjectName, arguments: &[FunctionArg]) -> Self {
+        let typed = name
+            .0
+            .last()
+            .and_then(|part| part.as_ident())
+            .is_some_and(|name| !sequence_parameters(&name.value.to_ascii_lowercase()).is_empty());
+        Self {
+            count: arguments.len(),
+            types: if typed {
+                arguments.iter().map(argument_type).collect()
+            } else {
+                Vec::new()
+            },
+            variadic: arguments.last().is_some_and(is_variadic),
+        }
     }
 
-    fn count(&self) -> usize {
-        self.0.len()
+    /// 앞 스키마의 사용자 타입이 가릴 수 있는 이름을 모르는 타입으로 바꾼다.
+    pub(crate) fn seen_through(mut self, types_shadowed: bool) -> Self {
+        if types_shadowed {
+            for argument in &mut self.types {
+                *argument = argument.filter(|known| !known.shadowable);
+            }
+        }
+        self
+    }
+
+    fn type_names(&self) -> impl Iterator<Item = Option<&'static str>> + '_ {
+        self.types
+            .iter()
+            .map(|argument| argument.map(|known| known.name))
+    }
+}
+
+/// `VARIADIC` 인자를 sqlparser가 읽는 이름 붙은 인자로 바꿀 때 쓰는 이름. 원문에는 제어 문자(U+0001)를 지워
+/// 두므로 원문의 이름과 겹치지 않는다(`parse_limits::parse_expression`).
+pub(crate) const VARIADIC_MARKER: &str = "\u{1}variadic";
+
+fn is_variadic(argument: &FunctionArg) -> bool {
+    matches!(argument, FunctionArg::ExprNamed { name: Expr::Identifier(name), .. }
+        | FunctionArg::Named { name, .. } if name.value == VARIADIC_MARKER)
+}
+
+/// 시퀀스 내장 함수가 이 호출을 받을 수 있는가. `types_shadowed`이면 가려질 수 있는 타입 이름을 믿지 않는다.
+pub(crate) fn sequence_function_takes(
+    name: &str,
+    arguments: &FunctionArguments,
+    types_shadowed: bool,
+) -> bool {
+    let name = ObjectName::from(vec![sqlparser::ast::Ident::new(name)]);
+    let arguments = CallArguments::of(&name, arguments).seen_through(types_shadowed);
+    postgres_builtin_takes(&name.to_string(), &arguments)
+}
+
+/// 식이 `regclass`로 적은 이름 리터럴(`'s.q'::regclass`)이면 그 이름이다. 서버는 그 객체에 의존을 기록한다.
+pub(crate) fn regclass_literal(expression: &Expr) -> Option<&str> {
+    let (data_type, value) = match expression {
+        Expr::Cast {
+            expr, data_type, ..
+        } => match expr.as_ref() {
+            Expr::Value(value) => (data_type, &value.value),
+            _ => return None,
+        },
+        Expr::TypedString { data_type, value } => (data_type, &value.value),
+        _ => return None,
+    };
+    match (known_type(&data_type.to_string())?.name, value) {
+        ("regclass", Value::SingleQuotedString(text)) => Some(text),
+        _ => None,
     }
 }
 
 /// 식에 적힌 것만으로 정해지는 인자 타입. 이름으로 넘긴 인자는 어느 매개변수의 값인지 몰라 None이다.
-fn argument_type(argument: &FunctionArg) -> Option<&'static str> {
+fn argument_type(argument: &FunctionArg) -> Option<ArgumentType> {
     let FunctionArg::Unnamed(FunctionArgExpr::Expr(expression)) = argument else {
         return None;
     };
@@ -59,13 +166,19 @@ fn argument_type(argument: &FunctionArg) -> Option<&'static str> {
     while let Expr::Nested(inner) = expression {
         expression = inner;
     }
+    let literal = |name| {
+        Some(ArgumentType {
+            name,
+            shadowable: false,
+        })
+    };
     match expression {
         Expr::Cast { data_type, .. } | Expr::TypedString { data_type, .. } => {
             known_type(&data_type.to_string())
         }
         Expr::Value(value) => match &value.value {
-            Value::Boolean(_) => Some("boolean"),
-            Value::Number(number, _) if number.contains(['.', 'e', 'E']) => Some("numeric"),
+            Value::Boolean(_) => literal("boolean"),
+            Value::Number(number, _) if number.contains(['.', 'e', 'E']) => literal("numeric"),
             _ => None,
         },
         _ => None,
@@ -73,14 +186,18 @@ fn argument_type(argument: &FunctionArg) -> Option<&'static str> {
 }
 
 /// PostgreSQL 내장 타입 이름을 정식 이름으로 바꾼다. 도메인과 사용자 타입을 비롯해 표에 없는 이름은 None이다.
-fn known_type(written: &str) -> Option<&'static str> {
+fn known_type(written: &str) -> Option<ArgumentType> {
     let written = written.trim();
     // 내장 `"char"`만 따옴표가 붙는다. 다른 인용 이름은 사용자 타입이다.
     if written == "\"char\"" {
-        return Some("\"char\"");
+        return Some(ArgumentType {
+            name: "\"char\"",
+            shadowable: true,
+        });
     }
     let lower = written.to_ascii_lowercase();
-    let lower = lower.strip_prefix("pg_catalog.").unwrap_or(&lower);
+    let qualified = lower.strip_prefix("pg_catalog.");
+    let lower = qualified.unwrap_or(&lower);
     // `timestamp(3) with time zone`의 길이·정밀도는 타입을 바꾸지 않는다.
     let name = match (lower.find('('), lower.find(')')) {
         (Some(open), Some(close)) if open < close => {
@@ -88,7 +205,7 @@ fn known_type(written: &str) -> Option<&'static str> {
         }
         _ => lower.to_owned(),
     };
-    Some(match name.as_str() {
+    let known = match name.as_str() {
         "regclass" => "regclass",
         "oid" => "oid",
         "smallint" | "int2" => "smallint",
@@ -123,7 +240,37 @@ fn known_type(written: &str) -> Option<&'static str> {
         "tsvector" => "tsvector",
         "tsquery" => "tsquery",
         _ => return None,
+    };
+    Some(ArgumentType {
+        name: known,
+        shadowable: qualified.is_none() && !is_type_keyword(&name),
     })
+}
+
+/// 문법이 `pg_catalog`의 타입으로 바로 읽는 이름인가. `search_path`의 사용자 타입이 가리지 못한다.
+fn is_type_keyword(name: &str) -> bool {
+    let first = name.split(' ').next().unwrap_or(name);
+    matches!(
+        first,
+        "bigint"
+            | "bit"
+            | "boolean"
+            | "char"
+            | "character"
+            | "dec"
+            | "decimal"
+            | "double"
+            | "float"
+            | "int"
+            | "integer"
+            | "interval"
+            | "numeric"
+            | "real"
+            | "smallint"
+            | "time"
+            | "timestamp"
+            | "varchar"
+    )
 }
 
 /// 서버가 내장 함수를 두는 스키마인가. 다른 스키마로 한정한 이름은 내장 함수를 가리키지 않는다.
@@ -174,10 +321,11 @@ fn has_mode(parameter: &str, mode: &str) -> bool {
 }
 
 /// 정점 id의 시그니처로 인자 수를 맞춰 본다.
-fn fit(graph: &Graph, id: &VertexId, arguments: usize) -> Fit {
+fn fit(graph: &Graph, id: &VertexId, arguments: &CallArguments) -> Fit {
+    let count = arguments.count;
     let Some(parameters) = input_parameters(graph, id) else {
         // 인자 없는 함수의 id에는 괄호가 없고, 시그니처를 싣지 않은 문서도 그렇다.
-        return if arguments == 0 {
+        return if count == 0 {
             Fit::Exact
         } else {
             Fit::Possible
@@ -186,7 +334,11 @@ fn fit(graph: &Graph, id: &VertexId, arguments: usize) -> Fit {
     let variadic = parameters
         .last()
         .is_some_and(|parameter| has_mode(parameter, "VARIADIC"));
-    match arguments.cmp(&parameters.len()) {
+    // `VARIADIC` 인자는 가변 매개변수 자리에 배열 하나로 들어간다.
+    if arguments.variadic && (!variadic || count > parameters.len()) {
+        return Fit::No;
+    }
+    match count.cmp(&parameters.len()) {
         std::cmp::Ordering::Equal => Fit::Exact,
         std::cmp::Ordering::Less => Fit::Possible,
         std::cmp::Ordering::Greater if variadic => Fit::Exact,
@@ -221,7 +373,7 @@ fn rejects(parameter: &str, argument: &str) -> bool {
             .starts_with(char::is_whitespace)
             .then(|| known_type(after))?
     });
-    known.is_some_and(|known| !matches!(known, "regclass" | "oid"))
+    known.is_some_and(|known| !matches!(known.name, "regclass" | "oid"))
 }
 
 /// 타입을 아는 인자 가운데 이 routine의 매개변수가 받지 못하는 것이 있는가. 시그니처를 모르면 없다고 본다.
@@ -232,10 +384,27 @@ fn rejects_any(graph: &Graph, id: &VertexId, arguments: &CallArguments) -> bool 
     let last = parameters
         .last()
         .filter(|parameter| has_mode(parameter, "VARIADIC"));
-    arguments.0.iter().enumerate().any(|(index, argument)| {
+    arguments.type_names().enumerate().any(|(index, argument)| {
         let parameter = parameters.get(index).or(last);
         matches!((parameter, argument), (Some(parameter), Some(argument)) if rejects(parameter, argument))
     })
+}
+
+/// 모호한 오버로드 가운데 이 호출의 인자 수를 받을 수 없는 것을 뺀다. 모두 빠지면 시그니처를 믿지 않고 그대로 둔다.
+pub(crate) fn narrow(graph: &Graph, hit: RoutineHit, arguments: &CallArguments) -> RoutineHit {
+    let RoutineHit::Ambiguous(all) = hit else {
+        return hit;
+    };
+    let mut fitting: Vec<VertexId> = all
+        .iter()
+        .filter(|id| fit(graph, id, arguments) != Fit::No)
+        .cloned()
+        .collect();
+    match fitting.len() {
+        0 => RoutineHit::Ambiguous(all),
+        1 => RoutineHit::One(fitting.remove(0)),
+        _ => RoutineHit::Ambiguous(fitting),
+    }
 }
 
 /// PostgreSQL에서 내장 함수와 이름이 같은 호출이 부르는 대상.
@@ -266,7 +435,7 @@ pub(crate) fn choose(
             RoutineHit::Ambiguous(ids) => ids,
             RoutineHit::None => Vec::new(),
         })
-        .filter(|id| fit(graph, id, arguments.count()) != Fit::No)
+        .filter(|id| fit(graph, id, arguments) != Fit::No)
         .filter(|id| !typed || !rejects_any(graph, id, arguments))
         .collect();
     candidates.sort();
@@ -289,12 +458,12 @@ pub(crate) fn apply_builtin_calls(
     graph: &mut Graph,
     namespace: Namespace<'_>,
     from: &VertexId,
-    calls: &[BuiltinCall],
+    calls: &BuiltinCalls,
     out: CallNotes<'_>,
     catalog: &scope::CatalogIndex<'_>,
 ) -> bool {
     let mut ambiguous = false;
-    for call in calls {
+    for call in &calls.ordered {
         let lookup = catalog.lookup(false).for_routines();
         let hits = match namespace.search_path {
             Some(path) if !call.path_changed => {
@@ -317,7 +486,13 @@ pub(crate) fn apply_builtin_calls(
                 .map(|schema| resolve_routine(graph, schema, &call.name, lookup))
                 .collect::<Vec<_>>(),
         };
-        let (candidates, builtin) = match choose(graph, &call.name, &call.arguments, hits) {
+        // 몸체가 경로를 바꿨으면 타입 이름도 어느 스키마의 것인지 모른다.
+        let shadowed = call.path_changed
+            || namespace
+                .search_path
+                .is_some_and(|path| path.shadows_types());
+        let arguments = call.arguments.clone().seen_through(shadowed);
+        let (candidates, builtin) = match choose(graph, &call.name, &arguments, hits) {
             Choice::Builtin | Choice::User(RoutineHit::None) => continue,
             Choice::User(RoutineHit::One(id)) if !call.path_changed => {
                 graph.add_edge(body_edge(from, id, EdgeKind::Calls));
@@ -336,7 +511,7 @@ pub(crate) fn apply_builtin_calls(
         let message = format!(
             "{from} calls {} with {} argument(s), which may be {choices} ({} candidate(s)); edge omitted",
             call.name,
-            call.arguments.count(),
+            call.arguments.count,
             candidates.len()
         );
         out.diagnostics.push(
@@ -354,13 +529,16 @@ pub(crate) fn apply_builtin_calls(
 /// 단정하면 `decode(text, text)` 호출이 인자 수만 같은 사용자 함수로 확정된다. 타입은 시퀀스 함수만 본다.
 fn postgres_builtin_takes(name: &str, arguments: &CallArguments) -> bool {
     let count = match postgres_builtin_arguments(name) {
-        Some((least, most)) => (least..=most).contains(&arguments.count()),
+        Some((least, most)) => (least..=most).contains(&arguments.count),
         None => !is_absent_from_postgres(name),
     };
+    let parameters = sequence_parameters(name);
     count
-        && sequence_parameters(name)
+        // 시퀀스 함수에는 가변 매개변수가 없다.
+        && (parameters.is_empty() || !arguments.variadic)
+        && parameters
             .iter()
-            .zip(&arguments.0)
+            .zip(arguments.type_names())
             .all(|(accepted, argument)| argument.is_none_or(|known| accepted.contains(&known)))
 }
 
@@ -896,4 +1074,61 @@ pub(crate) fn is_builtin_function(name: &str) -> bool {
             | "has_schema_privilege" | "pg_get_expr" | "format_type" | "obj_description"
             | "col_description" | "shobj_description" | "txid_current" | "pg_current_xact_id"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlparser::dialect::PostgreSqlDialect;
+
+    #[test]
+    fn 타입으로_고르는_이름의_호출만_인자_타입을_담는다() {
+        let read = |sql: &str| {
+            let Expr::Function(function) =
+                crate::parse_limits::parse_expression(&PostgreSqlDialect {}, sql).unwrap()
+            else {
+                panic!("{sql}");
+            };
+            CallArguments::of(&function.name, &function.args)
+        };
+        for sql in ["concat(TRUE, 1.5, 'a'::text)", "lower('a'::text)"] {
+            assert!(read(sql).types.is_empty(), "{sql}");
+        }
+        assert_eq!(read("concat(TRUE, 1.5, 'a'::text)").count, 3);
+        assert_eq!(read("concat(TRUE, 1)"), read("concat(1, FALSE)"));
+        let names: Vec<_> = ["s.setval(1.5, TRUE)", "\"setval\"('q'::regclass, x)"]
+            .iter()
+            .map(|sql| read(sql).type_names().collect::<Vec<_>>())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                vec![Some("numeric"), Some("boolean")],
+                vec![Some("regclass"), None]
+            ]
+        );
+    }
+
+    #[test]
+    fn 같은_호출은_한_번만_모은다() {
+        let mut calls = BuiltinCalls::default();
+        assert!(calls.is_empty());
+        for (name, path_changed) in [("b", false), ("a", false), ("b", false), ("b", true)] {
+            calls.record(BuiltinCall {
+                name: name.into(),
+                arguments: CallArguments {
+                    count: 1,
+                    types: Vec::new(),
+                    variadic: false,
+                },
+                path_changed,
+            });
+        }
+        let order: Vec<_> = calls
+            .ordered
+            .iter()
+            .map(|call| (call.name.as_str(), call.path_changed))
+            .collect();
+        assert_eq!(order, [("b", false), ("a", false), ("b", true)]);
+    }
 }

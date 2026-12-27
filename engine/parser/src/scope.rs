@@ -740,7 +740,7 @@ fn uses_sequence(dialect: &str, statements: &[Statement]) -> bool {
     let folding = super::identifiers::Folding::for_dialect(dialect);
     statements.iter().any(|statement| {
         sqlparser::ast::visit_expressions(statement, |expr| {
-            if super::sequences::sequence_use(folding, expr).is_some() {
+            if super::sequences::sequence_use(folding, expr, true).is_some() {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
@@ -1110,6 +1110,7 @@ impl Binder<'_, '_> {
             self.record_call(function, hit, source);
             return;
         }
+        let arguments = arguments.seen_through(self.types_shadowed());
         match choose(self.graph, routine, &arguments, [hit]) {
             Choice::Builtin => {}
             Choice::User(hit) => self.record_call(function, hit, source),
@@ -1125,6 +1126,11 @@ impl Binder<'_, '_> {
                 .with_candidates(candidates),
             ),
         }
+    }
+
+    /// 선언한 경로에서 사용자 타입이 `regclass` 같은 내장 타입 이름을 가릴 수 있는가.
+    fn types_shadowed(&self) -> bool {
+        self.search_path.is_some_and(|path| path.shadows_types())
     }
 
     /// 해석 결과를 호출 근거나 진단으로 남긴다.
@@ -3634,6 +3640,7 @@ impl Visitor for ExprVisitor<'_, '_, '_, '_> {
         if let Some(used) = super::sequences::sequence_use(
             super::identifiers::Folding::for_dialect(self.binder.catalog.dialect),
             expr,
+            self.binder.types_shadowed(),
         ) {
             if !self.names_relation_column(expr) {
                 self.binder.sequences.push(used);

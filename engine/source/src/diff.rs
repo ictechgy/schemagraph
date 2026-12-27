@@ -9,7 +9,8 @@ use schemagraph_core::VertexId;
 use serde::Serialize;
 
 use crate::document::{
-    CatalogDocument, ColumnDoc, ConstraintDoc, IndexDoc, ObjectDoc, RoutineDoc, TriggerDoc,
+    CatalogDependency, CatalogDocument, ColumnDoc, ConstraintDoc, IndexDoc, ObjectDoc, RoutineDoc,
+    TriggerDoc,
 };
 
 /// document diff 보고. `kind`는 "document" — graph diff와 구분하는 태그다.
@@ -508,19 +509,21 @@ pub fn diff_documents(old: &CatalogDocument, new: &CatalogDocument) -> DocumentD
         .removed
         .extend(paired.removed.into_iter().map(routine_id));
 
-    let old_dependencies: std::collections::BTreeSet<_> =
-        old.dependencies.iter().cloned().collect();
-    let new_dependencies: std::collections::BTreeSet<_> =
-        new.dependencies.iter().cloned().collect();
-    let dependencies = DependencyDelta {
-        added: new_dependencies
-            .difference(&old_dependencies)
-            .cloned()
-            .collect(),
-        removed: old_dependencies
-            .difference(&new_dependencies)
-            .cloned()
-            .collect(),
+    let old_dependencies: std::collections::BTreeSet<_> = old.dependencies.iter().collect();
+    let new_dependencies: std::collections::BTreeSet<_> = new.dependencies.iter().collect();
+    // 서명을 생략한 행과 인자 없음을 적은 행이 같은 정점으로 풀리면 표기만 다른 같은 의존이다.
+    let dependencies = if old_dependencies == new_dependencies {
+        DependencyDelta {
+            added: Vec::new(),
+            removed: Vec::new(),
+        }
+    } else {
+        let before = resolved_dependencies(old, &old_dependencies);
+        let after = resolved_dependencies(new, &new_dependencies);
+        DependencyDelta {
+            added: unmatched(&after, &before),
+            removed: unmatched(&before, &after),
+        }
     };
     let summary = DiffSummary {
         added: schemas.added.len()
@@ -544,6 +547,46 @@ pub fn diff_documents(old: &CatalogDocument, new: &CatalogDocument) -> DocumentD
         limitations,
         dependencies,
     }
+}
+
+/// 해석한 대상으로 비교하는 의존 행의 키. 양 끝의 서명을 그 문서에서 풀린 정점 id로 바꾼 것이다.
+type ResolvedDependency = (CatalogDependency, [Option<String>; 2]);
+
+/// 의존 행마다 비교 키와 원래 행을 돌려준다.
+///
+/// 하나로 풀리지 않는 끝은 적힌 서명을 그대로 쓴다. 그래서 오버로드가 있을 때의 생략(어느 것인지 모름)과 빈
+/// 서명(인자 없는 것)은 여전히 다르다.
+fn resolved_dependencies<'a>(
+    doc: &CatalogDocument,
+    rows: &std::collections::BTreeSet<&'a CatalogDependency>,
+) -> Vec<(ResolvedDependency, &'a CatalogDependency)> {
+    let graph = crate::graph::document_vertices(doc);
+    let mut references = crate::dependencies::ReferenceIndex::new(&graph);
+    rows.iter()
+        .map(|&row| {
+            let mut key = row.clone();
+            let targets = [&mut key.source, &mut key.target].map(|end| {
+                let id = references.resolve_object(doc, end)?;
+                end.signature = None;
+                // `@kind`는 같은 이름의 다른 객체가 있을 때만 붙는다. 종류는 행이 따로 적는다.
+                let id = id.as_str();
+                Some(id.split_once('@').map_or(id, |(base, _)| base).to_owned())
+            });
+            ((key, targets), row)
+        })
+        .collect()
+}
+
+/// `rows` 가운데 `other`에 같은 키가 없는 원래 행들.
+fn unmatched(
+    rows: &[(ResolvedDependency, &CatalogDependency)],
+    other: &[(ResolvedDependency, &CatalogDependency)],
+) -> Vec<CatalogDependency> {
+    let known: std::collections::BTreeSet<_> = other.iter().map(|(key, _)| key).collect();
+    rows.iter()
+        .filter(|(key, _)| !known.contains(key))
+        .map(|(_, row)| (*row).clone())
+        .collect()
 }
 
 /// 짝지은 두 객체가 구조적으로 다른가 — 다르면 변경 내용을 만든다.

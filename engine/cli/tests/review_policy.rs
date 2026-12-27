@@ -1139,3 +1139,125 @@ fn an_empty_signature_is_the_same_as_an_omitted_one() {
         assert_eq!(changes(&report), ["object-added app.x after"]);
     }
 }
+
+/// 읽지 못했거나 모호한 DEFAULT가 있으면 완전한 비교가 아니다. 기준선을 만들지도, 완전성 검사를 통과하지도 못한다.
+#[test]
+fn an_incomplete_column_default_blocks_baselines_and_completeness() {
+    let directory = tempfile::tempdir().unwrap();
+    let before = directory.path().join("before.json");
+    let after = directory.path().join("after.json");
+    let baseline = directory.path().join("baseline.json");
+    let baseline = baseline.to_str().unwrap();
+    let write = |path: &Path, default: &str, routines: Value| {
+        with_objects(
+            path,
+            "postgres",
+            vec![
+                object("i", "table", &["id"], vec![]),
+                object("q", "sequence", &[], vec![]),
+            ],
+        );
+        edit_document(path, |doc| {
+            doc["schemas"][0]["objects"][0]["columns"][0]["default"] = json!(default);
+            doc["schemas"][0]["routines"] = routines;
+        });
+    };
+    let nextval = || {
+        json!([{"name": "nextval", "kind": "function", "signature": "VARIADIC regclass[]",
+                "language": "sql", "body": "SELECT 1"}])
+    };
+    for (default, complete) in [
+        ("nextval('app.q'::regclass)", false),
+        ("app.f(1 ~~~ (", false),
+        ("nextval('app.q'::pg_catalog.regclass, 1, 2)", true),
+        ("7", true),
+    ] {
+        write(&before, default, nextval());
+        write(&after, default, json!([]));
+        // 함수가 사라진 뒤에도 문서에 같은 식이 남으면 그 호출은 풀리지 않는다.
+        if complete {
+            write(&after, "7", json!([]));
+        }
+        let report = json_output(&run(&before, &after, &[]));
+        assert_eq!(report["analysisPartial"], json!(!complete), "{default}");
+        assert_eq!(report["complete"], json!(complete), "{default}");
+        let checked = run(&before, &after, &["--require-complete"]);
+        assert_eq!(
+            checked.status.code(),
+            Some(if complete { 0 } else { 2 }),
+            "{default}"
+        );
+        let written = run(&before, &after, &["--write-baseline", baseline]);
+        assert_eq!(written.status.success(), complete, "{default}");
+        assert_eq!(Path::new(baseline).exists(), complete, "{default}");
+        if complete {
+            fs::remove_file(baseline).unwrap();
+        }
+    }
+}
+
+/// 하나뿐인 대상을 가리키는 의존 행은 서명을 생략하든 비우든 같은 의존이다. 오버로드가 있으면 다르다.
+#[test]
+fn a_dependency_row_is_compared_by_the_target_it_resolves_to() {
+    let directory = tempfile::tempdir().unwrap();
+    let before = directory.path().join("before.json");
+    let after = directory.path().join("after.json");
+    let write = |path: &Path, routines: &[Option<&str>], target: Option<&str>| {
+        with_objects(path, "postgres", vec![view("v", "SELECT 1 AS id")]);
+        edit_document(path, |doc| {
+            let signed = |mut value: Value, signature: Option<&str>| {
+                if let Some(signature) = signature {
+                    value["signature"] = json!(signature);
+                }
+                value
+            };
+            doc["schemas"][0]["routines"] = routines
+                .iter()
+                .map(|signature| {
+                    signed(
+                        json!({"name": "f", "kind": "function", "language": "sql", "body": "SELECT 1"}),
+                        *signature,
+                    )
+                })
+                .collect();
+            doc["dependencies"] = json!([{
+                "source": {"schema": "app", "name": "v", "kind": "view"},
+                "target": signed(json!({"schema": "app", "name": "f", "kind": "function"}), target),
+                "catalog": "pg_depend", "dependency_type": "n"
+            }]);
+        });
+    };
+    let spellings = [None, Some(""), Some(" ")];
+    for old in spellings {
+        for new in spellings {
+            for routine in spellings {
+                write(&before, &[routine], old);
+                write(&after, &[routine], new);
+                let output = run(&before, &after, &["--strict"]);
+                assert_eq!(output.status.code(), Some(0), "{old:?} -> {new:?}");
+                let found = changes(&json_output(&output));
+                assert!(found.is_empty(), "{old:?} -> {new:?}: {found:?}");
+            }
+            // 오버로드가 있으면 생략은 어느 것인지 모르고, 빈 서명은 인자 없는 것이다.
+            let overloads = [Some(""), Some("integer")];
+            write(&before, &overloads, old);
+            write(&after, &overloads, new);
+            let report = json_output(&run(&before, &after, &[]));
+            assert_eq!(
+                changes(&report).is_empty(),
+                old.is_some() == new.is_some(),
+                "{old:?} -> {new:?}: {report}"
+            );
+        }
+    }
+    // 생략한 이름이 다른 오버로드로 풀리게 되면 대상이 바뀐 것이다.
+    write(&before, &[Some("integer")], None);
+    write(&after, &[Some("text")], Some("text"));
+    let report = json_output(&run(&before, &after, &[]));
+    assert!(
+        changes(&report)
+            .iter()
+            .any(|change| change.starts_with("catalog-dependencies-changed")),
+        "{report}"
+    );
+}

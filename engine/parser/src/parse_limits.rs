@@ -15,7 +15,7 @@
 use std::borrow::Cow;
 
 use sqlparser::ast::{Expr, Statement};
-use sqlparser::dialect::{Dialect, MySqlDialect};
+use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError, ParserOptions};
 use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, Word};
@@ -169,9 +169,39 @@ fn end_keyword_offset(sql: &str, location: Location) -> Option<usize> {
 }
 
 /// DEFAULT를 문장으로 포장하지 않고 하나의 식으로만 읽는다. 뒤의 SQL은 허용하지 않는다.
+///
+/// sqlparser 0.58은 PostgreSQL 호출의 `VARIADIC` 인자를 읽지 못한다. 그대로 읽기에 실패했을 때만 이름 붙은 인자로
+/// 바꿔 다시 읽는다. 이름은 원문에 나올 수 없는 [`VARIADIC_MARKER`](crate::builtins::VARIADIC_MARKER)다.
 pub(crate) fn parse_expression(dialect: &dyn Dialect, sql: &str) -> Result<Expr, ParserError> {
     let prepared = prepare(dialect, sql);
-    let tokens = Tokenizer::new(dialect, &prepared)
+    parse_prepared_expression(dialect, &prepared).or_else(|error| {
+        match mark_variadic_arguments(dialect, &prepared) {
+            Some(marked) => parse_prepared_expression(dialect, &marked),
+            None => Err(error),
+        }
+    })
+}
+
+/// 호출 인자 앞의 `VARIADIC`을 표식 이름의 인자로 바꾼다. 그런 인자가 없으면 None이다.
+fn mark_variadic_arguments(dialect: &dyn Dialect, sql: &str) -> Option<String> {
+    if !dialect.is::<PostgreSqlDialect>() {
+        return None;
+    }
+    let mut marked = String::new();
+    let mut copied = 0;
+    for start in crate::find_all_keywords(sql, "VARIADIC") {
+        if !sql[..start].trim_end().ends_with(['(', ',']) {
+            continue;
+        }
+        marked.push_str(&sql[copied..start]);
+        marked.push_str(&format!("\"{}\" => ", crate::builtins::VARIADIC_MARKER));
+        copied = start + "VARIADIC".len();
+    }
+    (copied > 0).then(|| marked + &sql[copied..])
+}
+
+fn parse_prepared_expression(dialect: &dyn Dialect, prepared: &str) -> Result<Expr, ParserError> {
+    let tokens = Tokenizer::new(dialect, prepared)
         .with_unescape(ParserOptions::new().unescape)
         .tokenize_with_location()?;
     check_chain_lengths(&tokens)?;

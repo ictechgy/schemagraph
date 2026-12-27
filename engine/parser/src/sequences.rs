@@ -12,7 +12,7 @@ use sqlparser::ast::{
     Visitor,
 };
 
-use super::builtins::argument_count;
+use super::builtins::{argument_count, regclass_literal, sequence_function_takes};
 use super::identifiers::{split_name, Folding};
 
 /// `NEXT VALUE FOR`를 바꿔 쓰는 함수 이름. sqlparser 0.58은 그 표준 구문을 읽지 못한다.
@@ -37,7 +37,14 @@ pub(crate) enum SequenceUse {
 }
 
 /// 식이 시퀀스 사용이면 그 대상이다. 하위 식은 보지 않는다.
-pub(crate) fn sequence_use(folding: Folding, expr: &Expr) -> Option<SequenceUse> {
+///
+/// `types_shadowed`는 `regclass` 같은 타입 이름을 앞 스키마의 사용자 타입이 가릴 수 있는가다. 그러면 타입 이름으로
+/// 내장 함수를 제외하지 않는다.
+pub(crate) fn sequence_use(
+    folding: Folding,
+    expr: &Expr,
+    types_shadowed: bool,
+) -> Option<SequenceUse> {
     match expr {
         Expr::Function(function) if is_rewritten(expr) => Some(
             literal_argument(&function.args).map_or(SequenceUse::Dynamic, |literal| {
@@ -66,6 +73,13 @@ pub(crate) fn sequence_use(folding: Folding, expr: &Expr) -> Option<SequenceUse>
                 ("nextval" | "currval", 1) | ("setval", 2 | 3) if postgres => {}
                 ("lastval", 0) if postgres => return Some(SequenceUse::Session),
                 _ => return None,
+            }
+            // `setval('s.q', true)`처럼 내장 함수가 받지 못하는 타입이면 사용자 함수의 호출이고 문자열은 이름이
+            // 아니다. `'s.q'::regclass`로 적은 이름은 누가 받든 그 시퀀스를 가리킨다.
+            if !sequence_function_takes(name, &function.args, types_shadowed)
+                && !names_regclass(&function.args)
+            {
+                return None;
             }
             Some(
                 literal_argument(&function.args).map_or(SequenceUse::Dynamic, |literal| {
@@ -377,6 +391,21 @@ pub(crate) fn literal_argument(arguments: &FunctionArguments) -> Option<&str> {
     }
 }
 
+/// 첫 인자가 `'s.q'::regclass`인가.
+fn names_regclass(arguments: &FunctionArguments) -> bool {
+    let FunctionArguments::List(list) = arguments else {
+        return false;
+    };
+    let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))) = list.args.first() else {
+        return false;
+    };
+    let mut expr: &Expr = argument;
+    while let Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    regclass_literal(expr).is_some()
+}
+
 /// 표준 `NEXT VALUE FOR <이름>`을 sqlparser가 읽는 함수 호출로 바꾼다. 없으면 원문을 빌린다.
 ///
 /// 읽지 못하면 그 문장의 테이블 쓰기까지 함께 잃는다(`INSERT INTO t VALUES (NEXT VALUE FOR s)`).
@@ -448,7 +477,7 @@ mod tests {
         sql: &str,
     ) -> Option<SequenceUse> {
         let expr = crate::parse_limits::parse_expression(dialect, sql).unwrap();
-        sequence_use(Folding::for_dialect(dialect_name), &expr)
+        sequence_use(Folding::for_dialect(dialect_name), &expr, false)
     }
 
     #[test]

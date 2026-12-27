@@ -945,7 +945,7 @@ struct ParsedTrigger {
     /// EXECUTE FUNCTION/PROCEDURE로 부르는 routine (스키마?, 이름).
     calls: Vec<(Option<String>, String)>,
     /// 내장 함수와 이름이 같은 한 부분 호출. 사용자 routine인지는 카탈로그가 있는 적용 단계에서 가른다.
-    builtin_calls: Vec<builtins::BuiltinCall>,
+    builtin_calls: builtins::BuiltinCalls,
     /// database qualifier가 있어 local catalog로 귀속하지 않은 관계.
     ignored_relations: BTreeSet<String>,
     /// database.schema.table 3부분 관계. 적용 시 수집 context.database와
@@ -970,6 +970,9 @@ struct ParsedTrigger {
     unsettled_names: BTreeSet<String>,
     /// 이름이 확정된 시퀀스 사용 (스키마?, 이름).
     sequences: Vec<(Option<String>, String)>,
+    /// 앞 스키마의 사용자 타입이 내장 타입 이름을 가릴 때만 시퀀스 사용일 수 있는 이름(`setval('q', x::text)`).
+    /// 선언한 경로를 아는 적용 단계에서 가른다.
+    shadowed_sequences: Vec<(Option<String>, String)>,
     /// 같은 문장의 FROM 별칭으로 한정해, 시퀀스가 아니라 그 관계의 컬럼일 수 있는 의사 열.
     aliased_sequences: Vec<sequences::AliasedSequence>,
     /// 이름이 실행 때 정해지는 시퀀스 사용 수.
@@ -1002,6 +1005,7 @@ impl ParsedTrigger {
             && self.shadowed.is_empty()
             && self.unsettled_names.is_empty()
             && self.sequences.is_empty()
+            && self.shadowed_sequences.is_empty()
             && self.aliased_sequences.is_empty()
             && self.dynamic_sequences == 0)
     }
@@ -1055,9 +1059,7 @@ impl ParsedTrigger {
                 arguments,
                 path_changed: self.path_changed,
             };
-            if !self.builtin_calls.contains(&call) {
-                self.builtin_calls.push(call);
-            }
+            self.builtin_calls.record(call);
         }
     }
 
@@ -1149,7 +1151,8 @@ fn parse_trigger_body(
         reads: Vec::new(),
         fired_columns: Vec::new(),
         calls,
-        builtin_calls: Vec::new(),
+        builtin_calls: builtins::BuiltinCalls::default(),
+        shadowed_sequences: Vec::new(),
         ignored_relations: BTreeSet::new(),
         qualified_reads: Vec::new(),
         qualified_writes: Vec::new(),
@@ -1397,7 +1400,8 @@ fn empty_parsed_trigger() -> ParsedTrigger {
         reads: Vec::new(),
         fired_columns: Vec::new(),
         calls: Vec::new(),
-        builtin_calls: Vec::new(),
+        builtin_calls: builtins::BuiltinCalls::default(),
+        shadowed_sequences: Vec::new(),
         ignored_relations: BTreeSet::new(),
         qualified_reads: Vec::new(),
         qualified_writes: Vec::new(),
@@ -1725,6 +1729,8 @@ pub(crate) struct SearchPath {
     /// 정의문이 순서를 선언했는가. 아니면 항목은 수집한 모든 스키마(소유 스키마가 처음)이고
     /// 순서에 뜻이 없다.
     declared: bool,
+    /// 선언이 `pg_catalog`를 다른 스키마 뒤에 적었는가. 그러면 앞 스키마의 타입이 내장 타입 이름을 가린다.
+    catalog_late: bool,
     /// 선언이 없는데 둘 이상의 스키마가 담아 고르지 않은 관계 이름.
     ambiguous: RefCell<BTreeSet<String>>,
 }
@@ -1760,6 +1766,7 @@ impl SearchPath {
             uncertain: RefCell::default(),
             unresolved: RefCell::default(),
             declared: false,
+            catalog_late: false,
             ambiguous: RefCell::default(),
         })
     }
@@ -1790,6 +1797,13 @@ impl SearchPath {
                 .with_candidates(candidates)
             })
             .collect()
+    }
+
+    /// 앞 스키마의 사용자 타입이나 도메인이 `regclass` 같은 내장 타입 이름을 가릴 수 있는가.
+    ///
+    /// 수집기는 도메인을 싣지 않으므로 실제로 가리는지는 문서로 알 수 없다.
+    pub(crate) fn shadows_types(&self) -> bool {
+        self.catalog_late
     }
 
     /// 수집한 스키마를 경로 순서로 돌려준다.
@@ -2012,12 +2026,17 @@ fn as_dollar_body_end(rest: &str) -> Option<usize> {
 /// PostgreSQL처럼 소문자로 접는다. 목록은 쉼표가 끊기는 곳(다음 절)에서 끝난다.
 fn parse_search_path_value(value: &str, collected: &impl Fn(&str) -> bool) -> Option<SearchPath> {
     let mut entries = Vec::new();
+    // `pg_catalog`를 적지 않으면 서버가 맨 앞에서 찾는다.
+    let mut catalog_late = None;
     let mut rest = value.trim_start();
     if starts_with_keyword(rest, "FROM") || starts_with_keyword(rest, "DEFAULT") {
         return None;
     }
     loop {
         let (name, after) = search_path_entry(rest)?;
+        if name == "pg_catalog" {
+            catalog_late.get_or_insert(!entries.is_empty());
+        }
         let entry = match name.as_str() {
             // 빈 이름(`SET search_path TO ''`)과 수집하지 않는 시스템 스키마는 사용자 객체를
             // 담지 않는다. pg_temp_N도 세션 임시 스키마다.
@@ -2040,6 +2059,7 @@ fn parse_search_path_value(value: &str, collected: &impl Fn(&str) -> bool) -> Op
                     uncertain: RefCell::default(),
                     unresolved: RefCell::default(),
                     declared: true,
+                    catalog_late: catalog_late.unwrap_or(false),
                     ambiguous: RefCell::default(),
                 })
             }
@@ -2455,7 +2475,10 @@ impl ExtractionState {
         self.aliases.remove(&key);
         let target = read_target(target);
         let known = match (target.reading, target.names.as_slice()) {
-            (TargetReading::Named, [name]) => constant_sql::variable_key(name, self.dialect),
+            // `ALIAS FOR user`의 `user`는 값이 아니라 `"user"`로 선언한 변수다.
+            (TargetReading::Named | TargetReading::Constant, [name]) => {
+                constant_sql::variable_key(name, self.dialect)
+            }
             // `blk.v`의 `v`는 이 블록의 변수일 수도, 같은 이름의 매개변수일 수도 있다.
             _ => None,
         };
@@ -2626,7 +2649,8 @@ fn parse_procedural_body(
         reads: Vec::new(),
         fired_columns: Vec::new(),
         calls: Vec::new(),
-        builtin_calls: Vec::new(),
+        builtin_calls: builtins::BuiltinCalls::default(),
+        shadowed_sequences: Vec::new(),
         ignored_relations: BTreeSet::new(),
         qualified_reads: Vec::new(),
         qualified_writes: Vec::new(),
@@ -2864,6 +2888,13 @@ fn extract_procedural_statements(
             if in_declare && state.dialect == constant_sql::TextDialect::Postgres {
                 if let Some((name, target)) = alias_declaration(rest) {
                     state.declare_alias(name, target);
+                    break;
+                }
+            }
+            // 변수 이름도 `open`·`user`처럼 문장 머리와 같은 단어일 수 있다. 이름 바로 뒤가 대입이면 문장이 아니다.
+            if !in_declare {
+                if let Some((target, value)) = leading_assignment(rest, state) {
+                    record_assignment(target, value, &mut stmts, state);
                     break;
                 }
             }
@@ -3133,21 +3164,7 @@ fn extract_procedural_statements(
                         if in_declare {
                             extract_decl_default(rest, &mut stmts, &mut unextracted, state);
                         } else if let Some(p) = find_top_level(rest, ":=", false) {
-                            // 대입문 — 우변의 서브쿼리·함수 호출만 SELECT로 살린다.
-                            let rhs = rest[p + 2..].trim();
-                            match read_target(&rest[..p]).names.as_slice() {
-                                [name] => state.assign(name, rhs),
-                                // `blk.v := …`은 어느 변수의 대입인지 모른다(`read_target`). 이름을 끝까지 읽지
-                                // 못하면 어느 값이든 바뀌었을 수 있다.
-                                _ => {
-                                    if state.invalidate_target(&rest[..p]) != TargetReading::Named {
-                                        state.invalidate_all_variables();
-                                    }
-                                }
-                            }
-                            if may_depend(rhs) && !is_constant_text(rhs, state) {
-                                stmts.push(format!("SELECT {rhs}"));
-                            }
+                            record_assignment(&rest[..p], &rest[p + 2..], &mut stmts, state);
                         } else {
                             // 버리는 텍스트의 `=` 대입도 따라가지 않으므로 그 이름의 값을 버린다(변수에 값을
                             // 넣는 T-SQL `RECEIVE`는 위 갈래가 따로 읽고, PL/pgSQL은 `v = …`도 대입이다).
@@ -3163,6 +3180,65 @@ fn extract_procedural_statements(
         }
     }
     (stmts, unextracted)
+}
+
+/// 문장 앞의 이름(`v`·`blk.v`·`v[1]`) 바로 뒤가 대입이면 대상과 우변이다.
+///
+/// PL/pgSQL은 `:=` 대신 `=`도 받는다. 다른 문장의 머리와 섞이지 않게 `=`는 선언한 이름에서만 대입으로 본다.
+/// T-SQL의 대입은 `SET`·`SELECT` 안에만 있다.
+fn leading_assignment<'a>(text: &'a str, state: &ExtractionState) -> Option<(&'a str, &'a str)> {
+    if state.dialect == constant_sql::TextDialect::MsSql {
+        return None;
+    }
+    let mut declared = false;
+    let mut rest = text;
+    loop {
+        let (name, after) = identifiers::raw_name(rest)?;
+        declared |= constant_sql::variable_key(name, state.dialect)
+            .is_some_and(|key| state.declared_symbols.contains(&key));
+        rest = skip_ws_comments(after);
+        while rest.starts_with(['(', '[']) {
+            let end = if rest.starts_with('(') {
+                find_parameter_list_end(rest)
+            } else {
+                rest.find(']').map(|at| at + 1)
+            };
+            rest = skip_ws_comments(&rest[end?..]);
+        }
+        match rest.strip_prefix('.') {
+            Some(next) => rest = skip_ws_comments(next),
+            None => break,
+        }
+    }
+    let target = &text[..text.len() - rest.len()];
+    let value = rest.strip_prefix(":=").or_else(|| {
+        rest.strip_prefix('=')
+            .filter(|_| declared && state.dialect == constant_sql::TextDialect::Postgres)
+    })?;
+    Some((target, value))
+}
+
+/// 대입문 하나의 값을 추적하고, 우변의 서브쿼리·함수 호출만 SELECT로 살린다.
+fn record_assignment(
+    target: &str,
+    value: &str,
+    stmts: &mut Vec<String>,
+    state: &mut ExtractionState,
+) {
+    let value = value.trim();
+    match read_target(target).names.as_slice() {
+        [name] => state.assign(name, value),
+        // `blk.v := …`은 어느 변수의 대입인지 모른다(`read_target`). 이름을 끝까지 읽지
+        // 못하면 어느 값이든 바뀌었을 수 있다.
+        _ => {
+            if state.invalidate_target(target) != TargetReading::Named {
+                state.invalidate_all_variables();
+            }
+        }
+    }
+    if may_depend(value) && !is_constant_text(value, state) {
+        stmts.push(format!("SELECT {value}"));
+    }
 }
 
 /// T-SQL `SET @v = <식>`·`SET @v += <식>` 대입을 추적한다.
@@ -4050,6 +4126,37 @@ fn q_quote_delimiter(s: &str, i: usize) -> Option<(char, usize)> {
     Some((close, i + 2 + open.len_utf8()))
 }
 
+/// 중첩한 끝을 찾을 때 읽는 최대 길이. 닫히지 않은 중첩 주석이 이어진 몸체를 매번 끝까지 훑지 않게 한다.
+const MAX_NESTED_COMMENT_BYTES: usize = 64 * 1024;
+
+/// 텍스트 앞의 `/*` 주석 끝 다음 위치. 주석이 닫히지 않으면 None이다.
+///
+/// PostgreSQL과 SQL Server는 주석을 중첩한다. 중첩으로 읽어 닫히지 않으면 중첩을 모르는 방언의 주석 안에 `/*`가
+/// 있는 것이므로 첫 `*/`에서 끝난 것으로 본다.
+fn leading_comment_end(s: &str) -> Option<usize> {
+    let flat = s[2..].find("*/").map(|at| at + 4)?;
+    if !s[2..flat].contains("/*") {
+        return Some(flat);
+    }
+    let bytes = &s.as_bytes()[..s.len().min(flat + MAX_NESTED_COMMENT_BYTES)];
+    let (mut depth, mut at) = (1usize, 2usize);
+    while at + 1 < bytes.len() {
+        match &bytes[at..at + 2] {
+            b"/*" => depth += 1,
+            b"*/" => depth -= 1,
+            _ => {
+                at += 1;
+                continue;
+            }
+        }
+        at += 2;
+        if depth == 0 {
+            return Some(at);
+        }
+    }
+    Some(flat)
+}
+
 /// 공백과 주석(`--…`, `/*…*/`)을 건너뛴다 — 조각 선두·중간의 주석이
 /// 문장 머리 판별을 가리지 않게 추출 루프에서 매 반복 적용한다.
 fn skip_ws_comments(mut s: &str) -> &str {
@@ -4060,9 +4167,9 @@ fn skip_ws_comments(mut s: &str) -> &str {
                 Some(p) => s = &rest[p + 1..],
                 None => return "",
             }
-        } else if let Some(rest) = s.strip_prefix("/*") {
-            match rest.find("*/") {
-                Some(p) => s = &rest[p + 2..],
+        } else if s.starts_with("/*") {
+            match leading_comment_end(s) {
+                Some(end) => s = &s[end..],
                 None => return "",
             }
         } else {
@@ -5016,10 +5123,12 @@ fn read_target(fragment: &str) -> OutputTarget<'_> {
     {
         return read(Vec::new(), TargetReading::Constant, call);
     }
-    // 값을 받을 수 없는 키워드와, 지역 변수와 겹치지 않는 trigger 행이다.
-    let word = variable_name(fragment).filter(|word| fragment.len() == word.len());
-    if word.is_some_and(is_value_keyword) {
-        return read(Vec::new(), TargetReading::Constant, call);
+    // 값을 받을 수 없는 키워드지만, PL/pgSQL은 `"user"`로 선언한 변수를 대상 자리의 `user`로도 가리킨다. 이름을
+    // 함께 돌려줘 그 변수의 값을 버리게 한다.
+    if let Some(word) = variable_name(fragment)
+        .filter(|word| fragment.len() == word.len() && is_value_keyword(word))
+    {
+        return read(vec![word], TargetReading::Constant, call);
     }
     let mut names = Vec::new();
     let mut rest = fragment;
@@ -5074,6 +5183,9 @@ fn is_value_keyword(word: &str) -> bool {
         "CURRENT_USER",
         "SESSION_USER",
         "CURRENT_ROLE",
+        "CURRENT_CATALOG",
+        "CURRENT_SCHEMA",
+        "SYSTEM_USER",
         "USER",
     ]
     .iter()
@@ -5601,7 +5713,18 @@ fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: Co
     body_relations::collect_reads(stmt, parsed, rules);
     let mut changes_path = sets_search_path(stmt, rules);
     let _ = visit_expressions(stmt, |e| {
-        if let Some(used) = sequences::sequence_use(rules.folding, e) {
+        let certain = sequences::sequence_use(rules.folding, e, parsed.path_changed);
+        if certain.is_none() {
+            if let Some(sequences::SequenceUse::Named(schema, name)) =
+                sequences::sequence_use(rules.folding, e, true)
+            {
+                let target = (schema, name);
+                if !parsed.shadowed_sequences.contains(&target) {
+                    parsed.shadowed_sequences.push(target);
+                }
+            }
+        }
+        if let Some(used) = certain {
             match sequences::aliased_sequence(stmt, rules.folding, e, &used) {
                 Some(aliased) => {
                     if !parsed.aliased_sequences.contains(&aliased) {
@@ -5694,7 +5817,7 @@ fn local_declaration(stmt: &Statement) -> Option<&ObjectName> {
 
 /// 호출에 적은 인자들이다.
 fn call_arguments(function: &sqlparser::ast::Function) -> builtins::CallArguments {
-    builtins::CallArguments::of(&function.args)
+    builtins::CallArguments::of(&function.name, &function.args)
 }
 
 /// 내장 함수가 아닌 함수 이름이면 호출 대상이다. 인용 이름과, 시스템 스키마가 아닌 스키마로 한정한
@@ -5733,8 +5856,10 @@ fn table_function(
             name,
             args: Some(arguments),
             ..
-        } if !(mssql && is_table_hint_list(&arguments.args)) => Some((name, read(&arguments.args))),
-        TableFactor::Function { name, args, .. } => Some((name, read(args))),
+        } if !(mssql && is_table_hint_list(&arguments.args)) => {
+            Some((name, read(name, &arguments.args)))
+        }
+        TableFactor::Function { name, args, .. } => Some((name, read(name, args))),
         _ => None,
     }
 }
@@ -7235,7 +7360,11 @@ fn apply_sequence_edges(
     notes: &mut Vec<String>,
     ci: bool,
 ) {
-    for (ref_schema, name) in &parsed.sequences {
+    let shadowed: &[_] = match namespace.search_path {
+        Some(path) if path.shadows_types() => &parsed.shadowed_sequences,
+        _ => &[],
+    };
+    for (ref_schema, name) in parsed.sequences.iter().chain(shadowed) {
         let lookup = catalog.lookup(ci);
         let hit = |schema: &str| resolve_sequence(g, schema, name, lookup);
         let Some(schema) = ref_schema

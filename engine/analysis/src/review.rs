@@ -159,6 +159,18 @@ pub fn review_with_cancellation(
                     .is_none_or(|a| a.state != AnalysisState::Complete)
             })
     };
+    // 컬럼은 DEFAULT를 끝까지 읽지 못했을 때만 분석 기록이 있다.
+    let incomplete_columns = [before, after]
+        .iter()
+        .flat_map(|graph| {
+            graph.analysis().iter().filter(|(id, analysis)| {
+                analysis.state != AnalysisState::Complete
+                    && graph
+                        .vertex(id)
+                        .is_some_and(|v| v.kind == schemagraph_core::VertexKind::Column)
+            })
+        })
+        .count();
     let incomplete_indexes = [before, after]
         .iter()
         .filter_map(|graph| graph.schema_metadata())
@@ -171,13 +183,17 @@ pub fn review_with_cancellation(
         .flat_map(|metadata| metadata.foreign_keys.values())
         .filter(|key| !key.complete)
         .count();
-    let analysis_partial =
-        partial(before) || partial(after) || incomplete_indexes > 0 || incomplete_foreign_keys > 0;
+    let analysis_partial = partial(before)
+        || partial(after)
+        || incomplete_columns > 0
+        || incomplete_indexes > 0
+        || incomplete_foreign_keys > 0;
     let mut truncated = total_changes > max_changes;
     let mut visited = 0usize;
     let mut examined_edges = 0usize;
     let mut truncation_reasons = std::collections::BTreeSet::<String>::new();
-    let mut complete = total_changes <= max_changes;
+    // DEFAULT가 부르는 함수를 모르면 그 함수의 변경이 컬럼에 닿는지 끝까지 따라간 것이 아니다.
+    let mut complete = total_changes <= max_changes && incomplete_columns == 0;
     let mut findings = Vec::new();
     for change in changes.into_iter().take(max_changes) {
         if cancelled(cancel) {
@@ -264,6 +280,11 @@ pub fn review_with_cancellation(
         .collect();
     if analysis_partial {
         limitations.push("one or both snapshots have missing or partial dependency/schema analysis; absence of impact is not proof of safety".into());
+    }
+    if incomplete_columns > 0 {
+        limitations.push(format!(
+            "across both snapshots, {incomplete_columns} column DEFAULT analyses are incomplete"
+        ));
     }
     if incomplete_indexes > 0 || incomplete_foreign_keys > 0 {
         limitations.push(format!("across both snapshots, {incomplete_indexes} index definitions and {incomplete_foreign_keys} foreign-key mappings are incomplete"));
