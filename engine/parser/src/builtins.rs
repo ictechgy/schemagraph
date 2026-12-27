@@ -323,12 +323,19 @@ fn has_mode(parameter: &str, mode: &str) -> bool {
 }
 
 /// 정점 id의 시그니처로 인자 수를 맞춰 본다.
-fn fit(graph: &Graph, id: &VertexId, arguments: &CallArguments) -> Fit {
+fn fit(
+    graph: &Graph,
+    catalog: &scope::CatalogIndex<'_>,
+    id: &VertexId,
+    arguments: &CallArguments,
+) -> Fit {
     let count = arguments.count;
     let Some(parameters) = input_parameters(graph, id) else {
         // 인자 없는 함수의 id에는 괄호가 없고, 시그니처를 싣지 않은 문서도 그렇다.
         return if count == 0 {
             Fit::Exact
+        } else if catalog.takes_no_arguments(graph, id) {
+            Fit::No
         } else {
             Fit::Possible
         };
@@ -395,7 +402,12 @@ fn rejects_any(graph: &Graph, id: &VertexId, arguments: &CallArguments) -> bool 
 /// 이름으로 찾은 함수 가운데 이 호출의 인자 수를 받을 수 없는 것을 뺀다.
 ///
 /// 모두 빠지면 실제 대상이 문서에 없는 것이다. 어느 것에도 잇지 않게, 하나뿐이어도 후보로만 남긴다.
-pub(crate) fn narrow(graph: &Graph, hit: RoutineHit, arguments: &CallArguments) -> RoutineHit {
+pub(crate) fn narrow(
+    graph: &Graph,
+    catalog: &scope::CatalogIndex<'_>,
+    hit: RoutineHit,
+    arguments: &CallArguments,
+) -> RoutineHit {
     let all = match hit {
         RoutineHit::Ambiguous(all) => all,
         RoutineHit::One(id) => vec![id],
@@ -403,7 +415,7 @@ pub(crate) fn narrow(graph: &Graph, hit: RoutineHit, arguments: &CallArguments) 
     };
     let mut fitting: Vec<VertexId> = all
         .iter()
-        .filter(|id| fit(graph, id, arguments) != Fit::No)
+        .filter(|id| fit(graph, catalog, id, arguments) != Fit::No)
         .cloned()
         .collect();
     match fitting.len() {
@@ -426,6 +438,7 @@ pub(crate) enum Choice {
 /// 이름으로 찾은 사용자 routine들과 내장 함수 가운데 호출의 인자를 받을 수 있는 것을 고른다.
 pub(crate) fn choose(
     graph: &Graph,
+    catalog: &scope::CatalogIndex<'_>,
     name: &str,
     arguments: &CallArguments,
     hits: impl IntoIterator<Item = RoutineHit>,
@@ -441,7 +454,7 @@ pub(crate) fn choose(
             RoutineHit::Ambiguous(ids) => ids,
             RoutineHit::None => Vec::new(),
         })
-        .filter(|id| fit(graph, id, arguments) != Fit::No)
+        .filter(|id| fit(graph, catalog, id, arguments) != Fit::No)
         .filter(|id| !typed || !rejects_any(graph, id, arguments))
         .collect();
     candidates.sort();
@@ -498,7 +511,7 @@ pub(crate) fn apply_builtin_calls(
                 .search_path
                 .is_some_and(|path| path.shadows_types());
         let arguments = call.arguments.clone().seen_through(shadowed);
-        let (candidates, builtin) = match choose(graph, &call.name, &arguments, hits) {
+        let (candidates, builtin) = match choose(graph, catalog, &call.name, &arguments, hits) {
             Choice::Builtin | Choice::User(RoutineHit::None) => continue,
             Choice::User(RoutineHit::One(id)) if !call.path_changed => {
                 graph.add_edge(body_edge(from, id, EdgeKind::Calls));

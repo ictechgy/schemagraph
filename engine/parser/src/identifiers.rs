@@ -4,6 +4,8 @@
 //! 객체 간선과 컬럼 간선이 다른 테이블을 가리킨다. 접기는 인용 여부를 아는 AST 단계에서 끝내고,
 //! 그 뒤의 카탈로그 조회는 접은 철자를 그대로 비교한다.
 
+use std::cell::Cell;
+
 use sqlparser::ast::Ident;
 
 use super::constant_sql::{parse_string, TextDialect};
@@ -51,6 +53,71 @@ impl Folding {
             self.fold(&ident.value)
         }
     }
+}
+
+/// 방언마다 다른 이름의 표기 규칙.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Spelling {
+    /// `[이름]`이 인용 이름인가. SQL Server와 SQLite만 그렇다. 다른 방언의 `[`는 배열 첨자나 타입의 일부다.
+    pub(crate) brackets: bool,
+    /// PostgreSQL의 식별자 글자를 쓰는가. ASCII 밖 글자는 결합 문자와 이모지까지 모두 이름의 일부고 `#`은 연산자다.
+    postgres: bool,
+}
+
+thread_local! {
+    static SPELLING: Cell<Spelling> = const {
+        Cell::new(Spelling { brackets: true, postgres: false })
+    };
+}
+
+impl Spelling {
+    pub(crate) fn for_dialect(dialect: &str) -> Self {
+        Self {
+            brackets: matches!(dialect, "sqlserver" | "mssql" | "sqlite"),
+            postgres: matches!(dialect, "postgres" | "postgresql"),
+        }
+    }
+
+    /// 지금 읽는 문서의 규칙.
+    pub(crate) fn current() -> Self {
+        SPELLING.get()
+    }
+
+    /// 돌려준 값이 살아 있는 동안 이 스레드의 이름을 이 규칙으로 읽는다.
+    ///
+    /// 문서 하나는 한 스레드에서 한 방언으로 읽는다. 텍스트를 훑는 도우미마다 방언을 인자로 넘기면 한 곳만 빠져도
+    /// 스캐너끼리 인용 경계가 어긋나므로, 문서의 진입점에서 한 번 정한다.
+    pub(crate) fn enter(self) -> SpellingScope {
+        SpellingScope(SPELLING.replace(self))
+    }
+
+    /// 인용하지 않은 이름에 쓸 수 있는 글자인가.
+    pub(crate) fn continues(self, character: char) -> bool {
+        match character {
+            '_' | '$' => true,
+            '#' => !self.postgres,
+            _ if character.is_ascii() => character.is_ascii_alphanumeric(),
+            // 다른 방언에서는 전각 공백처럼 ASCII 밖의 공백이 이름을 끝낸다.
+            _ => self.postgres || !character.is_whitespace(),
+        }
+    }
+}
+
+/// [`Spelling::enter`]가 끝나면 앞 규칙으로 되돌린다.
+#[must_use]
+pub(crate) struct SpellingScope(Spelling);
+
+impl Drop for SpellingScope {
+    fn drop(&mut self) {
+        SPELLING.set(self.0);
+    }
+}
+
+/// 텍스트 앞머리에서 인용하지 않은 이름의 글자가 이어지는 바이트 길이.
+pub(crate) fn name_len(text: &str) -> usize {
+    let spelling = Spelling::current();
+    text.find(|character| !spelling.continues(character))
+        .unwrap_or(text.len())
 }
 
 /// 글자마다 한 글자로 대응하는 대문자만 접는다.
@@ -160,11 +227,9 @@ pub(crate) fn name_part(text: &str, folding: Folding) -> Option<(String, &str)> 
     let open = text.chars().next()?;
     let close = match open {
         '"' | '`' => open,
-        '[' => ']',
+        '[' if Spelling::current().brackets => ']',
         _ => {
-            let end = text
-                .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '#')))
-                .unwrap_or(text.len());
+            let end = name_len(text);
             return (end > 0).then(|| (folding.fold(&text[..end]), &text[end..]));
         }
     };
@@ -193,6 +258,27 @@ mod tests {
         assert_eq!(Folding::Upper.fold("étudiants"), "ÉTUDIANTS");
         assert_eq!(Folding::Upper.fold("straße"), "STRAßE");
         assert_eq!(Folding::Preserve.fold("Mixed"), "Mixed");
+    }
+
+    #[test]
+    fn 이름의_글자와_대괄호는_문서의_방언을_따른다() {
+        let read = |text| name_part(text, Folding::Preserve).map(|(name, _)| name);
+        {
+            let _scope = Spelling::for_dialect("postgres").enter();
+            assert_eq!(
+                read("alte\u{301}$x$ ALIAS").as_deref(),
+                Some("alte\u{301}$x$")
+            );
+            assert_eq!(read("😀 + 1").as_deref(), Some("😀"));
+            assert_eq!(read("v#1").as_deref(), Some("v"));
+            assert_eq!(read("[a]"), None);
+        }
+        // 범위가 끝나면 앞 규칙으로 돌아온다.
+        assert_eq!(read("v#1").as_deref(), Some("v#1"));
+        assert_eq!(read("[a]").as_deref(), Some("a"));
+        let _scope = Spelling::for_dialect("sqlserver").enter();
+        assert_eq!(read("@a"), None);
+        assert_eq!(read("a\u{3000}b").as_deref(), Some("a"));
     }
 
     #[test]

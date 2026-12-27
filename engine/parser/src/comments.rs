@@ -2,12 +2,12 @@
 //!
 //! 문장 분할은 중첩 주석을 알지만 이름 앞의 주석을 건너뛰는 코드와 sqlparser의 줄 주석은 그렇지 않다. 한 곳이라도
 //! 경계를 다르게 읽으면 `ALIAS FOR` 선언이나 문장이 소리 없이 사라진다. 그래서 주석 안의 `/*`·`*/`를 지우고, 줄
-//! 주석이 LF에서만 끝나게 한다. PostgreSQL에서 줄 주석을 끝내는 홀로 선 CR은 LF로, 다른 방언에서 주석의 일부인 CR은
-//! 공백으로 바꾼다. 바이트 길이와 글자 수는 그대로다. MySQL은 `mysql_text`가 따로 바꾼다.
+//! 주석이 LF에서만 끝나게 한다. PostgreSQL과 SQL Server에서 줄 주석을 끝내는 홀로 선 CR은 LF로, 다른 방언에서 주석의
+//! 일부인 CR은 공백으로 바꾼다. 바이트 길이와 글자 수는 그대로다. MySQL은 `mysql_text`가 따로 바꾼다.
 
 use std::borrow::Cow;
 
-use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
+use sqlparser::dialect::{Dialect, MsSqlDialect, PostgreSqlDialect, SQLiteDialect};
 
 use super::constant_sql::TextDialect;
 use super::{skip_line_comment, QuoteScanner};
@@ -17,7 +17,7 @@ use super::{skip_line_comment, QuoteScanner};
 pub(crate) struct Lexis {
     /// 블록 주석을 중첩해 읽는가. SQLite와 Oracle은 첫 `*/`에서 끝낸다.
     pub(crate) nests: bool,
-    /// 홀로 선 CR이 `--` 주석을 끝내는가. PostgreSQL만 그렇다. SQLite는 LF까지 읽는다.
+    /// 홀로 선 CR이 `--` 주석을 끝내는가. PostgreSQL과 SQL Server가 그렇다. SQLite는 LF까지 읽는다.
     pub(crate) cr_ends_line: bool,
 }
 
@@ -31,7 +31,7 @@ impl Lexis {
     pub(crate) fn of(dialect: &dyn Dialect, text: TextDialect) -> Self {
         Self {
             nests: !dialect.is::<SQLiteDialect>() && text != TextDialect::Oracle,
-            cr_ends_line: dialect.is::<PostgreSqlDialect>(),
+            cr_ends_line: dialect.is::<PostgreSqlDialect>() || dialect.is::<MsSqlDialect>(),
         }
     }
 }
@@ -50,27 +50,27 @@ pub(crate) fn flatten(text: &str, lexis: Lexis) -> (Cow<'_, str>, bool) {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i..].starts_with(b"--") {
+            if lexis.cr_ends_line {
+                // 첫 종결자에서 멈춘다. CR마다 다음 LF까지 훑으면 CR로만 끝나는 주석이 많은 몸체에서 제곱이 된다.
+                let end = text[i..]
+                    .find(['\r', '\n'])
+                    .map_or(bytes.len(), |at| i + at);
+                // LF 바로 앞의 CR은 줄 끝의 일부다.
+                if bytes.get(end) == Some(&b'\r')
+                    && bytes.get(end + 1).is_some_and(|&next| next != b'\n')
+                {
+                    output.get_or_insert_with(|| bytes.to_vec())[end] = b'\n';
+                }
+                i = end + 1;
+                continue;
+            }
             let end = skip_line_comment(text, i);
-            // LF 바로 앞의 CR은 줄 끝의 일부다.
-            let lone = (i..end).find(|&at| {
-                bytes[at] == b'\r' && bytes.get(at + 1).is_some_and(|&next| next != b'\n')
-            });
-            i = match lone {
-                Some(at) if lexis.cr_ends_line => {
-                    output.get_or_insert_with(|| bytes.to_vec())[at] = b'\n';
-                    at + 1
+            for at in i..end {
+                if bytes[at] == b'\r' && bytes.get(at + 1).is_some_and(|&next| next != b'\n') {
+                    output.get_or_insert_with(|| bytes.to_vec())[at] = b' ';
                 }
-                Some(at) => {
-                    let output = output.get_or_insert_with(|| bytes.to_vec());
-                    for (byte, next) in (at..end).map(|at| (at, bytes.get(at + 1))) {
-                        if bytes[byte] == b'\r' && next != Some(&b'\n') {
-                            output[byte] = b' ';
-                        }
-                    }
-                    end
-                }
-                None => end,
-            };
+            }
+            i = end;
         } else if bytes[i..].starts_with(b"/*") {
             let Some(flat) = text[i + 2..].find("*/").map(|at| i + 2 + at + 2) else {
                 unclosed = true;
@@ -138,7 +138,7 @@ mod tests {
     };
 
     #[test]
-    fn 홀로_선_cr은_postgres에서만_줄_주석을_끝낸다() {
+    fn 홀로_선_cr은_정한_방언에서만_줄_주석을_끝낸다() {
         for (text, expected) in [
             ("a -- x\r /*\nb -- */\n", "a -- x  /*\nb -- */\n"),
             ("a -- x\r\r b\r\nc\rd", "a -- x   b\r\nc\rd"),
@@ -193,6 +193,21 @@ mod tests {
             (flat.as_ref(), open),
             ("/* a    b */ DELETE FROM t; -- c */", false)
         );
+    }
+
+    #[test]
+    fn 홀로_선_cr이_끝내는_방언은_postgres와_sql_server다() {
+        let ends = |dialect: &dyn Dialect| Lexis::of(dialect, TextDialect::Other).cr_ends_line;
+        assert!(ends(&PostgreSqlDialect {}) && ends(&MsSqlDialect {}));
+        assert!(!ends(&SQLiteDialect {}) && !ends(&sqlparser::dialect::GenericDialect {}));
+    }
+
+    #[test]
+    fn cr로만_끝나는_주석이_많아도_선형으로_읽는다() {
+        // 줄마다 끝까지 훑으면 400억 바이트라 끝나지 않는다.
+        let text = "-- x\r".repeat(400_000);
+        let flat = flatten(&text, Lexis::POSTGRES).0;
+        assert_eq!(flat.matches('\n').count(), 399_999);
     }
 
     #[test]

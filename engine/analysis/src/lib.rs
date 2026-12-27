@@ -617,7 +617,7 @@ pub fn cycles(graph: &Graph, level: Level) -> CyclesReport {
             let has_self = projected
                 .outgoing(id)
                 .iter()
-                .any(|e| e.to == *id && e.kind.is_dependency());
+                .any(|e| e.to == *id && e.kind.is_dependency() && !e.is_own_trigger());
             if has_self {
                 cycles.push(Cycle {
                     members: component,
@@ -722,7 +722,7 @@ pub fn rules(graph: &Graph, rule_set: &[Rule]) -> RulesReport {
     let edges: Vec<&Edge> = graph
         .edges()
         .into_iter()
-        .filter(|edge| edge.kind.is_dependency())
+        .filter(|edge| edge.kind.is_dependency() && !edge.is_own_trigger())
         .collect();
     let mut violations = Vec::new();
     for rule in rule_set {
@@ -1028,6 +1028,38 @@ mod tests {
         let solo = &report.cycles[1];
         assert_eq!(solo.members.len(), 1);
         assert!(solo.self_loop);
+    }
+
+    #[test]
+    fn 뷰의_트리거_발화는_순환도_규칙_위반도_아니다() {
+        let mut graph = Graph::new();
+        let view = VertexId::object("s", "v");
+        let trigger = VertexId::member("s", "v", "t");
+        for (id, kind) in [(&view, VertexKind::View), (&trigger, VertexKind::Trigger)] {
+            graph.add_vertex(Vertex {
+                id: id.clone(),
+                kind,
+                name: id.as_str().to_owned(),
+                schema: "s".into(),
+            });
+        }
+        graph.add_edge(Edge {
+            from: trigger,
+            to: view,
+            kind: EdgeKind::Fires,
+            evidence: vec![],
+        });
+        assert!(cycles(&graph, Level::Object).cycles.is_empty());
+        let projected = graph.project(Level::Object);
+        assert_eq!(projected.edges().len(), 1);
+        let rule = Rule {
+            name: "none".into(),
+            from: "s.*".into(),
+            to: "s.*".into(),
+            kinds: None,
+        };
+        assert!(rules(&projected, &[rule]).violations.is_empty());
+        assert_eq!(dead(&projected, 10).total_candidates, 0);
     }
 
     #[test]

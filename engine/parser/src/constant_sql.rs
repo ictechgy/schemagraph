@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::identifiers::{name_part, raw_name, unicode_body, unicode_name, Folding};
+use super::identifiers::{name_len, name_part, raw_name, unicode_body, unicode_name, Folding};
 
 /// 상수 텍스트 식을 해석할 때 적용할 SQL 방언의 차이.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -439,9 +439,7 @@ pub(crate) fn variable_key(name: &str, dialect: TextDialect) -> Option<String> {
             .filter(|_| name.starts_with('"'))?
             .0
     };
-    let plain = value
-        .chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '#'));
+    let plain = name_len(&value) == value.len();
     Some(if plain && folding.fold(&value) == value {
         value.to_ascii_lowercase()
     } else {
@@ -498,21 +496,10 @@ fn is_value_function(name: &str) -> bool {
 }
 
 fn identifier_end(source: &str, start: usize) -> usize {
-    let bytes = source.as_bytes();
-    let mut end = start;
-    if bytes.get(end) == Some(&b'@') {
-        end += 1;
-    }
-    while bytes
-        .get(end)
-        .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'#'))
-    {
-        end += 1;
-    }
-    if end == start || (end == start + 1 && bytes[start] == b'@') {
-        start
-    } else {
-        end
+    let name = start + usize::from(source[start..].starts_with('@'));
+    match name_len(&source[name..]) {
+        0 => start,
+        length => name + length,
     }
 }
 

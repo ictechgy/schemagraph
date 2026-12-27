@@ -117,3 +117,42 @@ fn ambiguous_sequences_are_not_counted_as_routines() {
         );
     }
 }
+
+/// 트리거는 누가 부르지 않아도 실행된다. 투영이 트리거 정점을 지워도 그 뷰와 트리거가 부르는 함수는 쓰인다.
+#[test]
+fn an_object_level_graph_keeps_what_a_view_trigger_reaches() {
+    let function = |name: &str, signature: &str| {
+        json!({"name": name, "kind": "function", "signature": signature,
+               "language": "sql", "body": "SELECT 1"})
+    };
+    let mut view = object("v", "view", None);
+    view["body"] = json!("SELECT 1 AS id");
+    view["triggers"] = json!([{
+        "name": "trg", "timing": "INSTEAD OF", "events": ["INSERT"],
+        "body": "CREATE TRIGGER trg INSTEAD OF INSERT ON s.v FOR EACH ROW EXECUTE FUNCTION s.tf()"
+    }]);
+    for (routines, live) in [
+        // 모호한 호출의 후보와 확정한 호출 모두 남는다.
+        (
+            json!([
+                function("tf", ""),
+                function("tf", "integer"),
+                function("idle", "")
+            ]),
+            ["s.tf", "s.tf(integer)"].as_slice(),
+        ),
+        (
+            json!([function("tf", ""), function("idle", "")]),
+            ["s.tf"].as_slice(),
+        ),
+    ] {
+        let reports = dead(json!([{"name": "s", "objects": [view], "routines": routines}]));
+        for report in &reports {
+            let found = names(report);
+            assert!(!live.iter().any(|name| found.contains(name)), "{report}");
+            assert!(!found.contains(&"s.v"), "{report}");
+            assert!(found.contains(&"s.idle"), "{report}");
+        }
+        assert_eq!(names(&reports[0]), names(&reports[1]));
+    }
+}

@@ -1,6 +1,6 @@
 //! 컬럼 DEFAULT 식의 함수·시퀀스 의존성을 실제 카탈로그 정점에 연결한다.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use schemagraph_core::{
@@ -23,8 +23,8 @@ use super::{
         builtin_spelling, choose, is_builtin_function, is_builtin_name, is_builtin_schema, narrow,
         regclass_literal, Choice,
     },
-    call_arguments, find_all_keywords, may_depend, parse_limits, resolve_member, resolve_routine,
-    resolve_sequence, scope, skip_ws_comments, RoutineHit,
+    call_arguments, find_all_keywords, may_depend, mysql_text, parse_limits, resolve_member,
+    resolve_routine, resolve_sequence, scope, skip_ws_comments, QuoteScanner, RoutineHit,
 };
 
 /// 한 부분 이름을 모든 스키마에서 찾은 결과. 같은 이름의 DEFAULT가 많은 문서에서 컬럼마다 스키마를 다시 훑지 않는다.
@@ -45,22 +45,6 @@ pub(super) fn enrich(
 ) {
     let mut every_schema = EverySchema::default();
     let mysql = dialect.is::<MySqlDialect>();
-    let no_arguments: BTreeSet<VertexId> = document
-        .schemas
-        .iter()
-        .flat_map(|schema| {
-            schema
-                .routines
-                .iter()
-                .filter(|routine| {
-                    routine
-                        .signature
-                        .as_deref()
-                        .is_some_and(|signature| signature.trim().is_empty())
-                })
-                .map(|routine| VertexId::object(&schema.name, &routine.name))
-        })
-        .collect();
     let sequences = mysql && has_sequences(document);
     for schema in &document.schemas {
         for object in &schema.objects {
@@ -80,12 +64,9 @@ pub(super) fn enrich(
                     continue;
                 };
                 let parsed = parse_limits::parse_expression(dialect, default);
+                let sequences = sequences || (mysql && quotes_identifier(default));
                 // 시퀀스가 없으면 문자열 컬럼의 기본값은 리터럴이거나 내장 함수의 식이다.
-                if mysql
-                    && parsed.is_ok()
-                    && is_textual(&column.data_type)
-                    && !(sequences || default.contains('`'))
-                {
+                if mysql && parsed.is_ok() && is_textual(&column.data_type) && !sequences {
                     continue;
                 }
                 let mut reader = DefaultReader {
@@ -97,7 +78,6 @@ pub(super) fn enrich(
                     ci,
                     notes,
                     mysql,
-                    no_arguments: &no_arguments,
                     every_schema: &mut every_schema,
                     linked_literals: Vec::new(),
                     gaps: Vec::new(),
@@ -138,6 +118,23 @@ fn has_sequences(document: &CatalogDocument) -> bool {
             .any(|object| object.kind == "sequence")
 }
 
+/// 주석과 문자열 밖에 백틱으로 인용한 이름이 있는가. MariaDB는 식 안의 이름을 백틱으로 돌려준다.
+fn quotes_identifier(default: &str) -> bool {
+    if !default.contains('`') {
+        return false;
+    }
+    let normalized = mysql_text::normalize(default);
+    let (text, mut index) = (normalized.text.as_ref(), 0);
+    let quotes = QuoteScanner::new(text);
+    while index < text.len() {
+        if text.as_bytes()[index] == b'`' {
+            return true;
+        }
+        index = quotes.end(index).unwrap_or(index + 1);
+    }
+    false
+}
+
 /// MySQL·MariaDB의 문자열 타입인가. 기본값이 따옴표 없는 원문일 수 있는 타입이다.
 fn is_textual(data_type: &str) -> bool {
     let base = data_type
@@ -166,9 +163,10 @@ fn is_textual(data_type: &str) -> bool {
 ///
 /// `information_schema.columns.column_default`는 문자열 기본값을 따옴표 없이 돌려준다(MariaDB 10.2.7부터는 따옴표를
 /// 붙인다). `pending review (manual)`의 괄호는 호출이 아니다. 두 서버 모두 DEFAULT 식에서 저장 함수를 부르지 못하므로
-/// 의존할 수 있는 객체는 MariaDB의 시퀀스뿐이다. MariaDB는 식 안의 이름을 백틱으로 돌려준다.
+/// 의존할 수 있는 객체는 MariaDB의 시퀀스뿐이다. `sequences`는 이 기본값이 MariaDB의
+/// 식일 수 있는가다.
 fn mysql_literal(data_type: &str, default: &str, sequences: bool) -> bool {
-    if (sequences || default.contains('`')) && calls_sequence(default) {
+    if sequences && calls_sequence(default) {
         return false;
     }
     is_textual(data_type) || !may_depend(default)
@@ -196,8 +194,6 @@ struct DefaultReader<'a, 'doc> {
     ci: bool,
     notes: &'a mut Vec<String>,
     mysql: bool,
-    /// 문서가 인자 없음을 적은 함수. 정점 id로는 시그니처를 싣지 않은 함수와 구분되지 않는다.
-    no_arguments: &'a BTreeSet<VertexId>,
     every_schema: &'a mut EverySchema,
     /// 시퀀스 함수의 인자로 이미 이은 이름 리터럴. 그 안의 `::regclass`를 다시 이으면 근거가 겹친다.
     linked_literals: Vec<String>,
@@ -429,12 +425,7 @@ impl DefaultReader<'_, '_> {
         let hit = self.functions(written_schema.as_deref(), &name);
         // 인자 수가 맞지 않는 오버로드는 부를 수 없다. 모두 후보로 남기면 하나뿐인 대상도 모호해진다.
         let mut hit = if self.postgres() {
-            match narrow(self.graph, hit, &arguments) {
-                RoutineHit::One(id) if arguments.count > 0 && self.no_arguments.contains(&id) => {
-                    RoutineHit::Ambiguous(vec![id])
-                }
-                hit => hit,
-            }
+            narrow(self.graph, self.catalog, hit, &arguments)
         } else {
             hit
         };
@@ -443,7 +434,7 @@ impl DefaultReader<'_, '_> {
         // `"LOWER"`는 `lower`가 아닌 다른 이름이라 내장 함수일 수 없다.
         let builtin = is_builtin_name(folding, &name) && builtin_spelling(parts[parts.len() - 1]);
         if self.postgres() && one_part && builtin {
-            match choose(self.graph, &name, &arguments, [hit]) {
+            match choose(self.graph, self.catalog, &name, &arguments, [hit]) {
                 Choice::Builtin => return,
                 Choice::User(user) => hit = user,
                 Choice::Undecided(candidates) => {
@@ -492,7 +483,10 @@ impl DefaultReader<'_, '_> {
             RoutineHit::None
                 if self.postgres()
                     && builtin
-                    && matches!(choose(self.graph, &name, &arguments, []), Choice::Builtin)
+                    && matches!(
+                        choose(self.graph, self.catalog, &name, &arguments, []),
+                        Choice::Builtin
+                    )
                     && written_schema
                         .as_deref()
                         .is_some_and(|schema| is_builtin_schema(folding, false, schema)) => {}

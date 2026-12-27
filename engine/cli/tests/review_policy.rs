@@ -1297,6 +1297,27 @@ fn a_mysql_string_default_with_parentheses_is_complete() {
     }
 }
 
+/// 주석 안의 백틱은 MySQL 문자열 기본값을 MariaDB의 식으로 만들지 않는다.
+#[test]
+fn a_backtick_in_a_comment_does_not_make_a_mysql_default_incomplete() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("catalog.json");
+    for (default, code) in [
+        ("lastval() /* ` */", 0),
+        ("lastval() -- `\n", 0),
+        ("lastval(`app`.`q`)", 2),
+    ] {
+        with_objects(&path, "mysql", vec![object("i", "table", &["id"], vec![])]);
+        edit_document(&path, |doc| {
+            let column = &mut doc["schemas"][0]["objects"][0]["columns"][0];
+            column["data_type"] = json!("varchar(80)");
+            column["default"] = json!(default);
+        });
+        let output = run(&path, &path, &["--require-complete"]);
+        assert_eq!(output.status.code(), Some(code), "{default:?}");
+    }
+}
+
 /// 이름이 같은 테이블이 뷰로 바뀌면 의존 행이 종류를 적었든 생략했든 대상이 바뀐 것이다.
 #[test]
 fn a_dependency_follows_the_kind_of_the_object_it_resolves_to() {

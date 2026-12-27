@@ -60,6 +60,7 @@ pub fn enrich_with_cache(
     mut cache: Option<&mut dyn BodyCache>,
 ) -> (usize, Vec<String>) {
     let dialect = dialect_for(&doc.dialect);
+    let _spelling = identifiers::Spelling::for_dialect(&doc.dialect).enter();
     // Oracle의 미인용 식별자는 대문자로 접힌다 — 카탈로그는 ORDERS인데 몸체는
     // orders라 정확 일치가 없다. 대소문자 구분 방언(PG 등)에 켜면 다른
     // 객체를 잘못 가리키므로 접힘 의미론이 확실한 방언에만 켠다.
@@ -2108,9 +2109,7 @@ fn search_path_entry(rest: &str) -> Option<(String, &str)> {
         }
         return None;
     }
-    let end = rest
-        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-        .unwrap_or(rest.len());
+    let end = identifiers::name_len(rest);
     (end > 0).then(|| {
         let folded = identifiers::Folding::AsciiLower.fold(&rest[..end]);
         (folded, &rest[end..])
@@ -2933,7 +2932,7 @@ fn extract_procedural_statements(
             // 변수 이름도 `open`·`user`처럼 문장 머리와 같은 단어일 수 있다. 이름 바로 뒤가 대입이면 문장이 아니다.
             if !in_declare {
                 if let Some((target, value)) = leading_assignment(rest, state) {
-                    record_assignment(target, value, &mut stmts, state);
+                    record_assignment(target, value, &mut stmts, &mut unextracted, state);
                     break;
                 }
             }
@@ -3174,16 +3173,25 @@ fn extract_procedural_statements(
                         }
                         // SELECT .. INTO <변수>·RETURNING .. INTO <변수>는
                         // 변수 귀속 절 — 벗기지 않으면 변수가 테이블로 오인된다.
-                        let stmt = match word.to_ascii_uppercase().as_str() {
-                            "SELECT" | "WITH" => strip_select_into(statement, state.dialect),
-                            "INSERT" | "UPDATE" | "DELETE" => {
-                                match find_top_level(statement, "RETURNING", true) {
-                                    Some(r) => strip_returning_into(statement, r),
-                                    None => statement.trim().to_owned(),
+                        let plpgsql = state.dialect == constant_sql::TextDialect::Postgres
+                            && takes_plpgsql_into(word);
+                        let stripped = plpgsql.then(|| strip_plpgsql_into(statement)).flatten();
+                        if plpgsql && stripped.is_none() {
+                            // 어느 변수가 바뀌었는지, 뒤에 어떤 식이 남았는지 모른다.
+                            unextracted += 1;
+                            state.invalidate_all_variables();
+                        }
+                        let stmt =
+                            stripped.unwrap_or_else(|| match word.to_ascii_uppercase().as_str() {
+                                "SELECT" | "WITH" => strip_select_into(statement),
+                                "INSERT" | "UPDATE" | "DELETE" => {
+                                    match find_top_level(statement, "RETURNING", true) {
+                                        Some(r) => strip_returning_into(statement, r),
+                                        None => statement.trim().to_owned(),
+                                    }
                                 }
-                            }
-                            _ => statement.trim().to_owned(),
-                        };
+                                _ => statement.trim().to_owned(),
+                            });
                         if !stmt.is_empty() {
                             stmts.push(stmt);
                         }
@@ -3203,7 +3211,13 @@ fn extract_procedural_statements(
                         if in_declare {
                             extract_decl_default(rest, &mut stmts, &mut unextracted, state);
                         } else if let Some(p) = find_top_level(rest, ":=", false) {
-                            record_assignment(&rest[..p], &rest[p + 2..], &mut stmts, state);
+                            record_assignment(
+                                &rest[..p],
+                                &rest[p + 2..],
+                                &mut stmts,
+                                &mut unextracted,
+                                state,
+                            );
                         } else {
                             // 버리는 텍스트의 `=` 대입도 따라가지 않으므로 그 이름의 값을 버린다(변수에 값을
                             // 넣는 T-SQL `RECEIVE`는 위 갈래가 따로 읽고, PL/pgSQL은 `v = …`도 대입이다).
@@ -3239,14 +3253,31 @@ fn leading_assignment<'a>(text: &'a str, state: &ExtractionState) -> Option<(&'a
     Some((target, value))
 }
 
-/// 대입문 하나의 값을 추적하고, 우변의 서브쿼리·함수 호출만 SELECT로 살린다.
+/// 대입문 하나의 값을 추적하고, 우변과 대상 첨자의 서브쿼리·함수 호출만 SELECT로 살린다.
 fn record_assignment(
     target: &str,
     value: &str,
     stmts: &mut Vec<String>,
+    unextracted: &mut usize,
     state: &mut ExtractionState,
 ) {
     let value = value.trim();
+    // 첨자도 실행할 때 평가하는 식이다(`v[s.f(1)] := 22`).
+    let subscripts = subscript_expressions(target);
+    // PL/pgSQL의 대상은 이름과 첨자뿐이다. 다른 모양이면 거기 적힌 식을 놓쳤을 수 있다.
+    if subscripts.is_none()
+        || state.dialect == constant_sql::TextDialect::Postgres
+            && name_chain_end(skip_ws_comments(target), &['(', '[']) != Some("")
+    {
+        *unextracted += 1;
+    }
+    for expression in subscripts
+        .into_iter()
+        .flatten()
+        .filter(|text| may_depend(text))
+    {
+        stmts.push(format!("SELECT {}", expression.trim()));
+    }
     match read_target(target).names.as_slice() {
         [name] => state.assign(name, value),
         // `blk.v := …`은 어느 변수의 대입인지 모른다(`read_target`). 이름을 끝까지 읽지
@@ -3796,15 +3827,16 @@ fn invalidate_assigned_names(clause: &str, state: &mut ExtractionState) {
             continue;
         }
         let byte = bytes[i];
+        // ASCII 밖 글자의 가운데 바이트에는 이름이 없다.
+        let word = clause.get(i..).map_or(0, |rest| {
+            let sigils = rest.len() - rest.trim_start_matches('@').len();
+            sigils + identifiers::name_len(&rest[sigils..])
+        });
         if byte.is_ascii_whitespace() {
             i += 1;
-        } else if byte == b'@' || is_ident_char(byte) {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i] == b'@' || is_ident_char(bytes[i])) {
-                i += 1;
-            }
-            (name, operator) = (Some(&clause[start..i]), None);
+        } else if word > 0 {
+            (name, operator) = (Some(&clause[i..i + word]), None);
+            i += word;
         } else if byte == b'=' {
             let comparison = matches!(operator, Some(b'<' | b'>' | b'!' | b'='))
                 || bytes.get(i + 1) == Some(&b'=');
@@ -3886,11 +3918,12 @@ fn find_first_top_level<'n>(
             continue;
         }
         i = match b[i] {
-            b'(' => {
+            // 인용 이름이 아닌 `[`는 배열 첨자나 생성자를 연다.
+            b'(' | b'[' => {
                 depth += 1;
                 i + 1
             }
-            b')' => {
+            b')' | b']' => {
                 depth = (depth - 1).max(0);
                 i + 1
             }
@@ -3920,6 +3953,8 @@ fn find_first_top_level<'n>(
 /// 두고 그 위치가 찾을 범위보다 앞이면 찾지 않는다. 찾는 결과는 그대로다.
 struct QuoteScanner<'a> {
     text: &'a str,
+    /// `[이름]`이 인용인가.
+    brackets: bool,
     /// 다음 `$`까지의 `$…$` 조각마다 마지막으로 시작한 위치. dollar-quote의 닫는
     /// 태그는 이 꼴로만 나타난다.
     dollar_tags: OnceCell<HashMap<&'a str, usize>>,
@@ -3933,6 +3968,7 @@ impl<'a> QuoteScanner<'a> {
     fn new(text: &'a str) -> Self {
         Self {
             text,
+            brackets: identifiers::Spelling::current().brackets,
             dollar_tags: OnceCell::new(),
             last_end: Cell::new(0),
             q_closers: OnceCell::new(),
@@ -3944,7 +3980,8 @@ impl<'a> QuoteScanner<'a> {
         let (s, bytes) = (self.text, self.text.as_bytes());
         let end = match bytes[i] {
             b'\'' => Some(skip_string(s, i)),
-            b'"' | b'`' | b'[' => Some(skip_quoted_ident(s, i)),
+            b'"' | b'`' => Some(skip_quoted_ident(s, i)),
+            b'[' if self.brackets => Some(skip_quoted_ident(s, i)),
             b'-' if bytes.get(i + 1) == Some(&b'-') => Some(skip_line_comment(s, i)),
             b'/' if bytes.get(i + 1) == Some(&b'*') => Some(skip_block_comment(s, i)),
             b'$' if i == self.last_end.get() || dollar_opens(s, i) => self.dollar_quote_end(i),
@@ -4036,7 +4073,7 @@ fn q_closer_positions(text: &str) -> HashMap<char, usize> {
 /// E-string·q-quote 접두 문자 — 식별자 중간의 `e'`·`q'`는 여는 인용이 아니다.
 fn quote_prefix_opens(s: &str, i: usize) -> bool {
     let bytes = s.as_bytes();
-    bytes.get(i + 1) == Some(&b'\'') && (i == 0 || !is_ident_char(bytes[i - 1]))
+    bytes.get(i + 1) == Some(&b'\'') && (i == 0 || !continues_name(bytes[i - 1]))
 }
 
 /// i의 여는 ' 다음에 오는 닫는 ' 다음 위치 — ''는 이스케이프다.
@@ -4182,14 +4219,10 @@ fn skip_ws_comments(mut s: &str) -> &str {
 }
 
 /// 조각 선두의 식별자 단어 — (단어, 바이트 길이). 선두가 식별자 문자가
-/// 아니면 ("", 0)이다. Oracle은 `$`·`#`도 식별자 문자다.
+/// 아니면 ("", 0)이다. ASCII 밖 글자에서 끊으면 이름의 앞부분이 다른 이름이나 키워드로 읽힌다.
 fn head_word(s: &str) -> (&str, usize) {
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i < b.len() && is_ident_char(b[i]) {
-        i += 1;
-    }
-    (&s[..i], i)
+    let length = identifiers::name_len(s);
+    (&s[..length], length)
 }
 
 /// 식별자 문자 — `$`는 pg 위치 매개변수·Oracle 식별자, `#`는 Oracle 식별자.
@@ -4199,18 +4232,14 @@ fn is_ident_char(b: u8) -> bool {
 
 /// `식별자[.식별자]*`의 바이트 길이.
 fn dotted_name_len(s: &str) -> usize {
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i < b.len() && is_ident_char(b[i]) {
-        i += 1;
-    }
-    while b.get(i) == Some(&b'.') && b.get(i + 1).is_some_and(|c| is_ident_char(*c)) {
-        i += 1;
-        while i < b.len() && is_ident_char(b[i]) {
-            i += 1;
+    let mut end = identifiers::name_len(s);
+    while let Some(next) = s[end..].strip_prefix('.') {
+        match identifiers::name_len(next) {
+            0 => break,
+            length => end += 1 + length,
         }
     }
-    i
+    end
 }
 
 /// `IF/ELSIF/WHEN <cond> THEN`·`WHILE <cond> LOOP`의 조건식을 추출한다.
@@ -4533,7 +4562,8 @@ fn collect_dynamic_bindings(
             }
             arguments.push(value.trim());
         }
-        stmts.push(format!("SELECT {}", arguments.join(", ")));
+        // 인자 끝의 줄 주석이 다음 인자를 삼키지 않게 줄을 바꿔 잇는다.
+        stmts.push(format!("SELECT {}", arguments.join("\n, ")));
         rest = skip_ws_comments(&expressions[end..]);
     }
 }
@@ -4669,6 +4699,15 @@ fn record_variable_writes(stmt: &str, head: &str, state: &mut ExtractionState) {
     let upper = head.to_ascii_uppercase();
     if upper == "CALL" {
         invalidate_call_arguments(&stmt[head.len()..], state);
+        return;
+    }
+    if state.dialect == constant_sql::TextDialect::Postgres && takes_plpgsql_into(&upper) {
+        if upper == "WITH" {
+            state.invalidate_all_variables();
+        }
+        if let Some((_, targets)) = plpgsql_into(stmt) {
+            invalidate_variable_list(targets, state);
+        }
         return;
     }
     if upper == "SELECT" || upper == "WITH" {
@@ -4847,7 +4886,7 @@ fn name_chain_end<'a>(text: &'a str, subscripts: &[char]) -> Option<&'a str> {
             let end = if rest.starts_with('(') {
                 find_parameter_list_end(rest)
             } else {
-                rest.find(']').map(|at| at + 1)
+                subscript_end(rest)
             };
             rest = skip_ws_comments(&rest[end?..]);
         }
@@ -4856,6 +4895,67 @@ fn name_chain_end<'a>(text: &'a str, subscripts: &[char]) -> Option<&'a str> {
             None => return Some(rest),
         }
     }
+}
+
+/// `[`로 시작하는 첨자의 닫는 `]` 다음 위치. 첨자 식 안의 배열과 문자열을 건너뛴다.
+fn subscript_end(text: &str) -> Option<usize> {
+    let quotes = QuoteScanner::new(text);
+    let bytes = text.as_bytes();
+    let (mut depth, mut index) = (1usize, 1usize);
+    while index < bytes.len() {
+        if let Some(end) = quotes.end(index) {
+            index = end;
+            continue;
+        }
+        match bytes[index] {
+            b'[' => depth += 1,
+            b']' => depth -= 1,
+            _ => {}
+        }
+        index += 1;
+        if depth == 0 {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// 대입 대상의 첨자에 적힌 식들. `v[a][b:c]`는 `a`·`b`·`c`다. 괄호로 적는 PL/SQL 컬렉션의 첨자도 같다.
+/// 괄호의 짝이 맞지 않아 식을 나누지 못하면 None이다.
+fn subscript_expressions(target: &str) -> Option<Vec<&str>> {
+    let quotes = QuoteScanner::new(target);
+    let bytes = target.as_bytes();
+    let mut expressions = Vec::new();
+    let (mut depth, mut start, mut index) = (0usize, 0usize, 0usize);
+    while index < bytes.len() {
+        if let Some(end) = quotes.end(index) {
+            index = end;
+            continue;
+        }
+        match bytes[index] {
+            b'(' | b'[' => {
+                depth += 1;
+                if depth == 1 {
+                    start = index + 1;
+                }
+            }
+            b')' | b']' => {
+                if depth == 1 {
+                    expressions.push(&target[start..index]);
+                }
+                depth = depth.saturating_sub(1);
+            }
+            // `::`는 형 변환이고 `:=`는 이름으로 넘긴 인자다. 홀로 선 `:`만 배열 조각의 경계다.
+            b':' if matches!(bytes.get(index + 1), Some(b':' | b'=')) => index += 1,
+            b',' | b':' if depth == 1 => {
+                expressions.push(&target[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    (depth == 0).then_some(expressions)
 }
 
 fn split_top_level_commas(s: &str) -> Vec<&str> {
@@ -4871,8 +4971,8 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
             continue;
         }
         match bytes[position] {
-            b'(' => depth += 1,
-            b')' => depth = (depth - 1).max(0),
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = (depth - 1).max(0),
             b',' if depth == 0 => {
                 parts.push(&s[start..position]);
                 start = position + 1;
@@ -4993,31 +5093,61 @@ fn split_call_mode(argument: &str) -> (Option<CallMode>, &str) {
     }
 }
 
-/// `SELECT .. [BULK COLLECT] INTO <변수> [FROM ..]` — plpgsql/plsql의 변수
-/// 귀속 절을 벗긴다. 벗기지 않으면 변수명이 FROM 없는 테이블로 오인된다.
-fn strip_select_into(stmt: &str, dialect: constant_sql::TextDialect) -> String {
-    if dialect == constant_sql::TextDialect::Postgres {
-        // PL/pgSQL은 `INTO v`를 어디에나 받으므로(`SELECT INTO v f(x)`) 대상만 벗기고 뒤의 식을 남긴다.
-        if let Some(into) = find_top_level(stmt, "INTO", true) {
-            let list = skip_ws_comments(&stmt[into + "INTO".len()..]);
-            let list = if starts_with_keyword(list, "STRICT") {
-                &list["STRICT".len()..]
-            } else {
-                list
+/// PL/pgSQL이 `INTO 변수`를 받는 SQL 문장의 머리인가.
+fn takes_plpgsql_into(head: &str) -> bool {
+    [
+        "SELECT", "WITH", "VALUES", "TABLE", "INSERT", "UPDATE", "DELETE", "MERGE",
+    ]
+    .iter()
+    .any(|word| head.eq_ignore_ascii_case(word))
+}
+
+/// PL/pgSQL 문장에서 변수에 넣는 `INTO`의 위치와 그 대상 목록부터의 텍스트. `INSERT INTO`·`MERGE INTO`는 아니다.
+fn plpgsql_into(stmt: &str) -> Option<(usize, &str)> {
+    let mut from = 0;
+    loop {
+        let (position, word) =
+            find_first_top_level(&stmt[from..], &["INSERT", "MERGE", "INTO"], true)?;
+        let after = &stmt[from + position + word.len()..];
+        if word == "INTO" {
+            let list = skip_ws_comments(after);
+            let list = match starts_with_keyword(list, "STRICT") {
+                true => &list["STRICT".len()..],
+                false => list,
             };
-            if let (_, Ok(rest)) = output_targets(list, dialect) {
-                // 앞뒤 줄바꿈은 줄 주석을 끝내므로 남긴다.
-                let clause = &stmt[into..stmt.len() - rest.len()];
-                let blank: String = clause
-                    .chars()
-                    .map(|c| if matches!(c, '\r' | '\n') { c } else { ' ' })
-                    .collect();
-                return format!("{}{blank}{rest}", &stmt[..into])
-                    .trim_end()
-                    .to_owned();
-            }
+            return Some((from + position, list));
+        }
+        let next = skip_ws_comments(after);
+        from = stmt.len() - next.len();
+        if starts_with_keyword(next, "INTO") {
+            from += "INTO".len();
         }
     }
+}
+
+/// PL/pgSQL 문장에서 `INTO [STRICT] 대상`만 공백으로 지운 SQL. 대상을 읽지 못하면 None이다.
+///
+/// PL/pgSQL은 `INTO v`를 식의 가운데에도 받으므로(`SELECT INTO v f(x)`, `RETURNING 1 INTO v + s.f(1)`) 뒤의 식을
+/// 남긴다. 앞뒤 줄바꿈은 줄 주석을 끝내므로 지우지 않는다.
+fn strip_plpgsql_into(stmt: &str) -> Option<String> {
+    let Some((into, list)) = plpgsql_into(stmt) else {
+        return Some(stmt.trim().to_owned());
+    };
+    let (_, Ok(rest)) = output_targets(list, constant_sql::TextDialect::Postgres) else {
+        return None;
+    };
+    let clause = &stmt[into..stmt.len() - rest.len()];
+    let blank: String = clause
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n') { c } else { ' ' })
+        .collect();
+    let stripped = format!("{}{blank}{rest}", &stmt[..into]);
+    Some(stripped.trim_end().to_owned())
+}
+
+/// `SELECT .. [BULK COLLECT] INTO <변수> [FROM ..]` — plsql의 변수
+/// 귀속 절을 벗긴다. 벗기지 않으면 변수명이 FROM 없는 테이블로 오인된다.
+fn strip_select_into(stmt: &str) -> String {
     let cut = find_top_level(stmt, "BULK", true).or_else(|| find_top_level(stmt, "INTO", true));
     let Some(cut) = cut else {
         return stmt.trim().to_owned();
@@ -5095,7 +5225,7 @@ fn parameter_header_end(tail: &str) -> usize {
         let position = from + position;
         let before = tail[..position].trim_end();
         let name = before
-            .rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '#')))
+            .rfind(|c| !identifiers::Spelling::current().continues(c))
             .filter(|&at| at + 1 < before.len());
         if !name.is_some_and(|at| before[at..].starts_with('@')) {
             return position;
@@ -5137,9 +5267,7 @@ fn variable_name(fragment: &str) -> Option<&str> {
     let fragment = skip_ws_comments(fragment);
     let sigil = usize::from(fragment.starts_with('@'));
     let name = &fragment[sigil..];
-    let length = name
-        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '#')))
-        .unwrap_or(name.len());
+    let length = identifiers::name_len(name);
     (length > 0).then(|| &fragment[..sigil + length])
 }
 
@@ -5237,7 +5365,7 @@ fn read_target(fragment: &str) -> OutputTarget<'_> {
                 call = true;
                 find_parameter_list_end(rest)
             } else {
-                rest.find(']').map(|at| at + 1)
+                subscript_end(rest)
             };
             let Some(end) = end else {
                 return read(names, TargetReading::Unknown, call);
@@ -5252,7 +5380,9 @@ fn read_target(fragment: &str) -> OutputTarget<'_> {
     let reading = match rest.chars().next() {
         // 이름 뒤의 단어는 `OUTPUT`이나 다음 절이고, `%`는 `c%ROWCOUNT` 같은 속성이다.
         None | Some('%') => TargetReading::Named,
-        Some(next) if next.is_alphanumeric() || matches!(next, '_' | ';') => TargetReading::Named,
+        Some(next) if next == ';' || identifiers::Spelling::current().continues(next) => {
+            TargetReading::Named
+        }
         // `E'…'`·`date '…'`
         Some('\'') => TargetReading::Constant,
         Some('&') if rest[1..].starts_with('\'') => TargetReading::Constant,
@@ -10433,7 +10563,7 @@ mod tests {
     /// 이 수정 전의 한 번씩 찾던 인용 경계 — 스캐너가 결과를 바꾸지 않았는지 대조한다.
     fn reference_quote_end(s: &str, i: usize, last: usize) -> Option<usize> {
         let bytes = s.as_bytes();
-        let prefix = bytes.get(i + 1) == Some(&b'\'') && (i == 0 || !is_ident_char(bytes[i - 1]));
+        let prefix = bytes.get(i + 1) == Some(&b'\'') && (i == 0 || !continues_name(bytes[i - 1]));
         match bytes[i] {
             b'\'' => Some(skip_string(s, i)),
             b'"' | b'`' | b'[' => Some(skip_quoted_ident(s, i)),

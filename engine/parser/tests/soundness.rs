@@ -2218,6 +2218,7 @@ fn many_distinct_builtin_calls_are_each_resolved_once() {
 }
 
 const OLD_WRITE: &str = "sql_cmd text := 'UPDATE audit SET id = 1';";
+const OLD_READ: &str = "sql_cmd text := 'SELECT count(*) FROM s.audit';";
 
 /// 절 머리와 같은 단어인 출력 대상과 `$`가 든 이름도 옛 값을 버린다.
 #[test]
@@ -2579,9 +2580,9 @@ fn mysql_string_defaults_are_not_expressions() {
     }
 }
 
-/// 줄 주석이 끝나는 글자는 방언마다 다르다. SQLite는 LF, PostgreSQL은 CR에서도 끝난다.
+/// 줄 주석이 끝나는 글자는 방언마다 다르다. SQLite는 LF, PostgreSQL과 SQL Server는 CR에서도 끝난다.
 #[test]
-fn a_bare_carriage_return_ends_a_line_comment_only_in_postgres() {
+fn a_bare_carriage_return_ends_a_line_comment_except_in_sqlite() {
     let run = |dialect: &str, body: &str| {
         let graph = Fixture::new(dialect)
             .schema(
@@ -2603,13 +2604,26 @@ fn a_bare_carriage_return_ends_a_line_comment_only_in_postgres() {
     let audit = ["Reads main.audit"];
     let opened = "-- note\r /*\nUNION ALL SELECT id FROM actual -- */\n";
     let hidden = "-- note\r UNION ALL SELECT id FROM actual\n";
-    for dialect in ["sqlite", "sqlserver"] {
-        assert_eq!(run(dialect, opened).0, both, "{dialect}");
-        assert_eq!(run(dialect, hidden).0, audit, "{dialect}");
+    assert_eq!(run("sqlite", opened).0, both);
+    assert_eq!(run("sqlite", hidden).0, audit);
+    assert_eq!(run("sqlite", hidden).1, AnalysisState::Complete);
+    for dialect in ["postgres", "sqlserver", "mssql"] {
+        assert_eq!(run(dialect, hidden).0, both, "{dialect}");
         assert_eq!(run(dialect, hidden).1, AnalysisState::Complete, "{dialect}");
+        assert_eq!(run(dialect, opened).0, audit, "{dialect}");
     }
-    assert_eq!(run("postgres", hidden).0, both);
-    assert_eq!(run("postgres", opened).0, audit);
+    // T-SQL 프로시저의 문장 경계와 동적 SQL 안의 주석도 같다.
+    for sql in [
+        "CREATE PROCEDURE s.p AS BEGIN SELECT id FROM audit; -- note\r DELETE FROM actual;\n END",
+        "CREATE PROCEDURE s.p AS BEGIN SELECT id FROM audit; EXEC(N'-- note\r DELETE FROM actual'); END",
+    ] {
+        let graph = body("sqlserver", "s", &["audit", "actual"], "p", sql);
+        assert_eq!(
+            edges(&graph, "s.p"),
+            ["Reads s.audit", "Writes s.actual"],
+            "{sql:?}"
+        );
+    }
     for (dialect, reads) in [("sqlite", false), ("postgres", true)] {
         // 트리거와 루틴 몸체도 같은 규칙이다.
         let statement = "UPDATE audit SET id = 1 -- note\r WHERE id IN (SELECT id FROM actual)\n;";
@@ -2785,6 +2799,9 @@ fn a_default_does_not_bind_the_only_function_when_it_cannot_take_the_call() {
         ("s.f('x'::text, 2)", Some("text"), "f"),
         ("f(1, 2, 3)", Some("a integer, OUT b integer"), "f"),
         ("s.f(1)", Some(""), "f"),
+        // 내장 함수와 이름이 같아도 마찬가지다.
+        ("lower('x'::text, 2)", Some(""), "lower"),
+        ("s.lower('x'::text, 2)", Some(""), "lower"),
         // 문서에 없는 `"LOWER"`는 내장 `lower`가 아니다.
         ("\"LOWER\"('x'::text)", Some("text"), "other"),
         ("pg_catalog.\"LOWER\"('x'::text)", Some("text"), "other"),
@@ -2825,6 +2842,27 @@ fn a_default_does_not_bind_the_only_function_when_it_cannot_take_the_call() {
             "{default} {signature:?}"
         );
     }
+    // 같은 이름의 테이블이 있어 정점 id가 갈라져도 인자가 없다는 사실은 남는다.
+    let beside_table = |default: &str, signature: Option<&str>| {
+        let mut orders = table("i");
+        orders["columns"][0]["default"] = json!(default);
+        let mut routine = function("f", "SELECT 1");
+        if let Some(signature) = signature {
+            routine["signature"] = json!(signature);
+        }
+        let graph = Fixture::new("postgres")
+            .schema("s", vec![orders, table("f")], vec![routine])
+            .graph();
+        let state = graph
+            .analysis()
+            .get(&VertexId::from_raw("s.i.id"))
+            .map(|analysis| analysis.state);
+        (edges(&graph, "s.i.id"), state)
+    };
+    let bound = (vec!["DependsOn s.f@function".to_owned()], None);
+    assert_eq!(beside_table("s.f(1)", Some("")), gap);
+    assert_eq!(beside_table("s.f()", Some("")), bound);
+    assert_eq!(beside_table("s.f(1)", None), bound);
     // 접은 철자와 같은 인용 이름은 내장 함수일 수 있다.
     assert_eq!(
         run("\"lower\"('x'::text)", Some("text"), "other"),
@@ -2894,9 +2932,259 @@ fn a_sequence_call_in_a_mysql_default_depends_on_the_server() {
             }
         }
     }
+    // 주석이나 문자열 안의 백틱은 인용한 이름이 아니다.
+    for default in [
+        "lastval() /* ` */",
+        "lastval() -- `\n",
+        "lastval() # `",
+        "lastval() + '`'",
+        "nextval(manual) + ( /* `s` */",
+    ] {
+        assert_eq!(
+            run("mysql", false, "varchar(80)", default),
+            (vec![], None),
+            "{default}"
+        );
+    }
     // 백틱은 서버가 식을 풀어 쓴 표시라, 시퀀스를 수집하지 못한 문서에서도 식으로 읽는다.
     assert_eq!(
         run("mysql", false, "varchar(80)", "nextval(`s`.`q`)"),
         (vec![], Some(AnalysisState::Partial))
     );
+}
+
+/// PL/pgSQL은 `INTO v`를 식의 가운데에도 받는다. DML의 `RETURNING`도 대상만 지우고 뒤의 식을 남긴다.
+#[test]
+fn an_expression_after_a_returning_target_is_still_read() {
+    let run = |statement: &str| {
+        let graph = Fixture::new("postgres")
+            .schema(
+                "s",
+                vec![table("audit"), table("actual")],
+                vec![
+                    overload("f", "integer"),
+                    procedure(
+                        "p",
+                        "plpgsql",
+                        &format!("DECLARE v int; w int; BEGIN {statement} END;"),
+                    ),
+                ],
+            )
+            .graph();
+        (edges(&graph, "s.p"), state(&graph, "s.p"))
+    };
+    let query = "(SELECT count(*) FROM s.actual)";
+    for head in [
+        "INSERT INTO s.audit (id) VALUES (1)",
+        "UPDATE s.audit SET id = 1",
+        "DELETE FROM s.audit",
+        "WITH x AS (SELECT 1) INSERT INTO s.audit (id) SELECT 1 FROM x",
+    ] {
+        for (tail, target) in [("s.f(1)", "Calls s.f(integer)"), (query, "Reads s.actual")] {
+            let expected = run(&format!("{head} RETURNING 1 + {tail} INTO v;"));
+            assert_eq!(
+                expected,
+                (
+                    vec![target.to_owned(), "Writes s.audit".to_owned()],
+                    AnalysisState::Complete
+                ),
+                "{head} {tail}"
+            );
+            for statement in [
+                format!("{head} RETURNING 1 INTO v + {tail};"),
+                format!("{head} RETURNING 1 -- note\n INTO STRICT v -- note\r + {tail};"),
+                format!("{head} RETURNING 1, 2 INTO v, w + {tail};"),
+            ] {
+                assert_eq!(run(&statement), expected, "{statement}");
+            }
+        }
+    }
+}
+
+/// 바인딩 인자 끝의 줄 주석이 다음 인자를 삼키지 않는다.
+#[test]
+fn a_comment_after_a_binding_argument_does_not_hide_the_next_one() {
+    for newline in ["\n", "\r", "\r\n"] {
+        for note in ["-- note", "/* note */"] {
+            let graph = Fixture::new("postgres")
+                .schema(
+                    "s",
+                    vec![table("audit")],
+                    vec![
+                        overload("f", "integer"),
+                        procedure(
+                            "p",
+                            "plpgsql",
+                            &format!("DECLARE v int; BEGIN EXECUTE 'SELECT $1 + $2' INTO v USING 1 {note}{newline}, s.f(1); END;"),
+                        ),
+                    ],
+                )
+                .graph();
+            assert_eq!(
+                edges(&graph, "s.p"),
+                ["Calls s.f(integer)"],
+                "{note}{newline:?}"
+            );
+        }
+    }
+}
+
+/// PostgreSQL의 이름에는 결합 문자와 이모지도 든다. 중간에서 끊으면 다른 변수로 읽힌다.
+#[test]
+fn postgres_names_keep_every_character_outside_ascii() {
+    for name in ["alte\u{301}$x$", "😀", "v\u{200d}w", "é", "가\u{301}"] {
+        let graph = plpgsql(&format!(
+            "DECLARE {OLD_READ} {name} ALIAS FOR sql_cmd; BEGIN {name} := 'SELECT count(*) FROM s.actual'; EXECUTE sql_cmd; END;"
+        ));
+        assert_eq!(edges(&graph, "s.p"), ["Reads s.actual"], "{name}");
+        // ASCII 밖 이름의 변수는 값을 추적하지 않으므로 공백으로 남는다.
+        let graph = plpgsql(&format!(
+            "DECLARE {name} text := 'SELECT count(*) FROM s.actual'; BEGIN EXECUTE {name} || ' WHERE id = 1'; END;"
+        ));
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Partial, "{name}");
+        for statement in [
+            format!("SELECT 1 INTO {name} + s.f(1);"),
+            format!("INSERT INTO s.audit (id) VALUES (1) RETURNING 1 INTO {name} + s.f(1);"),
+        ] {
+            let graph = Fixture::new("postgres")
+                .schema(
+                    "s",
+                    vec![table("audit")],
+                    vec![
+                        overload("f", "integer"),
+                        procedure(
+                            "p",
+                            "plpgsql",
+                            &format!("DECLARE {name} int; BEGIN {statement} END;"),
+                        ),
+                    ],
+                )
+                .graph();
+            let found = edges(&graph, "s.p");
+            assert!(
+                found.contains(&"Calls s.f(integer)".to_owned()),
+                "{statement}: {found:?}"
+            );
+            assert_eq!(state(&graph, "s.p"), AnalysisState::Complete, "{statement}");
+        }
+    }
+}
+
+/// `INTO`의 대상을 읽지 못하면 잘라 낸 SQL을 완전한 분석으로 내지 않고, 추적하던 값도 버린다.
+#[test]
+fn an_unreadable_into_target_leaves_the_routine_partial() {
+    for statement in [
+        "SELECT 1 INTO ?v + s.f(1);",
+        "INSERT INTO s.actual (id) VALUES (1) RETURNING 1 INTO ?v + s.f(1);",
+    ] {
+        let graph = plpgsql(&format!(
+            "DECLARE {OLD_READ} BEGIN {statement} EXECUTE sql_cmd; END;"
+        ));
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Partial, "{statement}");
+        assert!(
+            !edges(&graph, "s.p").contains(&"Reads s.audit".to_owned()),
+            "{statement}"
+        );
+    }
+}
+
+/// `[이름]`은 SQL Server와 SQLite에서만 인용이다. 다른 방언의 `[`는 배열이라 뒤 문장을 삼키면 안 된다.
+#[test]
+fn square_brackets_quote_names_only_in_sql_server_and_sqlite() {
+    for declaration in [
+        "x int[][] := ARRAY[[1]];",
+        "x int[][] := ARRAY[[1, 2], [3, 4]]; y int := x[1][x[1][1]];",
+        "x text[] := ARRAY['[', ']]'];",
+    ] {
+        let graph = Fixture::new("postgres")
+            .schema(
+                "s",
+                vec![table("actual")],
+                vec![json!({
+                    "name": "p", "kind": "function", "language": "plpgsql",
+                    "signature": "OUT v integer",
+                    "body": format!("DECLARE {declaration} BEGIN SELECT id INTO v FROM s.actual; END;")
+                })],
+            )
+            .graph();
+        let owner = "s.p(OUT v integer)";
+        assert_eq!(edges(&graph, owner), ["Reads s.actual"], "{declaration}");
+        assert_eq!(
+            state(&graph, owner),
+            AnalysisState::Complete,
+            "{declaration}"
+        );
+    }
+    // 대괄호 안의 쉼표와 키워드는 절을 나누지 않는다.
+    let graph = plpgsql(
+        "DECLARE v int; BEGIN EXECUTE 'SELECT $1' INTO v USING ARRAY[1, 2]; SELECT (ARRAY[id, 2])[1] INTO v FROM s.actual; END;",
+    );
+    assert_eq!(edges(&graph, "s.p"), ["Reads s.actual"]);
+    // SQL Server의 이름 안에 든 `;`와 `]]`는 여전히 이름의 일부다.
+    let graph = body(
+        "sqlserver",
+        "s",
+        &["a;b]c", "actual"],
+        "p",
+        "CREATE PROCEDURE s.p AS BEGIN DELETE FROM s.[a;b]]c]; SELECT id FROM s.actual; END",
+    );
+    assert_eq!(edges(&graph, "s.p"), ["Reads s.actual", "Writes s.a;b]c"]);
+}
+
+/// 대입 대상의 첨자도 실행할 때 평가하는 식이다.
+#[test]
+fn subscripts_of_an_assignment_target_are_read() {
+    let run = |statement: &str| {
+        let graph = Fixture::new("postgres")
+            .schema(
+                "s",
+                vec![table("actual")],
+                vec![
+                    overload("f", "integer"),
+                    procedure(
+                        "p",
+                        "plpgsql",
+                        &format!("DECLARE v int[]; m int[][]; BEGIN {statement} END;"),
+                    ),
+                ],
+            )
+            .graph();
+        (edges(&graph, "s.p"), state(&graph, "s.p"))
+    };
+    let call = "Calls s.f(integer)".to_owned();
+    let read = "Reads s.actual".to_owned();
+    for (statement, expected) in [
+        ("v[s.f(1)] := 22;", vec![call.clone()]),
+        ("v[s.f(1)] = 22;", vec![call.clone()]),
+        ("v [ s.f(1) ] := 22;", vec![call.clone()]),
+        ("v[(ARRAY[1, s.f(1)])[2]] := 22;", vec![call.clone()]),
+        ("v[1:s.f(1)::int] := ARRAY[22];", vec![call.clone()]),
+        (
+            "v[(SELECT id FROM s.actual LIMIT 1)] := 22;",
+            vec![read.clone()],
+        ),
+        (
+            "m[(SELECT id FROM s.actual)][s.f(1)] := 22;",
+            vec![call, read],
+        ),
+        ("v[1] := 22; v[v[1] + 1] := 3;", vec![]),
+    ] {
+        assert_eq!(
+            run(statement),
+            (expected, AnalysisState::Complete),
+            "{statement}"
+        );
+    }
+    for statement in ["v[s.f(1] := 22;", "v[(SELECT FROM WHERE)] := 22;"] {
+        assert_eq!(run(statement).1, AnalysisState::Partial, "{statement}");
+    }
+    // PL/SQL은 컬렉션의 첨자를 괄호로 적는다.
+    let graph = body(
+        "oracle",
+        "S",
+        &["T"],
+        "P",
+        "BEGIN V((SELECT ID FROM T)) := 1; END;",
+    );
+    assert_eq!(edges(&graph, "S.P"), ["Reads S.T"]);
 }

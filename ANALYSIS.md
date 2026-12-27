@@ -138,7 +138,10 @@ vertex there. For example, functions are object-level vertices, so in
 function candidates, the same way an edge from the trigger to a function is not
 drawn at that level. In `--level object`, diagnostics with candidates on a column
 or trigger move to the analysis of the object that owns it, so `dead` on a saved
-object-level graph still sees every candidate.
+object-level graph still sees every candidate. A view with triggers keeps one
+`fires` edge to itself in `--level object`: the trigger vertices are gone, but
+they still keep the view, and what they call, in use. `cycles` and `rules` do
+not count that edge.
 
 These are reachability facts, not permission to delete database objects. A
 missing usage record is different from observed zero activity; neither is an

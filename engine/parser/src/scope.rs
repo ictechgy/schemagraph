@@ -77,6 +77,9 @@ pub(crate) struct CatalogIndex<'a> {
     /// 문서가 증명하는 CTE 이름의 비교 규칙(`cte_target::name_case`).
     cte_name_case: super::cte_target::NameCase,
     routines: BTreeSet<(String, String)>,
+    /// 인자가 없다고 카탈로그가 적은 routine의 (스키마, 이름, 프로시저인가). 시그니처를 싣지 않은 routine과 정점 id가
+    /// 같아 그래프만으로는 구분하지 못한다.
+    no_arguments: BTreeSet<(&'a str, &'a str, bool)>,
     database: Option<String>,
     doc: &'a CatalogDocument,
     cache_keys: CacheKeyMemo<'a>,
@@ -89,12 +92,33 @@ pub(crate) struct CatalogIndex<'a> {
     dml_origins: RefCell<BTreeMap<VertexId, BTreeSet<OriginKey>>>,
 }
 
+/// 캐시 지문에 넣는 시그니처. 인자가 없다는 사실과 시그니처를 모르는 것은 호출을 다르게 해석한다.
+fn signature_shape(routine: &schemagraph_source::document::RoutineDoc) -> String {
+    match &routine.signature {
+        Some(signature) => format!("({signature})"),
+        None => String::new(),
+    }
+}
+
 impl<'a> CatalogIndex<'a> {
     pub(crate) fn new(doc: &'a CatalogDocument) -> Self {
         let mut tables: BTreeMap<_, Vec<_>> = BTreeMap::new();
         let mut routines = BTreeSet::new();
+        let mut no_arguments = BTreeSet::new();
         for schema in &doc.schemas {
             for routine in &schema.routines {
+                let callable = matches!(routine.kind.as_str(), "function" | "procedure");
+                let empty = |signature: &str| signature.trim().is_empty();
+                if callable
+                    && routine.member_of.is_none()
+                    && routine.signature.as_deref().is_some_and(empty)
+                {
+                    no_arguments.insert((
+                        schema.name.as_str(),
+                        routine.name.as_str(),
+                        routine.kind == "procedure",
+                    ));
+                }
                 let routine_name = match &routine.member_of {
                     Some(pkg) => format!("{pkg}.{}", routine.name),
                     None => routine.name.clone(),
@@ -120,6 +144,7 @@ impl<'a> CatalogIndex<'a> {
             fold_relation_case: super::relation_names_fold_case(doc),
             cte_name_case: super::cte_target::name_case(doc),
             routines,
+            no_arguments,
             database: doc
                 .context
                 .as_ref()
@@ -142,6 +167,26 @@ impl<'a> CatalogIndex<'a> {
     /// 이 색인이 정규화 규칙으로 쓰는 문서 방언.
     pub(crate) fn dialect(&self) -> &str {
         self.dialect
+    }
+
+    /// 이 정점이 인자를 하나도 받지 않는다고 카탈로그가 적은 함수나 프로시저인가. 같은 이름의 테이블이 있으면
+    /// 정점 id가 `s.f@function`으로 갈라지므로 id가 아니라 정점의 이름으로 찾는다.
+    pub(crate) fn takes_no_arguments(&self, graph: &Graph, id: &VertexId) -> bool {
+        graph.vertex(id).is_some_and(|vertex| {
+            let procedure = match vertex.kind {
+                VertexKind::Function => false,
+                VertexKind::Procedure => true,
+                _ => return false,
+            };
+            let base = VertexId::object(&vertex.schema, &vertex.name);
+            // 시그니처가 있는 오버로드(`s.f(integer)`)와 패키지 멤버(`s.p.f`)는 다른 routine이다.
+            id.as_str()
+                .strip_prefix(base.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('@'))
+                && self
+                    .no_arguments
+                    .contains(&(&*vertex.schema, &*vertex.name, procedure))
+        })
     }
 
     /// 문서에 있는 스키마 이름을 문서 순서로 돌려준다.
@@ -367,7 +412,7 @@ impl<'a> FootprintIndex<'a> {
                     routine.name,
                     routine.kind,
                     routine.language.as_deref().unwrap_or(""),
-                    routine.signature.as_deref().unwrap_or(""),
+                    signature_shape(routine),
                     routine.member_of.as_deref().unwrap_or(""),
                     routine.source.as_deref().unwrap_or("")
                 ));
@@ -567,7 +612,7 @@ impl<'a> CatalogIndex<'a> {
                 routine.name,
                 routine.kind,
                 routine.language.as_deref().unwrap_or(""),
-                routine.signature.as_deref().unwrap_or(""),
+                signature_shape(routine),
                 routine.member_of.as_deref().unwrap_or(""),
                 routine.source.as_deref().unwrap_or("")
             ));
@@ -1111,7 +1156,7 @@ impl Binder<'_, '_> {
             return;
         }
         let arguments = arguments.seen_through(self.types_shadowed());
-        match choose(self.graph, routine, &arguments, [hit]) {
+        match choose(self.graph, self.catalog, routine, &arguments, [hit]) {
             Choice::Builtin => {}
             Choice::User(hit) => self.record_call(function, hit, source),
             Choice::Undecided(candidates) => self.diagnostics.push(
