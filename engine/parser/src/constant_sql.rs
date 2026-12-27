@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::identifiers::{name_part, Folding};
+use super::identifiers::{name_part, raw_name, unicode_body, unicode_name, Folding};
 
 /// 상수 텍스트 식을 해석할 때 적용할 SQL 방언의 차이.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -218,8 +218,8 @@ impl<'a> Parser<'a> {
         }
 
         let start = self.position;
-        if self.source[start..].starts_with('"') {
-            let (_, after) = name_part(&self.source[start..], Folding::Preserve).ok_or(())?;
+        if self.source[start..].starts_with('"') || unicode_body(&self.source[start..]).is_some() {
+            let (_, after) = raw_name(&self.source[start..]).ok_or(())?;
             let end = self.source.len() - after.len();
             self.position = end;
             self.skip_space_and_comments();
@@ -408,7 +408,8 @@ fn normalize_variable(name: &str) -> String {
 /// 문서로 정할 수 없다(MySQL의 `ANSI_QUOTES`, Db2).
 pub(crate) fn variable_key(name: &str, dialect: TextDialect) -> Option<String> {
     let name = name.trim();
-    if !name.starts_with(['"', '`', '[']) {
+    let unicode = unicode_body(name).is_some();
+    if !unicode && !name.starts_with(['"', '`', '[']) {
         return Some(normalize_variable(name));
     }
     let folding = match dialect {
@@ -416,7 +417,13 @@ pub(crate) fn variable_key(name: &str, dialect: TextDialect) -> Option<String> {
         TextDialect::Oracle => Folding::Upper,
         TextDialect::MsSql | TextDialect::Other => return None,
     };
-    let (value, _) = name_part(name, Folding::Preserve).filter(|_| name.starts_with('"'))?;
+    let value = if unicode {
+        unicode_name(name)?
+    } else {
+        name_part(name, Folding::Preserve)
+            .filter(|_| name.starts_with('"'))?
+            .0
+    };
     Some(if folding.fold(&value) == value {
         value.to_ascii_lowercase()
     } else {

@@ -2470,20 +2470,38 @@ impl ExtractionState {
     /// 원문에 적힌 이름의 변수 값을 버린다. 어느 변수인지 모르는 인용 이름이면 대소문자만 다른 이름의
     /// 값도 바뀌었을 수 있으므로 그 값을 버린다.
     fn invalidate_variable(&mut self, name: &str) {
-        let key = constant_sql::variable_key(name, self.dialect).unwrap_or_else(|| {
+        let key = constant_sql::variable_key(name, self.dialect);
+        if key.is_none() && identifiers::unicode_body(name.trim()).is_some() {
+            self.invalidate_all_variables();
+            return;
+        }
+        let key = key.unwrap_or_else(|| {
             identifiers::name_part(name.trim(), identifiers::Folding::Preserve)
                 .map_or_else(String::new, |(value, _)| value.to_ascii_lowercase())
         });
         self.remove_variable(&key);
     }
 
-    /// 출력 대상이 가리킬 수 있는 변수의 값을 모두 버리고, 이름을 읽었는지 돌려준다.
+    /// 출력 대상이 가리킬 수 있는 변수의 값을 모두 버리고, 이름을 끝까지 읽었는지 돌려준다.
     fn invalidate_target(&mut self, target: &str) -> bool {
-        let names = target_names(target);
-        for name in &names {
+        let target = read_target(target);
+        for name in &target.names {
             self.invalidate_variable(name);
         }
-        !names.is_empty()
+        target.reading == TargetReading::Named
+    }
+
+    /// 값이 바뀔 수 있는 인자나 INTO 대상 하나의 값을 버린다. 대상을 끝까지 읽지 못했으면 어느 변수든
+    /// 바뀌었을 수 있으므로 모두 버린다.
+    fn invalidate_possible_output(&mut self, target: &str) {
+        // T-SQL 출력 인자는 `@변수`뿐이고, 인자 목록의 끝을 알 수 없어 뒤 문장이 붙어 올 수 있다.
+        let every_name_is_written = self.dialect == constant_sql::TextDialect::MsSql;
+        if !self.invalidate_target(target)
+            && !every_name_is_written
+            && read_target(target).reading == TargetReading::Unknown
+        {
+            self.invalidate_all_variables();
+        }
     }
 
     fn evaluate(&self, expression: &str) -> Option<String> {
@@ -3045,10 +3063,10 @@ fn extract_procedural_statements(
                         } else if let Some(p) = find_top_level(rest, ":=", false) {
                             // 대입문 — 우변의 서브쿼리·함수 호출만 SELECT로 살린다.
                             let rhs = rest[p + 2..].trim();
-                            match target_names(&rest[..p]).as_slice() {
+                            match read_target(&rest[..p]).names.as_slice() {
                                 [name] => state.assign(name, rhs),
-                                // `blk.v := …`은 어느 변수의 대입인지 모른다(`target_names`). 이름을 아예 읽지
-                                // 못하면(`U&"…"`) 어느 값이든 바뀌었을 수 있다.
+                                // `blk.v := …`은 어느 변수의 대입인지 모른다(`read_target`). 이름을 끝까지 읽지
+                                // 못하면 어느 값이든 바뀌었을 수 있다.
                                 _ => {
                                     if !state.invalidate_target(&rest[..p]) {
                                         state.invalidate_all_variables();
@@ -4585,7 +4603,7 @@ fn invalidate_variable_list(list: &str, state: &mut ExtractionState) {
         .min()
         .unwrap_or(list.len());
     for target in split_top_level_commas(&list[..end]) {
-        state.invalidate_target(target);
+        state.invalidate_possible_output(target);
     }
 }
 
@@ -4622,7 +4640,7 @@ fn invalidate_call_arguments(rest: &str, state: &mut ExtractionState) {
     let arguments = parenthesized_arguments(rest).unwrap_or(rest);
     for argument in split_top_level_commas(arguments) {
         let (_, value) = split_call_mode(actual_argument(argument.trim()));
-        state.invalidate_target(value);
+        state.invalidate_possible_output(value);
     }
 }
 
@@ -4854,37 +4872,96 @@ fn variable_name(fragment: &str) -> Option<&str> {
 /// 선언 시작의 변수 이름을 원문 그대로 꺼낸다. 인용한 이름은 따옴표까지 돌려준다.
 fn declared_name(fragment: &str) -> Option<&str> {
     let start = skip_ws_comments(fragment);
-    if !start.starts_with(['"', '`', '[']) {
+    if !start.starts_with(['"', '`', '[']) && identifiers::unicode_body(start).is_none() {
         return variable_name(fragment);
     }
-    let (_, after) = identifiers::name_part(start, identifiers::Folding::Preserve)?;
-    Some(&start[..start.len() - after.len()])
+    identifiers::raw_name(start).map(|(name, _)| name)
 }
 
-/// 출력 대상의 점으로 이은 이름 부분을 원문 그대로 모두 돌려준다. 이름으로 시작하지 않으면 빈 목록이다.
-/// 인용한 `"SQL_CMD"`는 `sql_cmd`와 다른 변수일 수 있어 따옴표를 떼지 않는다.
+/// 출력 대상을 어디까지 읽었는가.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetReading {
+    /// 대상 전체가 이름이다.
+    Named,
+    /// 리터럴이나 이 몸체의 변수가 아닌 값이라 바뀌는 변수가 없다.
+    Constant,
+    /// 이름이 아니거나 일부만 읽었다.
+    Unknown,
+}
+
+/// 출력 대상이 될 수 있는 식 하나.
+struct OutputTarget<'a> {
+    /// 점으로 이은 이름 부분의 원문. 인용한 `"SQL_CMD"`는 `sql_cmd`와 다른 변수일 수 있어 따옴표를 떼지 않는다.
+    names: Vec<&'a str>,
+    reading: TargetReading,
+}
+
+/// 출력 대상의 이름을 읽는다. 감싼 괄호는 벗긴다 — PL/pgSQL은 `CALL p((v))`의 `v`에도 INOUT 값을 넣는다.
 ///
 /// `blk.sql_cmd`의 `blk`는 블록 레이블이나 routine 이름일 수도, 레코드 변수일 수도 있다. 선언 범위를
 /// 따라가지 않으므로 가르지 않고, 값이 바뀔 수 있는 이름을 전부 돌려줘 호출자가 모두 버리게 한다.
-fn target_names(fragment: &str) -> Vec<&str> {
-    let fragment = skip_ws_comments(fragment);
-    if fragment.starts_with('@') {
-        return variable_name(fragment).into_iter().collect();
+fn read_target(fragment: &str) -> OutputTarget<'_> {
+    let mut fragment = skip_ws_comments(fragment);
+    while fragment.starts_with('(') {
+        match find_parameter_list_end(fragment) {
+            Some(end) if skip_ws_comments(&fragment[end..]).is_empty() => {
+                fragment = skip_ws_comments(&fragment[1..end - 1]);
+            }
+            _ => break,
+        }
     }
-    // 이스케이프를 풀어야 이름을 아는 `U&"sql\005fcmd"`는 읽지 못한 이름이다.
-    if fragment.starts_with(['U', 'u']) && fragment[1..].starts_with("&\"") {
-        return Vec::new();
+    let read = |names, reading| OutputTarget { names, reading };
+    if fragment.starts_with('@') {
+        let names: Vec<_> = variable_name(fragment).into_iter().collect();
+        let reading = if names.is_empty() {
+            TargetReading::Unknown
+        } else {
+            TargetReading::Named
+        };
+        return read(names, reading);
+    }
+    // 리터럴과 Oracle `:new.c`는 이 몸체의 변수가 아니다.
+    if fragment.is_empty()
+        || fragment.starts_with(['\'', '+', '-', ':'])
+        || fragment.starts_with(|first: char| first.is_ascii_digit())
+    {
+        return read(Vec::new(), TargetReading::Constant);
     }
     let mut names = Vec::new();
     let mut rest = fragment;
-    while let Some((_, after)) = identifiers::name_part(rest, identifiers::Folding::Preserve) {
-        names.push(&rest[..rest.len() - after.len()]);
-        match skip_ws_comments(after).strip_prefix('.') {
+    loop {
+        let Some((name, after)) = identifiers::raw_name(rest) else {
+            return read(names, TargetReading::Unknown);
+        };
+        names.push(name);
+        rest = skip_ws_comments(after);
+        // 배열 첨자와 컬렉션 원소(`v[1]`, `v(1)`)는 그 변수를 바꾼다.
+        while rest.starts_with(['(', '[']) {
+            let end = if rest.starts_with('(') {
+                find_parameter_list_end(rest)
+            } else {
+                rest.find(']').map(|at| at + 1)
+            };
+            let Some(end) = end else {
+                return read(names, TargetReading::Unknown);
+            };
+            rest = skip_ws_comments(&rest[end..]);
+        }
+        match rest.strip_prefix('.') {
             Some(next) => rest = skip_ws_comments(next),
             None => break,
         }
     }
-    names
+    let reading = match rest.chars().next() {
+        // 이름 뒤의 단어는 `OUTPUT`이나 다음 절이고, `%`는 `c%ROWCOUNT` 같은 속성이다.
+        None | Some('%') => TargetReading::Named,
+        Some(next) if next.is_alphanumeric() || matches!(next, '_' | ';') => TargetReading::Named,
+        // `E'…'`·`date '…'`
+        Some('\'') => TargetReading::Constant,
+        Some('&') if rest[1..].starts_with('\'') => TargetReading::Constant,
+        Some(_) => TargetReading::Unknown,
+    };
+    read(names, reading)
 }
 
 /// 스칼라 식이 호출·하위 질의·시퀀스를 담을 수 있는가. 아니면 의존이 생기지 않아 꺼내지 않는다.

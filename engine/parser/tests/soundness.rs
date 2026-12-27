@@ -1292,6 +1292,18 @@ fn quoted_variables_keep_their_exact_spelling() {
             "Writes s.actual",
         ),
         (
+            "U&\"sql\\005fcmd\" := 'DELETE FROM actual'; EXECUTE sql_cmd;",
+            "Writes s.actual",
+        ),
+        (
+            "U&\"SQL!005fCMD\" UESCAPE '!' := 'DELETE FROM actual'; EXECUTE sql_cmd;",
+            "Writes s.audit",
+        ),
+        (
+            "sql_cmd := 'DELETE FROM actual'; EXECUTE U&\"sql\\005fcmd\";",
+            "Writes s.actual",
+        ),
+        (
             "SELECT 'x' INTO \"SQL_CMD\"; EXECUTE sql_cmd;",
             "Writes s.audit",
         ),
@@ -1313,7 +1325,8 @@ fn quoted_variables_keep_their_exact_spelling() {
     for body in [
         "\"SQL_CMD\" := 'x'; SELECT 'x' INTO \"SQL_CMD\"; EXECUTE \"SQL_CMD\";",
         "SELECT 'x' INTO \"sql_cmd\"; EXECUTE sql_cmd;",
-        "U&\"sql\\005fcmd\" := 'DELETE FROM actual'; EXECUTE sql_cmd;",
+        "U&\"sql\\00zzcmd\" := 'DELETE FROM actual'; EXECUTE sql_cmd;",
+        "blk.U&\"sql\\005fcmd\" := 'DELETE FROM actual'; EXECUTE sql_cmd;",
     ] {
         let graph = run(body);
         assert!(edges(&graph, "s.p").is_empty(), "{body}");
@@ -1344,6 +1357,15 @@ fn named_output_arguments_forget_the_actual_variable() {
         "CALL s.mutate(output_arg => sql_cmd);",
         "CALL s.mutate(1, output_arg /* 결과 */ => /* 변수 */ \"sql_cmd\");",
         "CALL s.mutate(output_arg := sql_cmd);",
+        "CALL s.mutate(output_arg => (sql_cmd));",
+        "CALL s.mutate((( /* 변수 */ blk.sql_cmd )));",
+        "CALL s.mutate(U&\"sql\\005fcmd\");",
+        "CALL s.mutate(output_arg => blk.U&\"sql\\005fcmd\");",
+        "CALL s.mutate((U&\"sql!005fcmd\" UESCAPE '!'));",
+        "CALL s.mutate(U&\"sql\\zzzzcmd\");",
+        "CALL s.mutate((rec).field);",
+        "SELECT 'DELETE FROM actual' INTO blk.U&\"sql\\005fcmd\";",
+        "EXECUTE 'SELECT 1' INTO U&\"sql\\005fcmd\";",
     ] {
         let graph = plpgsql(&format!(
             "<<blk>> DECLARE sql_cmd text := 'UPDATE audit SET id=1'; BEGIN {call} EXECUTE sql_cmd; END;"
@@ -1358,6 +1380,19 @@ fn named_output_arguments_forget_the_actual_variable() {
     // 왼쪽은 부르는 routine의 매개변수 이름이다.
     let graph = plpgsql("DECLARE sql_cmd text := 'UPDATE audit SET id=1'; other text; BEGIN CALL s.mutate(sql_cmd => other); EXECUTE sql_cmd; END;");
     assert!(edges(&graph, "s.p").contains(&"Writes s.audit".to_owned()));
+
+    // 값을 돌려받을 수 없는 인자와 다른 변수는 상수를 버리지 않는다.
+    for call in [
+        "CALL s.log('x', 1, -2, E'y', lower(other));",
+        "CALL s.mutate((other));",
+        "CALL s.mutate(U&\"oth\\0065r\");",
+    ] {
+        let graph = plpgsql(&format!("DECLARE sql_cmd text := 'UPDATE audit SET id=1'; other text; BEGIN {call} EXECUTE sql_cmd; END;"));
+        assert!(
+            edges(&graph, "s.p").contains(&"Writes s.audit".to_owned()),
+            "{call}"
+        );
+    }
 
     let sql = "PROCEDURE P IS sql_cmd VARCHAR2(99) := 'UPDATE AUDIT SET ID=1'; BEGIN MUTATE(output_arg => P.sql_cmd); EXECUTE IMMEDIATE sql_cmd; END;";
     let graph = Fixture::new("oracle")
@@ -1550,5 +1585,91 @@ fn sequence_builtins_are_told_apart_from_user_functions_by_arity() {
     for owner in ["s.p", "s.v"] {
         assert_eq!(candidates(&graph, owner), ["s.nextval(text)"], "{owner}");
         assert_eq!(state(&graph, owner), AnalysisState::Partial, "{owner}");
+    }
+}
+
+/// 다형 매개변수는 `regclass`도 받는다. 내장 함수가 받을 수 없는 호출은 그 사용자 함수의 호출이다.
+#[test]
+fn a_polymorphic_user_function_sharing_a_builtin_name_stays_reachable() {
+    let run = |call: &str, name: &str, signature: &str| {
+        let body = format!(
+            "CREATE PROCEDURE s.p() LANGUAGE plpgsql SET search_path TO pg_catalog, s AS $$ BEGIN PERFORM {call}; END; $$"
+        );
+        let mut orders = table("orders");
+        orders["columns"][0]["default"] = json!(call);
+        Fixture::new("postgres")
+            .schema(
+                "s",
+                vec![
+                    sequence("q"),
+                    orders,
+                    view("v", &format!("SELECT {call} AS id")),
+                ],
+                vec![overload(name, signature), procedure("p", "plpgsql", &body)],
+            )
+            .graph()
+    };
+    for (call, name, signature) in [
+        (
+            "generate_series('s.q'::regclass)",
+            "generate_series",
+            "anyelement",
+        ),
+        (
+            "generate_series('s.q'::regclass)",
+            "generate_series",
+            "value anycompatible",
+        ),
+        (
+            "nextval('s.q'::regclass, 1)",
+            "nextval",
+            "anyelement, integer",
+        ),
+        ("nextval('s.q'::regclass, 1)", "nextval", "VARIADIC \"any\""),
+    ] {
+        let graph = run(call, name, signature);
+        for owner in ["s.p", "s.v"] {
+            assert_eq!(
+                edges(&graph, owner),
+                [format!("Calls s.{name}({signature})")],
+                "{owner} {call}"
+            );
+            assert_eq!(
+                state(&graph, owner),
+                AnalysisState::Complete,
+                "{owner} {call}"
+            );
+        }
+        assert_eq!(
+            edges(&graph, "s.orders.id"),
+            [format!("DependsOn s.{name}({signature})")],
+            "{call}"
+        );
+    }
+    // 내장 함수도 받을 수 있으면 후보로 남긴다. `lower(text)`는 `regclass`를 받지 않지만 확정하지 않는다.
+    for (call, name, signature) in [
+        ("lower('s.q'::regclass)", "lower", "anyelement"),
+        ("lower('s.q'::regclass)", "lower", "text"),
+        (
+            "setval('s.q'::regclass, 1)",
+            "setval",
+            "anyelement, integer",
+        ),
+        ("nextval('s.q'::regclass)", "nextval", "anynonarray"),
+        ("nextval('s.q'::regclass)", "nextval", "oid"),
+    ] {
+        let graph = run(call, name, signature);
+        for owner in ["s.p", "s.v", "s.orders.id"] {
+            assert_eq!(
+                candidates(&graph, owner),
+                [format!("s.{name}({signature})")],
+                "{owner} {call}"
+            );
+            assert_eq!(
+                state(&graph, owner),
+                AnalysisState::Partial,
+                "{owner} {call}"
+            );
+        }
     }
 }

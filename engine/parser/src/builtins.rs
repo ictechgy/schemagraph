@@ -64,8 +64,8 @@ enum Fit {
     No,
 }
 
-/// 정점 id의 시그니처(`s.f(integer, text)`)로 인자 수를 맞춰 본다.
-fn fit(graph: &Graph, id: &VertexId, arguments: usize) -> Fit {
+/// 정점 id의 시그니처(`s.f(integer, text)`)가 받는 입력 매개변수들. 시그니처가 없으면 None이다.
+fn input_parameters<'a>(graph: &Graph, id: &'a VertexId) -> Option<Vec<&'a str>> {
     let base = graph
         .vertex(id)
         .map(|vertex| VertexId::object(&vertex.schema, &vertex.name));
@@ -73,8 +73,26 @@ fn fit(graph: &Graph, id: &VertexId, arguments: usize) -> Fit {
         .as_ref()
         .and_then(|base| id.as_str().strip_prefix(base.as_str()))
         .and_then(|rest| rest.strip_prefix('('))
-        .and_then(|rest| rest.rfind(')').map(|end| &rest[..end]));
-    let Some(signature) = signature else {
+        .and_then(|rest| rest.rfind(')').map(|end| &rest[..end]))?;
+    let parameters = split_top_level_commas(signature).into_iter().map(str::trim);
+    Some(
+        parameters
+            .filter(|parameter| !parameter.is_empty() && !has_mode(parameter, "OUT"))
+            .collect(),
+    )
+}
+
+/// 매개변수가 `VARIADIC` 같은 방향 단어로 시작하는가.
+fn has_mode(parameter: &str, mode: &str) -> bool {
+    parameter
+        .split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case(mode))
+}
+
+/// 정점 id의 시그니처로 인자 수를 맞춰 본다.
+fn fit(graph: &Graph, id: &VertexId, arguments: usize) -> Fit {
+    let Some(parameters) = input_parameters(graph, id) else {
         // 인자 없는 함수의 id에는 괄호가 없고, 시그니처를 싣지 않은 문서도 그렇다.
         return if arguments == 0 {
             Fit::Exact
@@ -82,17 +100,6 @@ fn fit(graph: &Graph, id: &VertexId, arguments: usize) -> Fit {
             Fit::Possible
         };
     };
-    let has_mode = |parameter: &str, mode: &str| {
-        parameter
-            .split_whitespace()
-            .next()
-            .is_some_and(|word| word.eq_ignore_ascii_case(mode))
-    };
-    let parameters: Vec<&str> = split_top_level_commas(signature)
-        .into_iter()
-        .map(str::trim)
-        .filter(|parameter| !parameter.is_empty() && !has_mode(parameter, "OUT"))
-        .collect();
     let variadic = parameters
         .last()
         .is_some_and(|parameter| has_mode(parameter, "VARIADIC"));
@@ -102,6 +109,38 @@ fn fit(graph: &Graph, id: &VertexId, arguments: usize) -> Fit {
         std::cmp::Ordering::Greater if variadic => Fit::Exact,
         std::cmp::Ordering::Greater => Fit::No,
     }
+}
+
+/// 첫 매개변수가 `regclass` 값을 받을 수 있는가. 시그니처를 모르면 받을 수 있다고 본다.
+///
+/// `regclass`는 `oid`로만 암시 변환되고, 다형 타입(`anyelement` 등)은 어떤 타입이든 받는다.
+fn takes_regclass(graph: &Graph, id: &VertexId) -> bool {
+    const POLYMORPHIC: [&str; 12] = [
+        "any",
+        "anyelement",
+        "anyarray",
+        "anynonarray",
+        "anyenum",
+        "anyrange",
+        "anymultirange",
+        "anycompatible",
+        "anycompatiblearray",
+        "anycompatiblenonarray",
+        "anycompatiblerange",
+        "anycompatiblemultirange",
+    ];
+    let Some(parameters) = input_parameters(graph, id) else {
+        return true;
+    };
+    // 시그니처에는 방향과 매개변수 이름이 함께 올 수 있다(`VARIADIC items "any"`).
+    let written = parameters
+        .first()
+        .and_then(|first| first.split_whitespace().last());
+    let Some(written) = written else {
+        return false;
+    };
+    let name = written.trim_matches('"').to_ascii_lowercase();
+    POLYMORPHIC.contains(&name.as_str()) || name.ends_with("regclass") || name.ends_with("oid")
 }
 
 /// PostgreSQL에서 내장 함수와 이름이 같은 호출이 부르는 대상.
@@ -121,6 +160,10 @@ pub(crate) fn choose(
     (arguments, regclass): (usize, bool),
     hits: impl IntoIterator<Item = RoutineHit>,
 ) -> Choice {
+    // 내장 호출이 성립하는지부터 가린다. 인자 수가 맞지 않으면 어떤 타입의 사용자 함수든 그 호출의 대상이다.
+    let builtin = postgres_builtin_takes(name, arguments);
+    // `regclass`를 그대로 받는 내장 함수는 시퀀스 함수뿐이다. 다른 내장 함수에서는 타입으로 후보를 버리지 않는다.
+    let exact = builtin && regclass && matches!(name, "nextval" | "currval" | "setval");
     let mut candidates: Vec<VertexId> = hits
         .into_iter()
         .flat_map(|hit| match hit {
@@ -129,11 +172,10 @@ pub(crate) fn choose(
             RoutineHit::None => Vec::new(),
         })
         .filter(|id| fit(graph, id, arguments) != Fit::No)
-        .filter(|id| !regclass || !id.as_str().contains('(') || id.as_str().contains("regclass"))
+        .filter(|id| !exact || takes_regclass(graph, id))
         .collect();
     candidates.sort();
     candidates.dedup();
-    let builtin = postgres_builtin_takes(name, arguments);
     match (candidates.len(), builtin) {
         (0, true) => Choice::Builtin,
         (0, false) => Choice::User(RoutineHit::None),

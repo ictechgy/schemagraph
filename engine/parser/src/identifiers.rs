@@ -82,6 +82,67 @@ pub(crate) fn split_name(text: &str, folding: Folding) -> Option<(Vec<String>, &
     }
 }
 
+/// 원문에 적힌 이름 부분 하나를 따옴표와 `U&"…" UESCAPE '…'`까지 그대로 읽고, 그 뒤 나머지를 함께 돌려준다.
+pub(crate) fn raw_name(text: &str) -> Option<(&str, &str)> {
+    let after = match unicode_body(text) {
+        Some(body) => {
+            let (_, after) = name_part(body, Folding::Preserve)?;
+            escape_character(after).map_or(after, |(_, rest)| rest)
+        }
+        None => name_part(text, Folding::Preserve)?.1,
+    };
+    Some((&text[..text.len() - after.len()], after))
+}
+
+/// PostgreSQL `U&"…"`이면 여는 따옴표부터의 텍스트다.
+pub(crate) fn unicode_body(text: &str) -> Option<&str> {
+    text.strip_prefix(['U', 'u'])?
+        .strip_prefix('&')
+        .filter(|body| body.starts_with('"'))
+}
+
+/// `UESCAPE '!'`의 문자와 그 뒤 나머지.
+fn escape_character(after: &str) -> Option<(char, &str)> {
+    let tail = super::skip_ws_comments(after);
+    if !super::starts_with_keyword(tail, "UESCAPE") {
+        return None;
+    }
+    let mut quoted = super::skip_ws_comments(&tail["UESCAPE".len()..])
+        .strip_prefix('\'')?
+        .chars();
+    let escape = quoted.next()?;
+    Some((escape, quoted.as_str().strip_prefix('\'')?))
+}
+
+/// PostgreSQL `U&"sql\005fcmd"`의 이스케이프를 푼 이름. 잘못된 이스케이프면 None이다.
+pub(crate) fn unicode_name(text: &str) -> Option<String> {
+    let (value, after) = name_part(unicode_body(text)?, Folding::Preserve)?;
+    let escape = escape_character(after).map_or('\\', |(escape, _)| escape);
+    let mut name = String::new();
+    let mut rest = value.as_str();
+    while let Some(position) = rest.find(escape) {
+        name.push_str(&rest[..position]);
+        rest = &rest[position + escape.len_utf8()..];
+        if let Some(after) = rest.strip_prefix(escape) {
+            name.push(escape);
+            rest = after;
+            continue;
+        }
+        let (digits, width) = match rest.strip_prefix('+') {
+            Some(digits) => (digits, 6),
+            None => (rest, 4),
+        };
+        let digits = digits
+            .get(..width)
+            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
+        // 서로게이트 쌍으로 적은 글자는 풀지 않는다.
+        name.push(char::from_u32(u32::from_str_radix(digits, 16).ok()?)?);
+        rest = &rest[rest.len().min(width + usize::from(rest.starts_with('+')))..];
+    }
+    name.push_str(rest);
+    Some(name)
+}
+
 /// 이름 부분 하나와 그 뒤 나머지.
 pub(crate) fn name_part(text: &str, folding: Folding) -> Option<(String, &str)> {
     let open = text.chars().next()?;
@@ -120,6 +181,21 @@ mod tests {
         assert_eq!(Folding::Upper.fold("étudiants"), "ÉTUDIANTS");
         assert_eq!(Folding::Upper.fold("straße"), "STRAßE");
         assert_eq!(Folding::Preserve.fold("Mixed"), "Mixed");
+    }
+
+    #[test]
+    fn 유니코드_이름은_이스케이프를_풀고_끝까지_읽는다() {
+        for (text, name, after) in [
+            ("U&\"sql\\005fcmd\" := 1", Some("sql_cmd"), " := 1"),
+            ("u&\"a\\+00005Fb\".c", Some("a_b"), ".c"),
+            ("U&\"a!005fb!!\" UESCAPE '!')", Some("a_b!"), ")"),
+            ("U&\"a\\00\"", None, ""),
+            ("U&\"a\\d83d\"", None, ""),
+        ] {
+            assert_eq!(raw_name(text).map(|(_, rest)| rest), Some(after), "{text}");
+            assert_eq!(unicode_name(text).as_deref(), name, "{text}");
+        }
+        assert_eq!(raw_name("U & \"a\""), Some(("U", " & \"a\"")));
     }
 
     #[test]
