@@ -354,6 +354,19 @@ class SQLiteConstraintsTest {
         assertEquals(listOf("real[x]->p[a]"), foreignKeys(parents + quoted, "c"))
     }
 
+    /** SQLite는 Unicode 공백을 이름의 글자로 읽는다. ASCII 공백만 토큰을 가른다. */
+    @Test
+    fun unicodeSpacesBelongToTheName() {
+        for (space in listOf("\u2003", "\u00a0", "\u3000", "\u2028")) {
+            for (name in listOf("real_a", "real_b")) {
+                val script = "CREATE TABLE p$space (${space}a INTEGER PRIMARY KEY); " +
+                    "CREATE TABLE c (${space}x INTEGER, y INTEGER, " +
+                    "CONSTRAINT $name FOREIGN KEY(\t\r\n\u000c${space}x ) REFERENCES p$space( ${space}a\t));"
+                assertEquals(listOf("$name[${space}x]->p$space[${space}a]"), foreignKeys(script, "c"))
+            }
+        }
+    }
+
     @Test
     fun syntheticNamesNeverReuseADeclaredName() {
         fun script(parent: String) = """

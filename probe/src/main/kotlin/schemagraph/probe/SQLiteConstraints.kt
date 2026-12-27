@@ -44,6 +44,9 @@ private val FK_DECLARATION = Pattern.compile(
         "\\s*REFERENCES(?:\\s*($QUOTED_NAME)|\\s+($BARE_NAME))(?:\\s*\\(([^()]*)\\))?",
     Pattern.CASE_INSENSITIVE)
 
+/** SQLite 토크나이저가 토큰 사이의 공백으로 보는 문자. ASCII 밖의 문자는 모두 식별자의 글자다. */
+private const val SQLITE_SPACE = " \t\n\r\u000c"
+
 /** 제약 이름으로 싣는 범위 — sqlite-jdbc의 ImportedKeyFinder.FK_NAMED_PATTERN과 같다. 밖이면 이름 없는 FK로 둔다. */
 private val DRIVER_NAME = Regex("[A-Za-z_][A-Za-z\\d_]*")
 
@@ -284,9 +287,13 @@ private class ScannedDdl(sql: String) {
         masked = mask.toString()
     }
 
-    /** 원문 구간의 이름 하나. SQLite처럼 인용을 벗기고 두 겹 따옴표를 하나로 읽는다. */
+    /**
+     * 원문 구간의 이름 하나. SQLite처럼 인용을 벗기고 두 겹 따옴표를 하나로 읽는다.
+     *
+     * U+2003 같은 Unicode 공백은 SQLite에서 이름의 글자라 남긴다. 떼면 PRAGMA의 컬럼과 맞지 않아 FK 이름을 잃는다.
+     */
     fun name(start: Int, end: Int): String {
-        val token = text.substring(start, end).trim()
+        val token = text.substring(start, end).trim { it in SQLITE_SPACE }
         val quote = token.firstOrNull() ?: return token
         val close = if (quote == '[') ']' else quote
         if (quote !in "'\"`[" || token.length < 2 || token.last() != close) return token
