@@ -58,7 +58,7 @@ pub fn to_value(report: &ReviewReport, annotations: &[FindingAnnotation]) -> Val
             result.insert("baselineState".into(), json!(finding.baseline_state));
             result.insert(
                 "fingerprints".into(),
-                json!({"schemagraph/v3": finding.fingerprint}),
+                json!({"schemagraph/v4": finding.fingerprint}),
             );
             result.insert(
                 "locations".into(),

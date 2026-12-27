@@ -297,30 +297,54 @@ pub enum DocumentItem<'a> {
     Routine(&'a RoutineDoc),
 }
 
+/// 정점 id 하나가 가리키는 문서 항목과 그 스키마.
+#[derive(Debug, Clone)]
+pub struct IdentifiedItem<'a> {
+    pub id: String,
+    pub schema: &'a str,
+    pub item: DocumentItem<'a>,
+}
+
 /// 문서의 객체와 routine을 diff가 보고하는 정점 id와 함께 적는다.
 ///
 /// 이름이 같은 MySQL 함수와 프로시저 중 어느 쪽이 기본 id를 갖는지는 문서의 배열 순서가 아니라 reader가
 /// 정한다. diff의 id로 항목을 되찾는 쪽이 그 규칙을 따로 흉내 내면 다른 routine의 내용을 읽는다.
-pub fn identified_items(doc: &CatalogDocument) -> Vec<(String, DocumentItem<'_>)> {
+pub fn identified_items(doc: &CatalogDocument) -> Vec<IdentifiedItem<'_>> {
     let mut objects = identified_objects(doc).into_iter();
     let mut routines = identified_routines(doc).into_iter();
     let mut items = Vec::new();
     // 스키마마다 객체 다음에 routine을 둔다. 식별자가 겹친 문서에서 그래프가 먼저 넣은 쪽이 먼저 온다.
     for schema in &doc.schemas {
+        let identified = |id, item| IdentifiedItem {
+            id,
+            schema: &schema.name,
+            item,
+        };
         items.extend(
             objects
                 .by_ref()
                 .take(schema.objects.len())
-                .map(|(_, (id, object))| (id, DocumentItem::Object(object))),
+                .map(|(_, (id, object))| identified(id, DocumentItem::Object(object))),
         );
         items.extend(
             routines
                 .by_ref()
                 .take(schema.routines.len())
-                .map(|(_, (id, routine))| (id, DocumentItem::Routine(routine))),
+                .map(|(_, (id, routine))| identified(id, DocumentItem::Routine(routine))),
         );
     }
     items
+}
+
+/// 두 문서에 모두 있는 객체와 routine의 새 id → 이전 id. diff가 변경으로 짝짓는 대응과 같다.
+///
+/// 이름만으로 두 문서를 따로 풀면 오버로드가 사라지거나 생길 때 다른 대상으로 이어진다.
+pub fn corresponding_ids(old: &CatalogDocument, new: &CatalogDocument) -> BTreeMap<String, String> {
+    let objects = pair(identified_objects(old), identified_objects(new)).pairs;
+    let routines = pair(identified_routines(old), identified_routines(new)).pairs;
+    let objects = objects.into_iter().map(|((old, _), (new, _))| (new, old));
+    let routines = routines.into_iter().map(|((old, _), (new, _))| (new, old));
+    objects.chain(routines).collect()
 }
 
 /// 두 id가 다르면 이전 id다.
@@ -339,6 +363,16 @@ fn routine_id(schema: &str, r: &RoutineDoc) -> String {
     )
     .as_str()
     .to_owned()
+}
+
+/// 비교에 쓰는 시그니처. 빈 문자열은 시그니처를 싣지 않은 것과 같다 — 정점 id와 중복 판정도 그렇게 본다.
+///
+/// 구별하면 그대로인 프로시저가 짝을 잃고, 같은 이름의 지워진 함수와 id로 짝지어져 삭제로 보고된다.
+pub fn normalized_signature(routine: &RoutineDoc) -> Option<&str> {
+    routine
+        .signature
+        .as_deref()
+        .filter(|signature| !signature.trim().is_empty())
 }
 
 /// routine의 식별자 — 스키마, 소속 패키지, 이름, 시그니처, 종류.
@@ -372,7 +406,7 @@ fn identified_routines(doc: &CatalogDocument) -> Vec<(RoutineKey<'_>, Identified
                 schema.name.as_str(),
                 routine.member_of.as_deref(),
                 routine.name.as_str(),
-                routine.signature.as_deref(),
+                normalized_signature(routine),
                 routine.kind.as_str(),
             );
             result.push((key, (id.unwrap_or(&base).clone(), routine)));

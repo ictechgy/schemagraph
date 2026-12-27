@@ -801,3 +801,170 @@ fn a_new_dependency_is_traced_from_the_object_that_owns_it() {
     assert!(changes(&report).contains(&"catalog-dependencies-changed app.Q before".to_owned()));
     assert!(impacted(&report).contains(&"app.V".to_owned()));
 }
+
+/// 같은 이름의 다른 종류 객체에 생긴 같은 변경은 따로 승인한다. 기준선과 waiver 모두 그렇다.
+#[test]
+fn an_approval_never_crosses_the_kind_of_the_owning_object() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    let routine = |file: &str, kind: &str, language: &str, value: u8| {
+        document(&path(file), "prod", false);
+        edit_document(&path(file), |doc| {
+            doc["dialect"] = json!("postgres");
+            doc["schemas"][0]["routines"] = json!([{
+                "name": "x", "kind": kind, "language": language,
+                "body": format!("INSERT INTO app.users(id) VALUES({value})")
+            }]);
+        });
+    };
+    for (prefix, kind, language) in [
+        ("approved", "function", "sql"),
+        ("procedure", "procedure", "sql"),
+        ("language", "function", "plpgsql"),
+    ] {
+        routine(&format!("{prefix}-1"), kind, language, 1);
+        routine(&format!("{prefix}-2"), kind, language, 2);
+    }
+    for (prefix, kind) in [
+        ("fields", "type"),
+        ("columns", "table"),
+        ("aliases", "synonym"),
+    ] {
+        for (step, columns) in [("1", vec!["A", "B"]), ("2", vec!["A"])] {
+            with_objects(
+                &path(&format!("{prefix}-{step}")),
+                "db2",
+                vec![object("T", kind, &columns, vec![])],
+            );
+        }
+    }
+    for (approved, others) in [
+        ("approved", ["procedure", "language"]),
+        ("fields", ["columns", "aliases"]),
+    ] {
+        let pair = |name: &str| (path(&format!("{name}-1")), path(&format!("{name}-2")));
+        let (before, after) = pair(approved);
+        let baseline = path(&format!("{approved}.json"));
+        let baseline = baseline.to_str().unwrap();
+        let written = run(&before, &after, &["--write-baseline", baseline]);
+        assert_eq!(written.status.code(), Some(0), "{written:?}");
+        let approvals: Value = serde_json::from_slice(&fs::read(baseline).unwrap()).unwrap();
+        let fingerprint = approvals["fingerprints"][0].as_str().unwrap();
+        let policy = path(&format!("{approved}.toml"));
+        fs::write(
+            &policy,
+            format!(
+                "version = 1\nfail_threshold = \"info\"\n[[waivers]]\nfingerprint = \"{fingerprint}\"\nreason = \"reviewed\"\nexpires = \"2099-01-01\"\n"
+            ),
+        )
+        .unwrap();
+        let policy = policy.to_str().unwrap();
+        for options in [
+            ["--strict", "--baseline", baseline].as_slice(),
+            &["--strict", "--policy", policy, "--as-of", "2026-12-27"],
+        ] {
+            let same = run(&before, &after, options);
+            assert_eq!(same.status.code(), Some(0), "{approved} {same:?}");
+            for other in others {
+                let (before, after) = pair(other);
+                let output = run(&before, &after, options);
+                assert_eq!(output.status.code(), Some(1), "{other}: {output:?}");
+            }
+        }
+    }
+}
+
+/// 시그니처를 생략한 새 의존은 그 행이 있는 문서의 오버로드로 풀고, 이전 문서의 같은 오버로드에서 영향을 찾는다.
+#[test]
+fn a_dependency_without_a_signature_follows_the_overload_it_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let before = directory.path().join("before.json");
+    let after = directory.path().join("after.json");
+    let function = |signature: &str| json!({"name": "f", "kind": "function", "signature": signature, "language": "sql", "body": "SELECT 1"});
+    let depend = |source: Value, target: Value| {
+        json!({
+            "source": source, "target": target,
+            "catalog": "pg_depend", "dependency_type": "n"
+        })
+    };
+    let text = json!({"schema": "app", "name": "f", "kind": "function", "signature": "text"});
+    let named = |name: &str, kind: &str| json!({"schema": "app", "name": name, "kind": kind});
+    let write = |path: &Path, signatures: &[&str], reader: &str, added: Option<Value>| {
+        with_objects(
+            path,
+            "postgres",
+            vec![
+                object("p", "table", &["id"], vec![]),
+                view(reader, "SELECT 1 AS id"),
+            ],
+        );
+        edit_document(path, |doc| {
+            doc["schemas"][0]["routines"] = json!(signatures
+                .iter()
+                .map(|text| function(text))
+                .collect::<Vec<_>>());
+            let mut rows = vec![depend(named(reader, "view"), text.clone())];
+            rows.extend(added.map(|source| depend(source, named("p", "table"))));
+            doc["dependencies"] = json!(rows);
+        });
+    };
+    write(&before, &["integer", "text"], "v", None);
+    for source in [
+        named("f", "function"),
+        json!({"schema": "app", "name": "f"}),
+        text.clone(),
+    ] {
+        write(&after, &["text"], "w", Some(source.clone()));
+        let report = json_output(&run(&before, &after, &[]));
+        let change = report["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|change| {
+                change["change"] == "catalog-dependencies-changed" && change["id"] == "app.f(text)"
+            })
+            .unwrap_or_else(|| panic!("{source}: {report}"));
+        assert_eq!(change["impactSnapshot"], "before", "{source}");
+        let impacted: Vec<_> = change["impacted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(impacted, ["app.v"], "{source}");
+    }
+}
+
+/// 생략한 시그니처와 빈 시그니처는 같다. 남은 프로시저가 아니라 지운 함수만 삭제로 보고한다.
+#[test]
+fn an_empty_signature_is_the_same_as_an_omitted_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let both = directory.path().join("both.json");
+    let alone = directory.path().join("alone.json");
+    let routine = |kind: &str, signature: Option<&str>| {
+        let mut value = json!({"name": "x", "kind": kind, "language": "sql", "body": kind});
+        if let Some(signature) = signature {
+            value["signature"] = json!(signature);
+        }
+        value
+    };
+    for (first, second) in [(None, Some("")), (Some(""), None)] {
+        for (path, routines) in [
+            (
+                &both,
+                vec![routine("function", first), routine("procedure", first)],
+            ),
+            (&alone, vec![routine("procedure", second)]),
+        ] {
+            document(path, "prod", false);
+            edit_document(path, |doc| {
+                doc["dialect"] = json!("mysql");
+                doc["schemas"][0]["routines"] = json!(routines);
+            });
+        }
+        let report = json_output(&run(&both, &alone, &[]));
+        assert_eq!(changes(&report), ["object-removed app.x before"]);
+        let report = json_output(&run(&alone, &both, &[]));
+        assert_eq!(changes(&report), ["object-added app.x after"]);
+    }
+}

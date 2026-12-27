@@ -359,8 +359,10 @@ pub fn fingerprint(
     // 이어 쓰지 않는다.
     // 3: 이름이 같은 함수와 프로시저를 정점 id대로 구분하고, id를 읽은 스냅샷을 담는다. 2는 문서에서 먼저 나온
     // routine의 몸체를 담아, 다른 함수의 삭제를 같은 승인으로 덮었다.
+    // 4: 소유 객체의 전후 종류·이름·시그니처·언어를 늘 담는다. 3은 종류가 바뀔 때만 적어, 함수의 변경을 승인한
+    // 기준선이 몸체가 같은 동명 프로시저의 변경까지 덮었다.
     let payload = json!({
-        "version": 3,
+        "version": 4,
         "source": source_identity(before, after),
         "change": {
             "id": change.id.as_str(),
