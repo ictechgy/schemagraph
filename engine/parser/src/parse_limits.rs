@@ -14,8 +14,9 @@
 
 use std::borrow::Cow;
 
+use crate::comments::Lexis;
 use sqlparser::ast::{Expr, Statement};
-use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
+use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError, ParserOptions};
 use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, Word};
@@ -55,13 +56,16 @@ pub(crate) fn parse_sql(dialect: &dyn Dialect, sql: &str) -> Result<Vec<Statemen
 /// sqlparser가 읽지 못하는 표기를 줄·글자 위치가 같은 텍스트로 바꾼다.
 ///
 /// MySQL의 `--⇥주석`과 주석·이스케이프는 `mysql_text`가, 표준 `NEXT VALUE FOR`는 `sequences`가 바꾼다. 다른
-/// 방언의 주석 경계는 `comments`가 맞춘다 — sqlparser의 줄 주석은 홀로 선 CR에서 끝나지 않는다.
+/// 방언의 주석 경계는 `comments`가 맞춘다 — sqlparser의 줄 주석은 PostgreSQL에서도 LF에서만 끝난다.
 fn prepare<'a>(dialect: &dyn Dialect, sql: &'a str) -> Cow<'a, str> {
     let text = if dialect.is::<MySqlDialect>() {
         crate::mysql_text::normalize(sql).text
     } else {
         // 닫히지 않은 주석은 고쳐 읽지 않고 sqlparser가 오류로 알리게 둔다.
-        match crate::comments::flatten(sql, !dialect.is::<SQLiteDialect>()) {
+        match crate::comments::flatten(
+            sql,
+            Lexis::of(dialect, crate::constant_sql::TextDialect::Other),
+        ) {
             (_, true) => Cow::Borrowed(sql),
             (text, false) => text,
         }

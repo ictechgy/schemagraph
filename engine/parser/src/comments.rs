@@ -2,14 +2,42 @@
 //!
 //! 문장 분할은 중첩 주석을 알지만 이름 앞의 주석을 건너뛰는 코드와 sqlparser의 줄 주석은 그렇지 않다. 한 곳이라도
 //! 경계를 다르게 읽으면 `ALIAS FOR` 선언이나 문장이 소리 없이 사라진다. 그래서 주석 안의 `/*`·`*/`를 지우고, 줄
-//! 주석을 끝내는 홀로 선 CR을 LF로 바꾼다. 바이트 길이와 글자 수는 그대로다. MySQL은 `mysql_text`가 따로 바꾼다.
+//! 주석이 LF에서만 끝나게 한다. PostgreSQL에서 줄 주석을 끝내는 홀로 선 CR은 LF로, 다른 방언에서 주석의 일부인 CR은
+//! 공백으로 바꾼다. 바이트 길이와 글자 수는 그대로다. MySQL은 `mysql_text`가 따로 바꾼다.
 
 use std::borrow::Cow;
 
+use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
+
+use super::constant_sql::TextDialect;
 use super::{skip_line_comment, QuoteScanner};
 
-/// 주석을 바꾼 텍스트와, 닫히지 않은 블록 주석이 있는가. `nests`는 방언이 블록 주석을 중첩해 읽는가다.
-pub(crate) fn flatten(text: &str, mut nests: bool) -> (Cow<'_, str>, bool) {
+/// 방언이 주석의 끝을 정하는 규칙.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Lexis {
+    /// 블록 주석을 중첩해 읽는가. SQLite와 Oracle은 첫 `*/`에서 끝낸다.
+    pub(crate) nests: bool,
+    /// 홀로 선 CR이 `--` 주석을 끝내는가. PostgreSQL만 그렇다. SQLite는 LF까지 읽는다.
+    pub(crate) cr_ends_line: bool,
+}
+
+impl Lexis {
+    pub(crate) const POSTGRES: Self = Self {
+        nests: true,
+        cr_ends_line: true,
+    };
+
+    /// `GenericDialect`로 읽는 방언은 `text`로만 구분된다.
+    pub(crate) fn of(dialect: &dyn Dialect, text: TextDialect) -> Self {
+        Self {
+            nests: !dialect.is::<SQLiteDialect>() && text != TextDialect::Oracle,
+            cr_ends_line: dialect.is::<PostgreSqlDialect>(),
+        }
+    }
+}
+
+/// 주석을 바꾼 텍스트와, 닫히지 않은 블록 주석이 있는가.
+pub(crate) fn flatten(text: &str, lexis: Lexis) -> (Cow<'_, str>, bool) {
     let lone_cr = text.contains('\r') && text.contains("--");
     if !lone_cr && !text.contains("/*") {
         return (Cow::Borrowed(text), false);
@@ -17,15 +45,32 @@ pub(crate) fn flatten(text: &str, mut nests: bool) -> (Cow<'_, str>, bool) {
     let quotes = QuoteScanner::new(text);
     let bytes = text.as_bytes();
     let mut output: Option<Vec<u8>> = None;
+    let mut nests = lexis.nests;
     let mut unclosed = false;
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i..].starts_with(b"--") {
             let end = skip_line_comment(text, i);
-            if bytes[end - 1] == b'\r' {
-                output.get_or_insert_with(|| bytes.to_vec())[end - 1] = b'\n';
-            }
-            i = end;
+            // LF 바로 앞의 CR은 줄 끝의 일부다.
+            let lone = (i..end).find(|&at| {
+                bytes[at] == b'\r' && bytes.get(at + 1).is_some_and(|&next| next != b'\n')
+            });
+            i = match lone {
+                Some(at) if lexis.cr_ends_line => {
+                    output.get_or_insert_with(|| bytes.to_vec())[at] = b'\n';
+                    at + 1
+                }
+                Some(at) => {
+                    let output = output.get_or_insert_with(|| bytes.to_vec());
+                    for (byte, next) in (at..end).map(|at| (at, bytes.get(at + 1))) {
+                        if bytes[byte] == b'\r' && next != Some(&b'\n') {
+                            output[byte] = b' ';
+                        }
+                    }
+                    end
+                }
+                None => end,
+            };
         } else if bytes[i..].starts_with(b"/*") {
             let Some(flat) = text[i + 2..].find("*/").map(|at| i + 2 + at + 2) else {
                 unclosed = true;
@@ -87,6 +132,24 @@ fn closed_block_comment(text: &str, start: usize) -> Option<usize> {
 mod tests {
     use super::*;
 
+    const LF_ONLY: Lexis = Lexis {
+        nests: false,
+        cr_ends_line: false,
+    };
+
+    #[test]
+    fn 홀로_선_cr은_postgres에서만_줄_주석을_끝낸다() {
+        for (text, expected) in [
+            ("a -- x\r /*\nb -- */\n", "a -- x  /*\nb -- */\n"),
+            ("a -- x\r\r b\r\nc\rd", "a -- x   b\r\nc\rd"),
+            ("a -- x\r b", "a -- x  b"),
+        ] {
+            assert_eq!(flatten(text, LF_ONLY).0, expected, "{text:?}");
+        }
+        let (flat, _) = flatten("a -- x\r -- y\r\n -- z\r", Lexis::POSTGRES);
+        assert_eq!(flat, "a -- x\n -- y\r\n -- z\r");
+    }
+
     #[test]
     fn 주석_경계를_한_모양으로_바꾸고_나머지는_그대로_둔다() {
         for (text, expected, unclosed) in [
@@ -117,7 +180,7 @@ mod tests {
             ("a /* x", "a /* x", true),
             ("a\r\nb", "a\r\nb", false),
         ] {
-            let (flat, open) = flatten(text, true);
+            let (flat, open) = flatten(text, Lexis::POSTGRES);
             assert_eq!((flat.as_ref(), open), (expected, unclosed), "{text:?}");
             assert_eq!(flat.len(), text.len(), "{text:?}");
         }
@@ -125,7 +188,7 @@ mod tests {
 
     #[test]
     fn 중첩하지_않는_방언은_첫_끝_표시에서_주석을_끝낸다() {
-        let (flat, open) = flatten("/* a /* b */ DELETE FROM t; -- c */", false);
+        let (flat, open) = flatten("/* a /* b */ DELETE FROM t; -- c */", LF_ONLY);
         assert_eq!(
             (flat.as_ref(), open),
             ("/* a    b */ DELETE FROM t; -- c */", false)
@@ -135,10 +198,13 @@ mod tests {
     #[test]
     fn 긴_중첩_주석과_닫히지_않는_주석을_선형으로_읽는다() {
         let long = format!("alt /* a /* b */ {} */ ALIAS", "x".repeat(200_000));
-        let flat = flatten(&long, true).0;
+        let flat = flatten(&long, Lexis::POSTGRES).0;
         assert!(flat.ends_with("x */ ALIAS"));
         assert_eq!(flat.matches("*/").count(), 1);
         let open = "BEGIN /* /* */ ".repeat(100_000);
-        assert_eq!(flatten(&open, true).0.matches("/*").count(), 100_000);
+        assert_eq!(
+            flatten(&open, Lexis::POSTGRES).0.matches("/*").count(),
+            100_000
+        );
     }
 }

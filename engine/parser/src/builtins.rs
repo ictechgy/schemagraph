@@ -6,7 +6,9 @@
 use std::collections::HashSet;
 
 use schemagraph_core::{EdgeKind, Graph, VertexId};
-use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName, Value};
+use sqlparser::ast::{
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, Value,
+};
 
 use super::identifiers::{name_part, Folding};
 use super::{body_edge, resolve_routine, scope, split_top_level_commas};
@@ -65,7 +67,7 @@ struct ArgumentType {
 /// `concat`에 인자를 수만 개 적은 몸체도 메모리를 인자 수만큼 쓰지 않는다.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CallArguments {
-    count: usize,
+    pub(crate) count: usize,
     /// 식만 보고 아는 인자 타입. 모르는 인자는 None이다.
     types: Vec<Option<ArgumentType>>,
     /// 마지막 인자가 배열을 펼치지 않고 넘기는 `VARIADIC` 인자인가.
@@ -390,10 +392,14 @@ fn rejects_any(graph: &Graph, id: &VertexId, arguments: &CallArguments) -> bool 
     })
 }
 
-/// 모호한 오버로드 가운데 이 호출의 인자 수를 받을 수 없는 것을 뺀다. 모두 빠지면 시그니처를 믿지 않고 그대로 둔다.
+/// 이름으로 찾은 함수 가운데 이 호출의 인자 수를 받을 수 없는 것을 뺀다.
+///
+/// 모두 빠지면 실제 대상이 문서에 없는 것이다. 어느 것에도 잇지 않게, 하나뿐이어도 후보로만 남긴다.
 pub(crate) fn narrow(graph: &Graph, hit: RoutineHit, arguments: &CallArguments) -> RoutineHit {
-    let RoutineHit::Ambiguous(all) = hit else {
-        return hit;
+    let all = match hit {
+        RoutineHit::Ambiguous(all) => all,
+        RoutineHit::One(id) => vec![id],
+        RoutineHit::None => return RoutineHit::None,
     };
     let mut fitting: Vec<VertexId> = all
         .iter()
@@ -565,6 +571,14 @@ fn sequence_parameters(name: &str) -> &'static [&'static [&'static str]] {
         "setval" => &[REGCLASS, BIGINT, &["boolean"]],
         _ => &[],
     }
+}
+
+/// PostgreSQL의 내장 함수를 가리킬 수 있는 철자인가.
+///
+/// `"substring"`은 같은 소문자 내장 함수지만 `"SUBSTRING"`은 다른 식별자다. 인용 이름을 대소문자 무시로 접어 내장
+/// 함수로 숨기지 않는다.
+pub(crate) fn builtin_spelling(name: &Ident) -> bool {
+    name.quote_style.is_none() || !name.value.bytes().any(|byte| byte.is_ascii_uppercase())
 }
 
 /// 방언에서 내장 함수로 해석할 수 있는 이름인가. PostgreSQL은 공통 목록 밖의 내장 함수도 본다.

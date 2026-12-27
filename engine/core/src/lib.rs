@@ -616,6 +616,9 @@ impl Graph {
                 projected.set_analysis(id.clone(), analysis);
             }
         }
+        if level == Level::Object {
+            self.lift_candidates(&mut ancestors, &mut projected);
+        }
         for ((from, to, kind), origins) in &self.origins {
             let (Some(from), Some(to)) = (ancestors.of(from), ancestors.of(to)) else {
                 continue;
@@ -630,6 +633,50 @@ impl Graph {
             }
         }
         projected
+    }
+
+    /// 투영이 지운 멤버의 후보 진단을 그 객체의 분석에 합친다.
+    ///
+    /// 컬럼 간선은 객체 간선으로 올라가는데 컬럼 DEFAULT의 후보만 사라지면, 투영한 그래프의 `dead`가 쓰이는 함수를
+    /// 의존자 없는 정점으로 낸다. 후보가 없는 진단은 그 멤버에 대한 설명이라 옮기지 않는다.
+    fn lift_candidates(&self, ancestors: &mut Ancestors<'_>, projected: &mut Graph) {
+        for (id, analysis) in &self.analysis {
+            let Some(owner) = ancestors.of(id).filter(|owner| owner != id) else {
+                continue;
+            };
+            let lifted: Vec<Diagnostic> = analysis
+                .diagnostics
+                .iter()
+                .filter_map(|diagnostic| {
+                    let mut diagnostic = diagnostic.clone();
+                    diagnostic.candidates = diagnostic
+                        .candidates
+                        .iter()
+                        .filter_map(|candidate| ancestors.of(candidate))
+                        .filter(|candidate| *candidate != owner)
+                        .collect();
+                    (!diagnostic.candidates.is_empty()).then_some(diagnostic)
+                })
+                .collect();
+            if lifted.is_empty() {
+                continue;
+            }
+            let mut merged =
+                projected
+                    .analysis
+                    .get(&owner)
+                    .cloned()
+                    .unwrap_or_else(|| ObjectAnalysis {
+                        state: analysis.state,
+                        scope: analysis.scope.clone(),
+                        body_hash: None,
+                        diagnostics: Vec::new(),
+                        source: None,
+                    });
+            merged.state = merged.state.max(analysis.state);
+            merged.diagnostics.extend(lifted);
+            projected.set_analysis(owner, merged);
+        }
     }
 
     /// 의존성 간선만으로 계산한 강연결 요소(Tarjan). 크기 1짜리도 돌려주므로

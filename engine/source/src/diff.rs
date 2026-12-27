@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use schemagraph_core::VertexId;
+use schemagraph_core::{VertexId, VertexKind};
 use serde::Serialize;
 
 use crate::document::{
@@ -556,8 +556,8 @@ pub fn diff_documents(old: &CatalogDocument, new: &CatalogDocument) -> DocumentD
     }
 }
 
-/// 해석한 대상으로 비교하는 의존 행의 키. 양 끝의 서명을 그 문서에서 풀린 정점 id로 바꾼 것이다.
-type ResolvedDependency = (CatalogDependency, [Option<String>; 2]);
+/// 해석한 대상으로 비교하는 의존 행의 키. 양 끝의 서명과 종류를 그 문서에서 풀린 정점의 것으로 바꾼 것이다.
+type ResolvedDependency = (CatalogDependency, [Option<(String, VertexKind)>; 2]);
 
 /// 의존 행마다 비교 키와 원래 행을 돌려준다.
 ///
@@ -574,10 +574,13 @@ fn resolved_dependencies<'a>(
             let mut key = row.clone();
             let targets = [&mut key.source, &mut key.target].map(|end| {
                 let id = references.resolve_object(doc, end)?;
+                let kind = graph.vertex(&id)?.kind;
                 end.signature = None;
-                // `@kind`는 같은 이름의 다른 객체가 있을 때만 붙는다. 종류는 행이 따로 적는다.
+                end.kind = None;
+                // `@kind`는 같은 이름의 다른 객체가 있을 때만 붙는다. 종류는 따로 비교한다.
                 let id = id.as_str();
-                Some(id.split_once('@').map_or(id, |(base, _)| base).to_owned())
+                let base = id.split_once('@').map_or(id, |(base, _)| base);
+                Some((base.to_owned(), kind))
             });
             ((key, targets), row)
         })

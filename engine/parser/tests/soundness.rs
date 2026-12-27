@@ -1567,7 +1567,7 @@ fn overload(name: &str, signature: &str) -> Value {
 fn a_builtin_call_is_not_bound_to_an_incompatible_user_function() {
     let run = |call: &str, routine: Value| {
         let body = format!(
-            "CREATE PROCEDURE s.p() LANGUAGE plpgsql SET search_path TO pg_catalog, s AS $$ BEGIN PERFORM {call}; END; $$"
+            "CREATE PROCEDURE s.p() LANGUAGE plpgsql SET search_path TO pg_catalog, s, pg_temp AS $$ BEGIN PERFORM {call}; END; $$"
         );
         Fixture::new("postgres")
             .schema(
@@ -1645,7 +1645,7 @@ fn sequence_builtins_are_told_apart_from_user_functions_by_arity() {
                     procedure(
                         "p",
                         "plpgsql",
-                        &format!("CREATE PROCEDURE s.p() LANGUAGE plpgsql SET search_path TO pg_catalog, s AS $$ BEGIN PERFORM {call}; END; $$"),
+                        &format!("CREATE PROCEDURE s.p() LANGUAGE plpgsql SET search_path TO pg_catalog, s, pg_temp AS $$ BEGIN PERFORM {call}; END; $$"),
                     ),
                 ],
             )
@@ -1699,7 +1699,7 @@ fn sequence_builtins_are_told_apart_from_user_functions_by_arity() {
 fn a_polymorphic_user_function_sharing_a_builtin_name_stays_reachable() {
     let run = |call: &str, name: &str, signature: &str| {
         let body = format!(
-            "CREATE PROCEDURE s.p() LANGUAGE plpgsql SET search_path TO pg_catalog, s AS $$ BEGIN PERFORM {call}; END; $$"
+            "CREATE PROCEDURE s.p() LANGUAGE plpgsql SET search_path TO pg_catalog, s, pg_temp AS $$ BEGIN PERFORM {call}; END; $$"
         );
         let mut orders = table("orders");
         orders["columns"][0]["default"] = json!(call);
@@ -1952,15 +1952,43 @@ fn an_unqualified_type_may_be_shadowed_when_pg_catalog_comes_late() {
             )
             .graph()
     };
-    for call in ["nextval('s.q'::regclass)", "nextval(regclass 's.q')"] {
-        let graph = run("s, pg_catalog", call, "text");
-        assert_eq!(candidates(&graph, "s.p"), ["s.nextval(text)"], "{call}");
-        assert_eq!(state(&graph, "s.p"), AnalysisState::Partial, "{call}");
+    // `pg_temp`를 적지 않으면 서버가 `pg_catalog`보다도 먼저 찾는다. 세션의 임시 도메인이 타입을 가릴 수 있다.
+    for path in [
+        "s, pg_catalog",
+        "s, pg_catalog, pg_temp",
+        "pg_temp, pg_catalog, s",
+        "pg_temp_3, pg_catalog, s, pg_temp",
+        "pg_catalog, s",
+        "pg_catalog, s, pg_temp_3",
+        "s",
+    ] {
+        for call in [
+            "nextval('s.q'::regclass)",
+            "nextval(('s.q'::regclass))",
+            "nextval(regclass 's.q')",
+        ] {
+            let graph = run(path, call, "text");
+            assert_eq!(
+                candidates(&graph, "s.p"),
+                ["s.nextval(text)"],
+                "{path} {call}"
+            );
+            assert_eq!(
+                state(&graph, "s.p"),
+                AnalysisState::Partial,
+                "{path} {call}"
+            );
+        }
     }
     for (path, call) in [
         ("s, pg_catalog", "nextval('s.q'::pg_catalog.regclass)"),
-        ("pg_catalog, s", "nextval('s.q'::regclass)"),
-        ("s", "nextval('s.q'::regclass)"),
+        ("pg_catalog, s", "nextval('s.q'::pg_catalog.regclass)"),
+        ("pg_catalog, s, pg_temp", "nextval('s.q'::regclass)"),
+        ("pg_catalog, pg_temp, s", "nextval('s.q'::regclass)"),
+        // `pg_catalog`를 적지 않으면 적은 스키마보다 먼저 찾는다.
+        ("pg_temp, s", "nextval('s.q'::regclass)"),
+        ("s, pg_temp", "nextval('s.q'::regclass)"),
+        ("pg_catalog", "nextval('s.q'::regclass)"),
     ] {
         let graph = run(path, call, "text");
         assert_eq!(edges(&graph, "s.p"), ["UsesSequence s.q"], "{path} {call}");
@@ -1971,7 +1999,7 @@ fn an_unqualified_type_may_be_shadowed_when_pg_catalog_comes_late() {
         );
     }
     // 가려질 수 있는 `text`로는 내장 `setval`을 제외하지 못한다.
-    for (path, sequence) in [("s, pg_catalog", true), ("s", false)] {
+    for (path, sequence) in [("s, pg_catalog", true), ("s, pg_temp", false)] {
         let graph = run(path, "setval('s.q', '1'::text)", "text, text");
         assert_eq!(
             edges(&graph, "s.p").contains(&"UsesSequence s.q".to_owned()),
@@ -2549,4 +2577,326 @@ fn mysql_string_defaults_are_not_expressions() {
             "{dialect}"
         );
     }
+}
+
+/// 줄 주석이 끝나는 글자는 방언마다 다르다. SQLite는 LF, PostgreSQL은 CR에서도 끝난다.
+#[test]
+fn a_bare_carriage_return_ends_a_line_comment_only_in_postgres() {
+    let run = |dialect: &str, body: &str| {
+        let graph = Fixture::new(dialect)
+            .schema(
+                "main",
+                vec![
+                    table("audit"),
+                    table("actual"),
+                    view(
+                        "v",
+                        &format!("CREATE VIEW v AS SELECT id FROM audit {body}"),
+                    ),
+                ],
+                vec![],
+            )
+            .graph();
+        (edges(&graph, "main.v"), state(&graph, "main.v"))
+    };
+    let both = ["Reads main.actual", "Reads main.audit"];
+    let audit = ["Reads main.audit"];
+    let opened = "-- note\r /*\nUNION ALL SELECT id FROM actual -- */\n";
+    let hidden = "-- note\r UNION ALL SELECT id FROM actual\n";
+    for dialect in ["sqlite", "sqlserver"] {
+        assert_eq!(run(dialect, opened).0, both, "{dialect}");
+        assert_eq!(run(dialect, hidden).0, audit, "{dialect}");
+        assert_eq!(run(dialect, hidden).1, AnalysisState::Complete, "{dialect}");
+    }
+    assert_eq!(run("postgres", hidden).0, both);
+    assert_eq!(run("postgres", opened).0, audit);
+    for (dialect, reads) in [("sqlite", false), ("postgres", true)] {
+        // 트리거와 루틴 몸체도 같은 규칙이다.
+        let statement = "UPDATE audit SET id = 1 -- note\r WHERE id IN (SELECT id FROM actual)\n;";
+        let graph = if dialect == "postgres" {
+            plpgsql(&format!(
+                "CREATE PROCEDURE s.p() LANGUAGE plpgsql -- head\r AS $$ BEGIN {statement} END; $$"
+            ))
+        } else {
+            let mut orders = table("orders");
+            orders["triggers"] = json!([{
+                "name": "p", "timing": "AFTER", "events": ["INSERT"],
+                "body": format!("CREATE TRIGGER p AFTER INSERT ON orders BEGIN {statement} END")
+            }]);
+            Fixture::new("sqlite")
+                .schema("s", vec![orders, table("audit"), table("actual")], vec![])
+                .graph()
+        };
+        let owner = if dialect == "postgres" {
+            "s.p"
+        } else {
+            "s.orders.p"
+        };
+        let found = edges(&graph, owner);
+        assert!(found.contains(&"Writes s.audit".to_owned()), "{found:?}");
+        assert_eq!(
+            found.contains(&"Reads s.actual".to_owned()),
+            reads,
+            "{dialect}"
+        );
+    }
+}
+
+/// PL/pgSQL의 출력 대상 뒤 괄호는 첨자가 아니라 SELECT 목록의 식이다.
+#[test]
+fn a_parenthesized_expression_after_into_is_not_part_of_the_target() {
+    let run = |statement: &str| {
+        let graph = Fixture::new("postgres")
+            .schema(
+                "s",
+                vec![table("actual")],
+                vec![
+                    overload("f", "integer"),
+                    procedure(
+                        "p",
+                        "plpgsql",
+                        &format!("DECLARE v int; r record; BEGIN {statement} END;"),
+                    ),
+                ],
+            )
+            .graph();
+        (edges(&graph, "s.p"), state(&graph, "s.p"))
+    };
+    for (plain, wrapped) in [
+        ("SELECT INTO v s.f(1) + 1;", "SELECT INTO v (s.f(1)) + 1;"),
+        (
+            "SELECT INTO v s.f(1) + 1;",
+            "SELECT INTO STRICT v(s.f(1)) + 1;",
+        ),
+        (
+            "SELECT INTO r.id s.f(1) + 1;",
+            "SELECT INTO r.id (s.f(1)) + 1;",
+        ),
+        (
+            "SELECT INTO v 1 + (SELECT count(*) FROM s.actual);",
+            "SELECT INTO v (SELECT count(*) FROM s.actual) + 1;",
+        ),
+    ] {
+        let expected = run(plain);
+        assert_eq!(expected.0.len(), 1, "{plain}");
+        assert_eq!(run(wrapped), expected, "{wrapped}");
+    }
+    // Oracle의 컬렉션 첨자는 그대로 대상의 일부다.
+    let graph = body(
+        "oracle",
+        "S",
+        &["T"],
+        "P",
+        "BEGIN SELECT ID INTO V(1) FROM T; END;",
+    );
+    assert_eq!(edges(&graph, "S.P"), ["Reads S.T"]);
+}
+
+/// `INTO` 절을 벗겨도 앞의 줄 주석은 제자리에서 끝난다.
+#[test]
+fn stripping_an_into_clause_keeps_the_line_break_that_ends_a_comment() {
+    for newline in ["\n", "\r\n", "\r"] {
+        for statement in [
+            format!("SELECT 53 -- note{newline} INTO v FROM s.actual;"),
+            format!("SELECT 53 -- note{newline}INTO v -- more{newline} FROM s.actual;"),
+            format!("SELECT 53 INTO v -- note{newline} FROM s.actual;"),
+            format!("SELECT 53 INTO -- note{newline} v FROM s.actual;"),
+        ] {
+            let graph = plpgsql(&format!("DECLARE v int; BEGIN {statement} END;"));
+            assert_eq!(edges(&graph, "s.p"), ["Reads s.actual"], "{statement:?}");
+            assert_eq!(
+                state(&graph, "s.p"),
+                AnalysisState::Complete,
+                "{statement:?}"
+            );
+        }
+    }
+    let graph = body(
+        "oracle",
+        "S",
+        &["T"],
+        "P",
+        "BEGIN SELECT 53 -- note\n INTO v FROM T; END;",
+    );
+    assert_eq!(edges(&graph, "S.P"), ["Reads S.T"]);
+}
+
+/// 이름의 글자 바로 뒤에 온 `$`는 인용을 열지 않는다.
+#[test]
+fn a_dollar_inside_a_name_does_not_open_a_quote() {
+    for name in ["from$alt$", "alt$x$", "alt$$", "a$$b$$", "한$x$"] {
+        let graph = plpgsql(&format!(
+            "DECLARE {OLD_WRITE} {name} ALIAS FOR sql_cmd; BEGIN SELECT 'DELETE FROM actual' INTO {name}; EXECUTE sql_cmd; END;"
+        ));
+        assert!(edges(&graph, "s.p").is_empty(), "{name}");
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Partial, "{name}");
+        let graph = plpgsql(&format!(
+            "DECLARE {OLD_WRITE} {name} ALIAS FOR sql_cmd; BEGIN {name} := 'DELETE FROM actual'; EXECUTE sql_cmd; END;"
+        ));
+        assert_eq!(edges(&graph, "s.p"), ["Writes s.actual"], "{name}");
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Complete, "{name}");
+    }
+    // 이름 뒤가 아닌 곳의 `$tag$`는 인용이다.
+    for value in [
+        "v :=$$DELETE FROM actual; $$",
+        "v :=($q$DELETE FROM actual; $q$)",
+        "v := $태그$DELETE FROM actual; $태그$",
+        "v := 'DELETE '||$$FROM actual$$",
+    ] {
+        let graph = plpgsql(&format!(
+            "DECLARE v text; BEGIN {value}; EXECUTE v; UPDATE audit SET id = 1; END;"
+        ));
+        assert_eq!(
+            edges(&graph, "s.p"),
+            ["Writes s.actual", "Writes s.audit"],
+            "{value}"
+        );
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Complete, "{value}");
+    }
+    let graph = plpgsql(
+        "DECLARE v text; BEGIN SELECT $$DELETE; FROM actual$$ INTO v; UPDATE audit SET id = 1; END;",
+    );
+    assert_eq!(edges(&graph, "s.p"), ["Writes s.audit"]);
+    assert_eq!(state(&graph, "s.p"), AnalysisState::Complete);
+}
+
+/// 하나뿐인 함수라도 호출의 인자 수를 받지 못하면 잇지 않는다.
+#[test]
+fn a_default_does_not_bind_the_only_function_when_it_cannot_take_the_call() {
+    let run = |default: &str, signature: Option<&str>, name: &str| {
+        let mut orders = table("i");
+        orders["columns"][0]["default"] = json!(default);
+        let mut routine = function(name, "SELECT 1");
+        if let Some(signature) = signature {
+            routine["signature"] = json!(signature);
+        }
+        let graph = Fixture::new("postgres")
+            .schema("s", vec![orders], vec![routine])
+            .graph();
+        let state = graph
+            .analysis()
+            .get(&VertexId::from_raw("s.i.id"))
+            .map(|analysis| analysis.state);
+        (edges(&graph, "s.i.id"), state)
+    };
+    let gap = (vec![], Some(AnalysisState::Partial));
+    for (default, signature, name) in [
+        ("s.lower('x'::text, 2)", Some("text"), "lower"),
+        ("s.f('x'::text, 2)", Some("text"), "f"),
+        ("f(1, 2, 3)", Some("a integer, OUT b integer"), "f"),
+        ("s.f(1)", Some(""), "f"),
+        // 문서에 없는 `"LOWER"`는 내장 `lower`가 아니다.
+        ("\"LOWER\"('x'::text)", Some("text"), "other"),
+        ("pg_catalog.\"LOWER\"('x'::text)", Some("text"), "other"),
+    ] {
+        assert_eq!(
+            run(default, signature, name),
+            gap,
+            "{default} {signature:?}"
+        );
+    }
+    for (default, signature, name, target) in [
+        ("s.f('x'::text)", Some("text"), "f", "s.f(text)"),
+        // 나머지 매개변수는 기본값이 있을 수 있다.
+        (
+            "s.f('x'::text)",
+            Some("text, integer"),
+            "f",
+            "s.f(text, integer)",
+        ),
+        (
+            "s.f(1, 2, 3)",
+            Some("VARIADIC integer[]"),
+            "f",
+            "s.f(VARIADIC integer[])",
+        ),
+        ("s.f()", Some(""), "f", "s.f"),
+        ("s.f(1)", None, "f", "s.f"),
+        (
+            "\"LOWER\"('x'::text)",
+            Some("text"),
+            "LOWER",
+            "s.LOWER(text)",
+        ),
+    ] {
+        assert_eq!(
+            run(default, signature, name),
+            (vec![format!("DependsOn {target}")], None),
+            "{default} {signature:?}"
+        );
+    }
+    // 접은 철자와 같은 인용 이름은 내장 함수일 수 있다.
+    assert_eq!(
+        run("\"lower\"('x'::text)", Some("text"), "other"),
+        (vec![], None)
+    );
+    assert_eq!(run("\"lower\"('x'::text)", Some("text"), "lower"), gap);
+}
+
+/// MySQL에는 시퀀스가 없으므로 시퀀스 함수처럼 생긴 문자열도 리터럴이다. MariaDB의 잘린 시퀀스 식은 공백이다.
+#[test]
+fn a_sequence_call_in_a_mysql_default_depends_on_the_server() {
+    let run = |dialect: &str, sequences: bool, data_type: &str, default: &str| {
+        let mut orders = table("i");
+        orders["columns"][0]["default"] = json!(default);
+        orders["columns"][0]["data_type"] = json!(data_type);
+        let mut objects = vec![orders];
+        if sequences {
+            objects.push(sequence("q"));
+        }
+        let graph = Fixture::new(dialect).schema("s", objects, vec![]).graph();
+        let state = graph
+            .analysis()
+            .get(&VertexId::from_raw("s.i.id"))
+            .map(|analysis| analysis.state);
+        (edges(&graph, "s.i.id"), state)
+    };
+    for default in [
+        "nextval(manual)",
+        "lastval()",
+        "setval(q,5)",
+        "nextval(manual) + (",
+        "NEXT VALUE FOR q",
+        "nextval",
+    ] {
+        assert_eq!(
+            run("mysql", false, "varchar(80)", default),
+            (vec![], None),
+            "{default}"
+        );
+    }
+    for (dialect, sequences) in [("mariadb", false), ("mariadb", true), ("mysql", true)] {
+        for data_type in ["varchar(80)", "bigint(20)"] {
+            for default in [
+                "nextval(s.q) + (",
+                "setval(s.q,5) + (",
+                "lastval(s.q) + (",
+                "setval (`s`.`q`, 5) + (",
+            ] {
+                assert_eq!(
+                    run(dialect, sequences, data_type, default),
+                    (vec![], Some(AnalysisState::Unsupported)),
+                    "{dialect} {data_type} {default}"
+                );
+            }
+            // 인용한 문자열 안의 이름은 호출이 아니다.
+            assert_eq!(
+                run(dialect, sequences, data_type, "'nextval(s.q)'"),
+                (vec![], None),
+                "{dialect} {data_type}"
+            );
+            if sequences {
+                assert_eq!(
+                    run(dialect, sequences, data_type, "setval(s.q,5)"),
+                    (vec!["UsesSequence s.q".to_owned()], None),
+                    "{dialect} {data_type}"
+                );
+            }
+        }
+    }
+    // 백틱은 서버가 식을 풀어 쓴 표시라, 시퀀스를 수집하지 못한 문서에서도 식으로 읽는다.
+    assert_eq!(
+        run("mysql", false, "varchar(80)", "nextval(`s`.`q`)"),
+        (vec![], Some(AnalysisState::Partial))
+    );
 }

@@ -629,13 +629,8 @@ fn scannable_body<'a>(
     if dialect.is::<MySqlDialect>() {
         (mysql_text::normalize(body).text, false)
     } else {
-        comments::flatten(body, nests_comments(dialect, text_dialect))
+        comments::flatten(body, comments::Lexis::of(dialect, text_dialect))
     }
-}
-
-/// 블록 주석을 중첩해 읽는 방언인가. SQLite와 Oracle은 첫 `*/`에서 끝낸다.
-fn nests_comments(dialect: &dyn Dialect, text_dialect: constant_sql::TextDialect) -> bool {
-    !dialect.is::<SQLiteDialect>() && text_dialect != constant_sql::TextDialect::Oracle
 }
 
 /// 문서 방언이 정하는 몸체 이름의 비교·접기 규칙이다.
@@ -1359,10 +1354,14 @@ fn parse_routine_body(
     body: &str,
     names: NameRules,
 ) -> Result<ParsedTrigger, String> {
+    // 정의문 머리의 주석도 몸체와 같은 규칙으로 끝나야 `AS`를 찾는다.
+    let (body, unclosed) = scannable_body(dialect, body, constant_sql::TextDialect::Other);
+    let body = body.as_ref();
     let inner = quoted_routine_body(dialect, body).unwrap_or(std::borrow::Cow::Borrowed(body));
     let transformed =
         inner.as_ref().len() != body.len() || !std::ptr::eq(inner.as_ref().as_ptr(), body.as_ptr());
     let mut parsed = parse_trigger_body(dialect, &inner, false, false, names)?;
+    parsed.partial |= unclosed;
     if dialect.is::<MsSqlDialect>() && tsql_text_outside_block(&inner) {
         note_text_outside_block(&mut parsed);
     }
@@ -1740,7 +1739,7 @@ pub(crate) struct SearchPath {
     /// 정의문이 순서를 선언했는가. 아니면 항목은 수집한 모든 스키마(소유 스키마가 처음)이고
     /// 순서에 뜻이 없다.
     declared: bool,
-    /// 선언이 `pg_catalog`를 다른 스키마 뒤에 적었는가. 그러면 앞 스키마의 타입이 내장 타입 이름을 가린다.
+    /// `pg_catalog`보다 먼저 찾는 스키마가 있는가. 그러면 그곳의 타입이 내장 타입 이름을 가린다.
     catalog_late: bool,
     /// 선언이 없는데 둘 이상의 스키마가 담아 고르지 않은 관계 이름.
     ambiguous: RefCell<BTreeSet<String>>,
@@ -1963,6 +1962,8 @@ fn routine_search_path(
     if !matches!(dialect, "postgres" | "postgresql") {
         return None;
     }
+    let (body, _) = comments::flatten(body, comments::Lexis::POSTGRES);
+    let body = body.as_ref();
     let (start, end) = as_body_span(body)?;
     if !starts_with_keyword(skip_ws_comments(&body[..start]), "CREATE") {
         return None;
@@ -2037,8 +2038,12 @@ fn as_dollar_body_end(rest: &str) -> Option<usize> {
 /// PostgreSQL처럼 소문자로 접는다. 목록은 쉼표가 끊기는 곳(다음 절)에서 끝난다.
 fn parse_search_path_value(value: &str, collected: &impl Fn(&str) -> bool) -> Option<SearchPath> {
     let mut entries = Vec::new();
-    // `pg_catalog`를 적지 않으면 서버가 맨 앞에서 찾는다.
+    // `pg_catalog`를 적지 않으면 적은 스키마보다 먼저 찾고, `pg_temp`를 적지 않으면 그보다도 먼저 찾는다. 임시
+    // 스키마는 함수를 찾을 때만 빠지고 타입은 찾는다. 세션이 만든 임시 도메인은 문서에 없으므로 앞설 수 있다는
+    // 사실만으로 확정하지 않는다. `pg_temp_3`은 이 세션의 임시 스키마가 아닐 수 있어 `pg_temp`를 적은 것으로 치지
+    // 않는다.
     let mut catalog_late = None;
+    let (mut named_before, mut temp_listed) = (false, false);
     let mut rest = value.trim_start();
     if starts_with_keyword(rest, "FROM") || starts_with_keyword(rest, "DEFAULT") {
         return None;
@@ -2046,8 +2051,10 @@ fn parse_search_path_value(value: &str, collected: &impl Fn(&str) -> bool) -> Op
     loop {
         let (name, after) = search_path_entry(rest)?;
         if name == "pg_catalog" {
-            catalog_late.get_or_insert(!entries.is_empty());
+            catalog_late.get_or_insert(named_before);
         }
+        named_before |= !name.is_empty();
+        temp_listed |= name == "pg_temp";
         let entry = match name.as_str() {
             // 빈 이름(`SET search_path TO ''`)과 수집하지 않는 시스템 스키마는 사용자 객체를
             // 담지 않는다. pg_temp_N도 세션 임시 스키마다.
@@ -2070,7 +2077,7 @@ fn parse_search_path_value(value: &str, collected: &impl Fn(&str) -> bool) -> Op
                     uncertain: RefCell::default(),
                     unresolved: RefCell::default(),
                     declared: true,
-                    catalog_late: catalog_late.unwrap_or(false),
+                    catalog_late: catalog_late.unwrap_or(false) || !temp_listed,
                     ambiguous: RefCell::default(),
                 })
             }
@@ -2655,7 +2662,7 @@ fn parse_procedural_body(
     let quoted = quoted_routine_body(dialect, body);
     let (flat, unclosed_inside) = comments::flatten(
         quoted.as_deref().unwrap_or(body),
-        nests_comments(dialect, text_dialect),
+        comments::Lexis::of(dialect, text_dialect),
     );
     let extracted = quoted.is_some().then_some(flat);
     let starts_in_declare = extracted
@@ -3222,7 +3229,7 @@ fn leading_assignment<'a>(text: &'a str, state: &ExtractionState) -> Option<(&'a
     if state.dialect == constant_sql::TextDialect::MsSql {
         return None;
     }
-    let rest = name_chain_end(text)?;
+    let rest = name_chain_end(text, &['(', '['])?;
     let target = &text[..text.len() - rest.len()];
     let value = rest.strip_prefix(":=").or_else(|| {
         rest.strip_prefix('=').filter(|_| {
@@ -3916,6 +3923,8 @@ struct QuoteScanner<'a> {
     /// 다음 `$`까지의 `$…$` 조각마다 마지막으로 시작한 위치. dollar-quote의 닫는
     /// 태그는 이 꼴로만 나타난다.
     dollar_tags: OnceCell<HashMap<&'a str, usize>>,
+    /// 마지막으로 돌려준 인용의 끝. 바로 뒤의 `$`는 앞에 `$`가 있어도 새 인용을 연다(`$$a$$$$b$$`).
+    last_end: Cell<usize>,
     /// 문자마다 `문자'`가 마지막으로 시작한 위치. q-quote의 닫는 표식이 이 꼴이다.
     q_closers: OnceCell<HashMap<char, usize>>,
 }
@@ -3925,6 +3934,7 @@ impl<'a> QuoteScanner<'a> {
         Self {
             text,
             dollar_tags: OnceCell::new(),
+            last_end: Cell::new(0),
             q_closers: OnceCell::new(),
         }
     }
@@ -3932,16 +3942,20 @@ impl<'a> QuoteScanner<'a> {
     /// i에서 시작하는 인용·주석의 끝 다음 위치. 인용·주석이 아니면 None이다.
     fn end(&self, i: usize) -> Option<usize> {
         let (s, bytes) = (self.text, self.text.as_bytes());
-        match bytes[i] {
+        let end = match bytes[i] {
             b'\'' => Some(skip_string(s, i)),
             b'"' | b'`' | b'[' => Some(skip_quoted_ident(s, i)),
             b'-' if bytes.get(i + 1) == Some(&b'-') => Some(skip_line_comment(s, i)),
             b'/' if bytes.get(i + 1) == Some(&b'*') => Some(skip_block_comment(s, i)),
-            b'$' => self.dollar_quote_end(i),
+            b'$' if i == self.last_end.get() || dollar_opens(s, i) => self.dollar_quote_end(i),
             b'e' | b'E' if quote_prefix_opens(s, i) => Some(skip_escape_string(s, i + 1)),
             b'q' | b'Q' if quote_prefix_opens(s, i) => self.q_quote_end(i),
             _ => None,
+        };
+        if let Some(end) = end {
+            self.last_end.set(end);
         }
+        end
     }
 
     /// i의 `$tag$`가 여는 인용이면 닫는 태그 다음 위치. 위치표가 i 뒤에 같은 태그가
@@ -4077,14 +4091,9 @@ fn skip_quoted_ident(s: &str, i: usize) -> usize {
     b.len()
 }
 
-/// `--` 줄 주석의 끝 위치. LF와 CRLF, 홀로 선 CR이 모두 줄을 끝낸다.
+/// `--` 줄 주석의 끝 위치. 홀로 선 CR이 끝내는 방언의 텍스트는 `comments::flatten`이 LF로 바꿔 둔다.
 fn skip_line_comment(s: &str, i: usize) -> usize {
-    let bytes = s.as_bytes();
-    match s[i..].find(['\n', '\r']).map(|at| i + at) {
-        Some(at) if bytes[at] == b'\r' && bytes.get(at + 1) == Some(&b'\n') => at + 2,
-        Some(at) => at + 1,
-        None => s.len(),
-    }
+    s[i..].find('\n').map_or(s.len(), |at| i + at + 1)
 }
 
 /// `/* */` 블록 주석의 끝 위치 — pg는 중첩을 허용해 깊이로 추적한다.
@@ -4113,12 +4122,18 @@ fn dollar_quote_end(s: &str, i: usize) -> Option<usize> {
     closing_delimiter_end(s, i + tag.len(), tag)
 }
 
+/// i의 `$`가 인용을 열 수 있는 자리인가. 이름의 글자 바로 뒤에 온 `$`는 그 이름의 일부다(`from$alt$`).
+fn dollar_opens(s: &str, i: usize) -> bool {
+    let previous = i.checked_sub(1).map(|before| s.as_bytes()[before]);
+    previous.is_none_or(|byte| byte == b'#' || !continues_name(byte))
+}
+
 /// i에서 시작하는 `$tag$` 여는 태그. 태그 안에는 `$`가 없으므로 다음 `$`까지다.
 fn dollar_tag(s: &str, i: usize) -> Option<&str> {
     let b = s.as_bytes();
     let mut j = i + 1;
-    if j < b.len() && (b[j].is_ascii_alphabetic() || b[j] == b'_') {
-        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+    if j < b.len() && (b[j].is_ascii_alphabetic() || b[j] == b'_' || b[j] >= 0x80) {
+        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] >= 0x80) {
             j += 1;
         }
     }
@@ -4499,7 +4514,7 @@ fn collect_dynamic_bindings(
             return;
         };
         // 출력 대상은 절 머리와 같은 단어일 수 있어 이름부터 소비하고 그 뒤에서 다음 절을 찾는다.
-        let names = match output_targets(expressions) {
+        let names = match output_targets(expressions, state.dialect) {
             (_, Ok(rest)) if into => expressions.len() - rest.len(),
             _ => 0,
         };
@@ -4558,7 +4573,7 @@ fn strip_do<'a>(
         *unextracted += 1;
         return "";
     };
-    let (body, unclosed) = comments::flatten(&body, true);
+    let (body, unclosed) = comments::flatten(&body, comments::Lexis::POSTGRES);
     state.do_depth += 1;
     let (mut nested, nested_unextracted) = extract_procedural_statements(&body, state, false);
     state.do_depth -= 1;
@@ -4772,7 +4787,7 @@ fn record_select_assignments(stmt: &str, head: &str, state: &mut ExtractionState
 
 /// `INTO` 뒤 출력 대상들의 값을 버린다.
 fn invalidate_variable_list(list: &str, state: &mut ExtractionState) {
-    let (targets, rest) = output_targets(list);
+    let (targets, rest) = output_targets(list, state.dialect);
     for target in targets {
         state.invalidate_possible_output(target);
     }
@@ -4792,14 +4807,23 @@ fn invalidate_variable_list(list: &str, state: &mut ExtractionState) {
 /// `INTO` 뒤에서 쉼표로 이어진 대상 이름들과 그 뒤 나머지. 대상 하나를 이름으로 읽지 못하면 거기부터를 Err로 준다.
 ///
 /// 대상은 `returning`처럼 절 머리와 같은 단어일 수 있으므로, 다음 절을 찾기 전에 이름부터 소비한다.
-fn output_targets(list: &str) -> (Vec<&str>, Result<&str, &str>) {
+///
+/// PL/pgSQL의 대상 뒤 괄호는 첨자가 아니라 SELECT 목록의 식이다(`SELECT INTO v (s.f(1)) + 1`).
+fn output_targets(
+    list: &str,
+    dialect: constant_sql::TextDialect,
+) -> (Vec<&str>, Result<&str, &str>) {
+    let subscripts: &[char] = match dialect {
+        constant_sql::TextDialect::Postgres => &[],
+        _ => &['(', '['],
+    };
     let mut targets = Vec::new();
     let mut rest = skip_ws_comments(list);
     loop {
         let after = if rest.starts_with('@') {
             variable_name(rest).map(|name| &rest[name.len()..])
         } else {
-            name_chain_end(rest)
+            name_chain_end(rest, subscripts)
         };
         let Some(after) = after else {
             return (targets, Err(rest));
@@ -4813,12 +4837,13 @@ fn output_targets(list: &str) -> (Vec<&str>, Result<&str, &str>) {
     }
 }
 
-/// 점과 첨자로 이은 이름(`v`·`blk.v`·`v[1]`) 뒤의 나머지. 이름으로 시작하지 않으면 None이다.
-fn name_chain_end(text: &str) -> Option<&str> {
+/// 점과 첨자로 이은 이름(`v`·`blk.v`·`v[1]`) 뒤의 나머지. 이름으로 시작하지 않으면 None이다. `subscripts`는 첨자를
+/// 여는 글자다.
+fn name_chain_end<'a>(text: &'a str, subscripts: &[char]) -> Option<&'a str> {
     let mut rest = text;
     loop {
         rest = skip_ws_comments(identifiers::raw_name(rest)?.1);
-        while rest.starts_with(['(', '[']) {
+        while rest.starts_with(subscripts) {
             let end = if rest.starts_with('(') {
                 find_parameter_list_end(rest)
             } else {
@@ -4980,8 +5005,14 @@ fn strip_select_into(stmt: &str, dialect: constant_sql::TextDialect) -> String {
             } else {
                 list
             };
-            if let (_, Ok(rest)) = output_targets(list) {
-                return format!("{} {rest}", stmt[..into].trim_end())
+            if let (_, Ok(rest)) = output_targets(list, dialect) {
+                // 앞뒤 줄바꿈은 줄 주석을 끝내므로 남긴다.
+                let clause = &stmt[into..stmt.len() - rest.len()];
+                let blank: String = clause
+                    .chars()
+                    .map(|c| if matches!(c, '\r' | '\n') { c } else { ' ' })
+                    .collect();
+                return format!("{}{blank}{rest}", &stmt[..into])
                     .trim_end()
                     .to_owned();
             }
@@ -4992,7 +5023,8 @@ fn strip_select_into(stmt: &str, dialect: constant_sql::TextDialect) -> String {
         return stmt.trim().to_owned();
     };
     match find_top_level(&stmt[cut..], "FROM", true).map(|p| cut + p) {
-        Some(f) => format!("{} {}", stmt[..cut].trim_end(), &stmt[f..]),
+        // 앞의 줄바꿈은 줄 주석을 끝내므로 남긴다.
+        Some(f) => format!("{} {}", &stmt[..cut], &stmt[f..]),
         None => stmt[..cut].trim_end().to_owned(),
     }
 }
@@ -10399,7 +10431,7 @@ mod tests {
     }
 
     /// 이 수정 전의 한 번씩 찾던 인용 경계 — 스캐너가 결과를 바꾸지 않았는지 대조한다.
-    fn reference_quote_end(s: &str, i: usize) -> Option<usize> {
+    fn reference_quote_end(s: &str, i: usize, last: usize) -> Option<usize> {
         let bytes = s.as_bytes();
         let prefix = bytes.get(i + 1) == Some(&b'\'') && (i == 0 || !is_ident_char(bytes[i - 1]));
         match bytes[i] {
@@ -10407,7 +10439,7 @@ mod tests {
             b'"' | b'`' | b'[' => Some(skip_quoted_ident(s, i)),
             b'-' if bytes.get(i + 1) == Some(&b'-') => Some(skip_line_comment(s, i)),
             b'/' if bytes.get(i + 1) == Some(&b'*') => Some(skip_block_comment(s, i)),
-            b'$' => {
+            b'$' if i == last || dollar_opens(s, i) => {
                 let tag = dollar_tag(s, i)?;
                 let after = i + tag.len();
                 s[after..].find(tag).map(|k| after + k + tag.len())
@@ -10454,19 +10486,17 @@ mod tests {
         for text in &texts {
             let forward = QuoteScanner::new(text);
             let backward = QuoteScanner::new(text);
+            let mut last = 0;
             for i in 0..text.len() {
-                assert_eq!(
-                    forward.end(i),
-                    reference_quote_end(text, i),
-                    "{text:?} at {i}"
-                );
+                let expected = reference_quote_end(text, i, last);
+                assert_eq!(forward.end(i), expected, "{text:?} at {i}");
+                last = expected.unwrap_or(last);
             }
+            let mut last = 0;
             for i in (0..text.len()).rev() {
-                assert_eq!(
-                    backward.end(i),
-                    reference_quote_end(text, i),
-                    "{text:?} at {i}"
-                );
+                let expected = reference_quote_end(text, i, last);
+                assert_eq!(backward.end(i), expected, "{text:?} at {i}");
+                last = expected.unwrap_or(last);
             }
             indexed.0 += usize::from(forward.dollar_tags.get().is_some());
             indexed.1 += usize::from(forward.q_closers.get().is_some());

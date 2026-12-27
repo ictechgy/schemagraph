@@ -136,8 +136,9 @@ without a limitation, just as an edge is not drawn when one of its ends has no
 vertex there. For example, functions are object-level vertices, so in
 `graph --level column` a trigger's analysis keeps its diagnostics but lists no
 function candidates, the same way an edge from the trigger to a function is not
-drawn at that level. `dead` reads the unprojected graph and always sees every
-candidate.
+drawn at that level. In `--level object`, diagnostics with candidates on a column
+or trigger move to the analysis of the object that owns it, so `dead` on a saved
+object-level graph still sees every candidate.
 
 These are reachability facts, not permission to delete database objects. A
 missing usage record is different from observed zero activity; neither is an

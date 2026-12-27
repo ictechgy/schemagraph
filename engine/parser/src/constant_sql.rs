@@ -533,7 +533,9 @@ pub(crate) fn parse_string(
         b'q' | b'Q' if dialect == TextDialect::Oracle && bytes.get(start + 1) == Some(&b'\'') => {
             parse_q_quoted(source, start)
         }
-        b'$' if dialect == TextDialect::Postgres => parse_dollar_quoted(source, start),
+        b'$' if dialect == TextDialect::Postgres && super::dollar_opens(source, start) => {
+            parse_dollar_quoted(source, start)
+        }
         _ => None,
     }
 }
@@ -644,14 +646,14 @@ fn parse_dollar_quoted(source: &str, start: usize) -> Option<(String, usize)> {
     } else {
         if !bytes
             .get(tag_end)
-            .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_' || *byte >= 0x80)
         {
             return None;
         }
         tag_end += 1;
         while bytes
             .get(tag_end)
-            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte >= 0x80)
         {
             tag_end += 1;
         }

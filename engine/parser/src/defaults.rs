@@ -1,6 +1,6 @@
 //! 컬럼 DEFAULT 식의 함수·시퀀스 의존성을 실제 카탈로그 정점에 연결한다.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use schemagraph_core::{
@@ -20,11 +20,11 @@ use super::sequences::{
 };
 use super::{
     builtins::{
-        choose, is_builtin_function, is_builtin_name, is_builtin_schema, narrow, regclass_literal,
-        Choice,
+        builtin_spelling, choose, is_builtin_function, is_builtin_name, is_builtin_schema, narrow,
+        regclass_literal, Choice,
     },
-    call_arguments, may_depend, parse_limits, resolve_member, resolve_routine, resolve_sequence,
-    scope, RoutineHit,
+    call_arguments, find_all_keywords, may_depend, parse_limits, resolve_member, resolve_routine,
+    resolve_sequence, scope, skip_ws_comments, RoutineHit,
 };
 
 /// 한 부분 이름을 모든 스키마에서 찾은 결과. 같은 이름의 DEFAULT가 많은 문서에서 컬럼마다 스키마를 다시 훑지 않는다.
@@ -44,6 +44,24 @@ pub(super) fn enrich(
     notes: &mut Vec<String>,
 ) {
     let mut every_schema = EverySchema::default();
+    let mysql = dialect.is::<MySqlDialect>();
+    let no_arguments: BTreeSet<VertexId> = document
+        .schemas
+        .iter()
+        .flat_map(|schema| {
+            schema
+                .routines
+                .iter()
+                .filter(|routine| {
+                    routine
+                        .signature
+                        .as_deref()
+                        .is_some_and(|signature| signature.trim().is_empty())
+                })
+                .map(|routine| VertexId::object(&schema.name, &routine.name))
+        })
+        .collect();
+    let sequences = mysql && has_sequences(document);
     for schema in &document.schemas {
         for object in &schema.objects {
             for column in &object.columns {
@@ -62,6 +80,14 @@ pub(super) fn enrich(
                     continue;
                 };
                 let parsed = parse_limits::parse_expression(dialect, default);
+                // 시퀀스가 없으면 문자열 컬럼의 기본값은 리터럴이거나 내장 함수의 식이다.
+                if mysql
+                    && parsed.is_ok()
+                    && is_textual(&column.data_type)
+                    && !(sequences || default.contains('`'))
+                {
+                    continue;
+                }
                 let mut reader = DefaultReader {
                     graph,
                     catalog,
@@ -70,7 +96,8 @@ pub(super) fn enrich(
                     owner,
                     ci,
                     notes,
-                    mysql: dialect.is::<MySqlDialect>(),
+                    mysql,
+                    no_arguments: &no_arguments,
                     every_schema: &mut every_schema,
                     linked_literals: Vec::new(),
                     gaps: Vec::new(),
@@ -81,7 +108,7 @@ pub(super) fn enrich(
                         "column {} DEFAULT parse failed; dependencies unavailable",
                         reader.owner
                     );
-                    if dialect.is::<MySqlDialect>() && mysql_literal(&column.data_type, default) {
+                    if mysql && mysql_literal(&column.data_type, default, sequences) {
                         reader.notes.push(message);
                     } else {
                         reader.gap(message, Vec::new());
@@ -99,18 +126,26 @@ pub(super) fn enrich(
     }
 }
 
-/// 식으로 읽지 못한 MySQL·MariaDB DEFAULT가 객체를 가리킬 수 없는 리터럴인가.
+/// 시퀀스가 있을 수 있는 서버의 문서인가. 시퀀스는 MariaDB에만 있다.
 ///
-/// `information_schema.columns.column_default`는 문자열 기본값을 따옴표 없이 돌려준다(MariaDB 10.2.7부터는 따옴표를
-/// 붙인다). `pending review (manual)`의 괄호는 호출이 아니다. 두 서버 모두 DEFAULT 식에서 저장 함수를 부르지 못하므로
-/// 의존할 수 있는 객체는 MariaDB의 시퀀스뿐이다.
-fn mysql_literal(data_type: &str, default: &str) -> bool {
+/// 네이티브 리더와 Go 프로브는 MariaDB도 방언을 `mysql`로 싣는다. 그 문서는 수집한 시퀀스로 알아본다.
+fn has_sequences(document: &CatalogDocument) -> bool {
+    document.dialect == "mariadb"
+        || document
+            .schemas
+            .iter()
+            .flat_map(|schema| &schema.objects)
+            .any(|object| object.kind == "sequence")
+}
+
+/// MySQL·MariaDB의 문자열 타입인가. 기본값이 따옴표 없는 원문일 수 있는 타입이다.
+fn is_textual(data_type: &str) -> bool {
     let base = data_type
         .split(['(', ' '])
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let textual = matches!(
+    matches!(
         base.as_str(),
         "char"
             | "varchar"
@@ -124,9 +159,32 @@ fn mysql_literal(data_type: &str, default: &str) -> bool {
             | "set"
             | "binary"
             | "varbinary"
-    );
-    !mentions_sequence(default) && (textual || !may_depend(default))
+    )
 }
+
+/// 식으로 읽지 못한 MySQL·MariaDB DEFAULT가 객체를 가리킬 수 없는 리터럴인가.
+///
+/// `information_schema.columns.column_default`는 문자열 기본값을 따옴표 없이 돌려준다(MariaDB 10.2.7부터는 따옴표를
+/// 붙인다). `pending review (manual)`의 괄호는 호출이 아니다. 두 서버 모두 DEFAULT 식에서 저장 함수를 부르지 못하므로
+/// 의존할 수 있는 객체는 MariaDB의 시퀀스뿐이다. MariaDB는 식 안의 이름을 백틱으로 돌려준다.
+fn mysql_literal(data_type: &str, default: &str, sequences: bool) -> bool {
+    if (sequences || default.contains('`')) && calls_sequence(default) {
+        return false;
+    }
+    is_textual(data_type) || !may_depend(default)
+}
+
+/// 인용 밖에 MariaDB 시퀀스 함수의 호출이나 `NEXT VALUE FOR`가 있는가.
+fn calls_sequence(text: &str) -> bool {
+    SEQUENCE_FUNCTIONS.iter().any(|name| {
+        find_all_keywords(text, name)
+            .into_iter()
+            .any(|at| skip_ws_comments(&text[at + name.len()..]).starts_with('('))
+    }) || mentions_sequence(text)
+}
+
+/// MariaDB의 시퀀스 함수. 첫 인자가 시퀀스 이름이다.
+const SEQUENCE_FUNCTIONS: [&str; 3] = ["nextval", "lastval", "setval"];
 
 /// DEFAULT 식 하나를 읽는 동안의 상태.
 struct DefaultReader<'a, 'doc> {
@@ -138,6 +196,8 @@ struct DefaultReader<'a, 'doc> {
     ci: bool,
     notes: &'a mut Vec<String>,
     mysql: bool,
+    /// 문서가 인자 없음을 적은 함수. 정점 id로는 시그니처를 싣지 않은 함수와 구분되지 않는다.
+    no_arguments: &'a BTreeSet<VertexId>,
     every_schema: &'a mut EverySchema,
     /// 시퀀스 함수의 인자로 이미 이은 이름 리터럴. 그 안의 `::regclass`를 다시 이으면 근거가 겹친다.
     linked_literals: Vec<String>,
@@ -191,7 +251,7 @@ impl DefaultReader<'_, '_> {
         let [ObjectNamePart::Identifier(name)] = function.name.0.as_slice() else {
             return;
         };
-        if !["nextval", "lastval", "setval"]
+        if !SEQUENCE_FUNCTIONS
             .iter()
             .any(|sequence| name.value.eq_ignore_ascii_case(sequence))
         {
@@ -369,13 +429,20 @@ impl DefaultReader<'_, '_> {
         let hit = self.functions(written_schema.as_deref(), &name);
         // 인자 수가 맞지 않는 오버로드는 부를 수 없다. 모두 후보로 남기면 하나뿐인 대상도 모호해진다.
         let mut hit = if self.postgres() {
-            narrow(self.graph, hit, &arguments)
+            match narrow(self.graph, hit, &arguments) {
+                RoutineHit::One(id) if arguments.count > 0 && self.no_arguments.contains(&id) => {
+                    RoutineHit::Ambiguous(vec![id])
+                }
+                hit => hit,
+            }
         } else {
             hit
         };
         let owner = &self.owner;
         let one_part = parts.len() == 1;
-        if folding == Folding::AsciiLower && one_part && is_builtin_name(folding, &name) {
+        // `"LOWER"`는 `lower`가 아닌 다른 이름이라 내장 함수일 수 없다.
+        let builtin = is_builtin_name(folding, &name) && builtin_spelling(parts[parts.len() - 1]);
+        if self.postgres() && one_part && builtin {
             match choose(self.graph, &name, &arguments, [hit]) {
                 Choice::Builtin => return,
                 Choice::User(user) => hit = user,
@@ -398,6 +465,14 @@ impl DefaultReader<'_, '_> {
             {
                 self.link(target, EdgeKind::DependsOn, "depends on");
             }
+            // 하나뿐인 함수인데 그 인자 수를 받지 못한다. 실제로 부르는 함수가 문서에 없다.
+            RoutineHit::Ambiguous(candidates) if candidates.len() == 1 => {
+                let message = format!(
+                    "column {owner} DEFAULT: the only collected function {name} does not take {} argument(s); dependency unresolved",
+                    arguments.count
+                );
+                self.gap(message, candidates);
+            }
             RoutineHit::Ambiguous(candidates) => {
                 let written =
                     written_schema.map_or(name.clone(), |schema| format!("{schema}.{name}"));
@@ -416,7 +491,7 @@ impl DefaultReader<'_, '_> {
             // 시스템 스키마로 한정한 내장 함수는 사용자 객체가 아니다.
             RoutineHit::None
                 if self.postgres()
-                    && is_builtin_name(folding, &name)
+                    && builtin
                     && matches!(choose(self.graph, &name, &arguments, []), Choice::Builtin)
                     && written_schema
                         .as_deref()

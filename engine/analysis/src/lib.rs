@@ -369,12 +369,25 @@ impl<'g> PossibleCalls<'g> {
     }
 
     /// 실측 limitation — 모호한 호출의 후보가 있을 때만 그 수를 싣는다.
-    fn limitation(&self) -> Option<String> {
-        (!self.callers.is_empty()).then(|| {
+    ///
+    /// 모호한 시퀀스나 관계도 후보로 남지만 호출이 아니므로 세지 않는다.
+    fn limitation(&self, graph: &Graph) -> Option<String> {
+        let routines = self
+            .callers
+            .keys()
+            .filter_map(|id| graph.vertex(id))
+            .filter(|vertex| {
+                matches!(
+                    vertex.kind,
+                    VertexKind::Function | VertexKind::Procedure | VertexKind::Package
+                )
+            })
+            .count();
+        (routines > 0).then(|| {
             format!(
                 "routines named by ambiguous overloaded calls: {}; each is kept while \
                  a live caller may reach it",
-                self.callers.len()
+                routines
             )
         })
     }
@@ -465,7 +478,7 @@ pub fn dead_with_policy(
     let mut reasons = DeadPropagation::seed(graph, &protected).run(graph);
     let possible = PossibleCalls::new(graph);
     possible.rescue(graph, &mut reasons);
-    let possible_note = possible.limitation();
+    let possible_note = possible.limitation(graph);
     let mut candidates: Vec<DeadCandidate> = reasons
         .iter()
         .filter_map(|(id, reason)| {

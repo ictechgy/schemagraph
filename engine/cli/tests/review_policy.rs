@@ -1296,3 +1296,56 @@ fn a_mysql_string_default_with_parentheses_is_complete() {
         }
     }
 }
+
+/// 이름이 같은 테이블이 뷰로 바뀌면 의존 행이 종류를 적었든 생략했든 대상이 바뀐 것이다.
+#[test]
+fn a_dependency_follows_the_kind_of_the_object_it_resolves_to() {
+    let directory = tempfile::tempdir().unwrap();
+    let before = directory.path().join("before.json");
+    let after = directory.path().join("after.json");
+    let write = |path: &Path, kind: &str, target: Option<&str>| {
+        with_objects(
+            path,
+            "postgres",
+            vec![
+                view("v", "SELECT 1 AS id"),
+                object("t", kind, &["id"], vec![]),
+            ],
+        );
+        edit_document(path, |doc| {
+            let mut end = json!({"schema": "app", "name": "t"});
+            if let Some(kind) = target {
+                end["kind"] = json!(kind);
+            }
+            doc["dependencies"] = json!([{
+                "source": {"schema": "app", "name": "v", "kind": "view"},
+                "target": end, "catalog": "pg_depend", "dependency_type": "n"
+            }]);
+        });
+    };
+    for (old, new) in [
+        (None, None),
+        (Some("table"), Some("view")),
+        (None, Some("view")),
+        (Some("table"), None),
+    ] {
+        write(&before, "table", old);
+        write(&after, "view", new);
+        let found = changes(&json_output(&run(&before, &after, &[])));
+        assert_eq!(
+            found,
+            [
+                "catalog-dependencies-changed app.v before",
+                "object-kind-changed app.t before"
+            ],
+            "{old:?} -> {new:?}"
+        );
+    }
+    // 대상이 그대로면 종류를 적기만 한 것은 변경이 아니다.
+    for (old, new) in [(None, Some("table")), (Some("table"), None)] {
+        write(&before, "table", old);
+        write(&after, "table", new);
+        let found = changes(&json_output(&run(&before, &after, &[])));
+        assert!(found.is_empty(), "{old:?} -> {new:?}: {found:?}");
+    }
+}
