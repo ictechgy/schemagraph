@@ -47,9 +47,13 @@ fingerprints. A fingerprint also covers the raw definition text before and after
 the change, so editing a definition again asks for a new review even when its
 parsed structure is the same. It names the owning object by schema, name and kind
 before and after the change, plus the signature and language of a routine, so an
-approval for a function never covers a procedure with the same name and body. The
-current fingerprint version is 4 (SARIF key `schemagraph/v4`). Regenerate baselines
-and waivers made with versions 1, 2 or 3; they no longer match. Baseline generation
+approval for a function never covers a procedure with the same name and body. A
+catalog dependency change also names the object its target resolves to (kind,
+schema, name, signature and column), so a row that omits the target signature or
+kind needs a new approval when it points to another overload or object. An empty or
+blank signature is the same as an omitted one. The current fingerprint version is 5
+(SARIF key `schemagraph/v5`). Regenerate baselines and waivers made with versions 1
+to 4; they no longer match. Baseline generation
 rejects incomplete, incomparable, or truncated reviews. Existing findings remain visible and carry `baselineState: existing`.
 
 For a temporary exception, copy the finding's full SHA-256 fingerprint into the
