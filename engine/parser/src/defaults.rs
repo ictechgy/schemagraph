@@ -8,11 +8,16 @@ use schemagraph_core::{
     VertexId, VertexKind,
 };
 use schemagraph_source::document::CatalogDocument;
-use sqlparser::ast::{visit_expressions, Expr, Function};
+use sqlparser::ast::{
+    visit_expressions, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+    ObjectNamePart,
+};
 use sqlparser::dialect::{Dialect, MySqlDialect};
 
 use super::identifiers::{split_name, Folding};
-use super::sequences::{is_rewritten, literal_argument, sequence_use, SequenceUse};
+use super::sequences::{
+    is_rewritten, literal_argument, mentions_sequence, sequence_use, SequenceUse,
+};
 use super::{
     builtins::{
         choose, is_builtin_function, is_builtin_name, is_builtin_schema, narrow, regclass_literal,
@@ -65,6 +70,7 @@ pub(super) fn enrich(
                     owner,
                     ci,
                     notes,
+                    mysql: dialect.is::<MySqlDialect>(),
                     every_schema: &mut every_schema,
                     linked_literals: Vec::new(),
                     gaps: Vec::new(),
@@ -75,9 +81,7 @@ pub(super) fn enrich(
                         "column {} DEFAULT parse failed; dependencies unavailable",
                         reader.owner
                     );
-                    // MySQL 카탈로그는 문자열 기본값을 따옴표 없이 돌려줘 식이 아닌 텍스트가 흔하다. 객체를 가리킬 수
-                    // 없는 그런 값까지 불완전하다고 하면 평범한 테이블의 검토가 모두 막힌다.
-                    if dialect.is::<MySqlDialect>() && !may_depend(default) {
+                    if dialect.is::<MySqlDialect>() && mysql_literal(&column.data_type, default) {
                         reader.notes.push(message);
                     } else {
                         reader.gap(message, Vec::new());
@@ -95,6 +99,35 @@ pub(super) fn enrich(
     }
 }
 
+/// 식으로 읽지 못한 MySQL·MariaDB DEFAULT가 객체를 가리킬 수 없는 리터럴인가.
+///
+/// `information_schema.columns.column_default`는 문자열 기본값을 따옴표 없이 돌려준다(MariaDB 10.2.7부터는 따옴표를
+/// 붙인다). `pending review (manual)`의 괄호는 호출이 아니다. 두 서버 모두 DEFAULT 식에서 저장 함수를 부르지 못하므로
+/// 의존할 수 있는 객체는 MariaDB의 시퀀스뿐이다.
+fn mysql_literal(data_type: &str, default: &str) -> bool {
+    let base = data_type
+        .split(['(', ' '])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let textual = matches!(
+        base.as_str(),
+        "char"
+            | "varchar"
+            | "nchar"
+            | "nvarchar"
+            | "tinytext"
+            | "text"
+            | "mediumtext"
+            | "longtext"
+            | "enum"
+            | "set"
+            | "binary"
+            | "varbinary"
+    );
+    !mentions_sequence(default) && (textual || !may_depend(default))
+}
+
 /// DEFAULT 식 하나를 읽는 동안의 상태.
 struct DefaultReader<'a, 'doc> {
     graph: &'a mut Graph,
@@ -104,6 +137,7 @@ struct DefaultReader<'a, 'doc> {
     owner: VertexId,
     ci: bool,
     notes: &'a mut Vec<String>,
+    mysql: bool,
     every_schema: &'a mut EverySchema,
     /// 시퀀스 함수의 인자로 이미 이은 이름 리터럴. 그 안의 `::regclass`를 다시 이으면 근거가 겹친다.
     linked_literals: Vec<String>,
@@ -142,8 +176,45 @@ impl DefaultReader<'_, '_> {
             }
         }
         if let Expr::Function(function) = expression {
-            self.call(function);
+            // MySQL·MariaDB의 DEFAULT는 저장 함수를 부르지 못한다. 따옴표 없는 문자열 `pending(manual)`을 호출로
+            // 읽으면 이름만 같은 함수에 잇게 된다.
+            if self.mysql {
+                self.mariadb_sequence(function);
+            } else {
+                self.call(function);
+            }
         }
+    }
+
+    /// MariaDB `nextval(s.q)`·`setval(q, 1)`의 시퀀스를 잇는다. 이름은 문자열이 아니라 식별자다.
+    fn mariadb_sequence(&mut self, function: &Function) {
+        let [ObjectNamePart::Identifier(name)] = function.name.0.as_slice() else {
+            return;
+        };
+        if !["nextval", "lastval", "setval"]
+            .iter()
+            .any(|sequence| name.value.eq_ignore_ascii_case(sequence))
+        {
+            return;
+        }
+        let FunctionArguments::List(list) = &function.args else {
+            return;
+        };
+        let written = match list.args.first() {
+            Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(name)))) => {
+                Some((None, name.value.clone()))
+            }
+            Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::CompoundIdentifier(parts)))) => {
+                match parts.as_slice() {
+                    [schema, name] => Some((Some(schema.value.clone()), name.value.clone())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        self.sequence(written.map_or(SequenceUse::Dynamic, |(schema, name)| {
+            SequenceUse::Named(schema, name)
+        }));
     }
 
     fn sequence(&mut self, sequence: SequenceUse) {
@@ -192,9 +263,9 @@ impl DefaultReader<'_, '_> {
     /// 이름이 가리키는 시퀀스를 잇거나 모호한 후보를 남긴다. 어느 시퀀스도 찾지 못하면 거짓이다.
     fn link_sequence(&mut self, schema: Option<&str>, name: &str) -> bool {
         let lookup = self.catalog.lookup(self.ci);
-        let own = resolve_sequence(self.graph, schema.unwrap_or(self.schema), name, lookup);
         if schema.is_some() || !self.postgres() {
-            return match own {
+            let schema = schema.unwrap_or(self.schema);
+            return match resolve_sequence(self.graph, schema, name, lookup) {
                 Some(target) => {
                     self.link(target, EdgeKind::UsesSequence, "uses sequence");
                     true
@@ -202,29 +273,20 @@ impl DefaultReader<'_, '_> {
                 None => false,
             };
         }
-        // PostgreSQL은 수집한 세션의 경로에서 보이는 이름만 한정하지 않고 돌려준다. 그 경로는 문서에 없다.
-        let mut candidates = match own {
-            // 기본 경로의 `public`에도 있으면 어느 쪽이 보이는 이름인지 모른다.
-            Some(own) => {
-                let public = (self.schema != "public")
-                    .then(|| resolve_sequence(self.graph, "public", name, lookup))
-                    .flatten();
-                std::iter::once(own).chain(public).collect()
-            }
-            None => {
-                let (graph, catalog) = (&*self.graph, self.catalog);
-                self.every_schema
-                    .sequences
-                    .entry(name.to_owned())
-                    .or_insert_with(|| {
-                        catalog
-                            .schema_names()
-                            .filter_map(|schema| resolve_sequence(graph, schema, name, lookup))
-                            .collect()
-                    })
-                    .clone()
-            }
-        };
+        // PostgreSQL은 수집한 세션의 경로에서 보이는 이름만 한정하지 않고 돌려준다. 그 경로는 문서에 없어 소유
+        // 스키마의 이름이라고 볼 수 없다.
+        let (graph, catalog) = (&*self.graph, self.catalog);
+        let mut candidates = self
+            .every_schema
+            .sequences
+            .entry(name.to_owned())
+            .or_insert_with(|| {
+                catalog
+                    .schema_names()
+                    .filter_map(|schema| resolve_sequence(graph, schema, name, lookup))
+                    .collect()
+            })
+            .clone();
         match candidates.len() {
             0 => return false,
             1 => self.link(
@@ -233,8 +295,13 @@ impl DefaultReader<'_, '_> {
                 "uses sequence",
             ),
             count => {
+                // 어느 것이든 지우면 이 컬럼이 깨질 수 있다. 모두 이어 영향 분석에서 빠지지 않게 하고, 확정하지
+                // 못했다는 사실은 분석에 남긴다.
+                for target in &candidates {
+                    self.link(target.clone(), EdgeKind::UsesSequence, "may use sequence");
+                }
                 let message = format!(
-                    "column {} DEFAULT: sequence {name} is held by {count} schemas; dependency unresolved",
+                    "column {} DEFAULT: sequence {name} is held by {count} schemas; every candidate is linked",
                     self.owner
                 );
                 self.gap(message, candidates);
@@ -340,12 +407,17 @@ impl DefaultReader<'_, '_> {
                 );
                 self.gap(message, candidates);
             }
+            // PostgreSQL의 내장 호출은 위에서 끝났다. 여기까지 온 `nvl(1, 2)`는 문서에 없는 사용자 함수다.
             RoutineHit::None
-                if one_part && parts[0].quote_style.is_none() && is_builtin_function(&name) => {}
+                if !self.postgres()
+                    && one_part
+                    && parts[0].quote_style.is_none()
+                    && is_builtin_function(&name) => {}
             // 시스템 스키마로 한정한 내장 함수는 사용자 객체가 아니다.
             RoutineHit::None
                 if self.postgres()
                     && is_builtin_name(folding, &name)
+                    && matches!(choose(self.graph, &name, &arguments, []), Choice::Builtin)
                     && written_schema
                         .as_deref()
                         .is_some_and(|schema| is_builtin_schema(folding, false, schema)) => {}
@@ -367,12 +439,15 @@ impl DefaultReader<'_, '_> {
 
     /// 확정하지 못한 참조 하나를 한계와 컬럼의 분석에 함께 남긴다.
     fn gap(&mut self, message: String, candidates: Vec<VertexId>) {
-        if self.gaps.iter().any(|known| known.message == message) {
+        // 문구에는 후보 수만 있으므로, 같은 이름의 다른 호출은 후보까지 비교해야 구분된다.
+        let gap = Diagnostic::new("SG_DEFAULT_PARTIAL", message, None).with_candidates(candidates);
+        if self.gaps.contains(&gap) {
             return;
         }
-        self.notes.push(message.clone());
-        self.gaps
-            .push(Diagnostic::new("SG_DEFAULT_PARTIAL", message, None).with_candidates(candidates));
+        if !self.gaps.iter().any(|known| known.message == gap.message) {
+            self.notes.push(gap.message.clone());
+        }
+        self.gaps.push(gap);
     }
 
     fn link(&mut self, target: VertexId, kind: EdgeKind, verb: &str) {

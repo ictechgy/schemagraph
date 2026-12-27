@@ -511,8 +511,15 @@ pub fn diff_documents(old: &CatalogDocument, new: &CatalogDocument) -> DocumentD
 
     let old_dependencies: std::collections::BTreeSet<_> = old.dependencies.iter().collect();
     let new_dependencies: std::collections::BTreeSet<_> = new.dependencies.iter().collect();
-    // 서명을 생략한 행과 인자 없음을 적은 행이 같은 정점으로 풀리면 표기만 다른 같은 의존이다.
-    let dependencies = if old_dependencies == new_dependencies {
+    // 서명을 생략한 행과 인자 없음을 적은 행이 같은 정점으로 풀리면 표기만 다른 같은 의존이다. 거꾸로 적힌 행이
+    // 같아도 `f(integer)`가 `f(text)`로 바뀌었으면 대상이 다르다. 객체 구성까지 그대로일 때만 풀어 보지 않는다.
+    let same_members = objects.added.is_empty()
+        && objects.removed.is_empty()
+        && objects.changed.is_empty()
+        && routines.added.is_empty()
+        && routines.removed.is_empty()
+        && routines.changed.is_empty();
+    let dependencies = if old_dependencies == new_dependencies && same_members {
         DependencyDelta {
             added: Vec::new(),
             removed: Vec::new(),

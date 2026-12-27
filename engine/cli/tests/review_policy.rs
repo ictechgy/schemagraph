@@ -1250,14 +1250,49 @@ fn a_dependency_row_is_compared_by_the_target_it_resolves_to() {
             );
         }
     }
-    // 생략한 이름이 다른 오버로드로 풀리게 되면 대상이 바뀐 것이다.
-    write(&before, &[Some("integer")], None);
-    write(&after, &[Some("text")], Some("text"));
-    let report = json_output(&run(&before, &after, &[]));
-    assert!(
-        changes(&report)
-            .iter()
-            .any(|change| change.starts_with("catalog-dependencies-changed")),
-        "{report}"
-    );
+    // 생략한 이름이 다른 오버로드로 풀리게 되면 행의 글자가 같아도 대상이 바뀐 것이다.
+    for target in [None, Some("text")] {
+        write(&before, &[Some("integer")], None);
+        write(&after, &[Some("text")], target);
+        let report = json_output(&run(&before, &after, &[]));
+        assert!(
+            changes(&report)
+                .iter()
+                .any(|change| change.starts_with("catalog-dependencies-changed")),
+            "{target:?}: {report}"
+        );
+        assert_eq!(changes(&report).len(), 3, "{target:?}: {report}");
+    }
+}
+
+/// 괄호가 든 MySQL 문자열 기본값은 분석 공백이 아니다.
+#[test]
+fn a_mysql_string_default_with_parentheses_is_complete() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("catalog.json");
+    for dialect in ["mysql", "mariadb"] {
+        for (data_type, default, code) in [
+            ("varchar(80)", "pending review (manual)", 0),
+            ("varchar(80)", "'pending review (manual)'", 0),
+            ("varchar(36)", "uuid()", 0),
+            ("bigint(20)", "nextval(`app`.`q`)", 0),
+            ("bigint(20)", "nextval(`app`.`gone`)", 2),
+        ] {
+            with_objects(
+                &path,
+                dialect,
+                vec![
+                    object("i", "table", &["id"], vec![]),
+                    object("q", "sequence", &[], vec![]),
+                ],
+            );
+            edit_document(&path, |doc| {
+                let column = &mut doc["schemas"][0]["objects"][0]["columns"][0];
+                column["data_type"] = json!(data_type);
+                column["default"] = json!(default);
+            });
+            let output = run(&path, &path, &["--require-complete"]);
+            assert_eq!(output.status.code(), Some(code), "{dialect} {default}");
+        }
+    }
 }

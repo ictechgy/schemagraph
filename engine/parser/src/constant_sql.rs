@@ -342,15 +342,7 @@ impl<'a> Parser<'a> {
                 self.position += 1;
             }
             if self.source[self.position..].starts_with("--") {
-                self.position += 2;
-                while self
-                    .source
-                    .as_bytes()
-                    .get(self.position)
-                    .is_some_and(|byte| *byte != b'\n')
-                {
-                    self.position += 1;
-                }
+                self.position = super::skip_line_comment(self.source, self.position);
             } else if self.source[self.position..].starts_with("/*") {
                 self.position = block_comment_end(self.source, self.position, self.dialect);
             }
@@ -482,11 +474,7 @@ fn has_non_unicode_literal(source: &str) -> bool {
 
 fn skip_comment(source: &str, position: usize, dialect: TextDialect) -> Option<usize> {
     if source[position..].starts_with("--") {
-        return Some(
-            source[position + 2..]
-                .find('\n')
-                .map_or(source.len(), |end| position + 2 + end + 1),
-        );
+        return Some(super::skip_line_comment(source, position));
     }
     if source[position..].starts_with("/*") {
         return Some(block_comment_end(source, position, dialect));

@@ -25,6 +25,7 @@ use sqlparser::dialect::{
 mod body_relations;
 mod builtins;
 mod cache;
+mod comments;
 mod constant_sql;
 mod cte_target;
 mod ddl;
@@ -618,13 +619,23 @@ fn mysql_limitations(dialect: &dyn Dialect, body: &str) -> Vec<String> {
     }
 }
 
-/// 추출기의 공통 스캐너가 읽을 몸체. MySQL은 주석과 이스케이프를 먼저 정규화한다.
-fn scannable_body<'a>(dialect: &dyn Dialect, body: &'a str) -> std::borrow::Cow<'a, str> {
+/// 추출기의 공통 스캐너가 읽을 몸체. MySQL은 주석과 이스케이프를, 다른 방언은 주석 경계를 먼저 정규화한다.
+/// 뒤의 값은 닫히지 않은 블록 주석이 있어 경계를 믿을 수 없는가다.
+fn scannable_body<'a>(
+    dialect: &dyn Dialect,
+    body: &'a str,
+    text_dialect: constant_sql::TextDialect,
+) -> (std::borrow::Cow<'a, str>, bool) {
     if dialect.is::<MySqlDialect>() {
-        mysql_text::normalize(body).text
+        (mysql_text::normalize(body).text, false)
     } else {
-        std::borrow::Cow::Borrowed(body)
+        comments::flatten(body, nests_comments(dialect, text_dialect))
     }
+}
+
+/// 블록 주석을 중첩해 읽는 방언인가. SQLite와 Oracle은 첫 `*/`에서 끝낸다.
+fn nests_comments(dialect: &dyn Dialect, text_dialect: constant_sql::TextDialect) -> bool {
+    !dialect.is::<SQLiteDialect>() && text_dialect != constant_sql::TextDialect::Oracle
 }
 
 /// 문서 방언이 정하는 몸체 이름의 비교·접기 규칙이다.
@@ -1138,7 +1149,7 @@ fn parse_trigger_body(
     sqlite_trigger: bool,
     names: NameRules,
 ) -> Result<ParsedTrigger, String> {
-    let body = scannable_body(dialect, body);
+    let (body, unclosed) = scannable_body(dialect, body, constant_sql::TextDialect::Other);
     let body = body.as_ref();
     let calls = extract_execute_targets(body, names.folding);
     let inner = extract_trigger_inner(body).unwrap_or(body);
@@ -1168,7 +1179,7 @@ fn parse_trigger_body(
         dynamic_sequences: 0,
         diagnostics: Vec::new(),
         scalar_symbols: BTreeSet::new(),
-        partial: false,
+        partial: unclosed,
         temp_state_safe: true,
         locations_trusted,
     };
@@ -1801,9 +1812,9 @@ impl SearchPath {
 
     /// 앞 스키마의 사용자 타입이나 도메인이 `regclass` 같은 내장 타입 이름을 가릴 수 있는가.
     ///
-    /// 수집기는 도메인을 싣지 않으므로 실제로 가리는지는 문서로 알 수 없다.
+    /// 선언이 없으면 호출 세션의 경로가 정한다. 수집기는 도메인을 싣지 않으므로 실제로 가리는지는 문서로 알 수 없다.
     pub(crate) fn shadows_types(&self) -> bool {
-        self.catalog_late
+        !self.declared || self.catalog_late
     }
 
     /// 수집한 스키마를 경로 순서로 돌려준다.
@@ -2162,10 +2173,9 @@ fn extract_execute_targets(
 fn starts_with_keyword(s: &str, kw: &str) -> bool {
     s.len() >= kw.len()
         && s.as_bytes()[..kw.len()].eq_ignore_ascii_case(kw.as_bytes())
-        && (s.len() == kw.len() || {
-            let b = s.as_bytes()[kw.len()];
-            !b.is_ascii_alphanumeric() && b != b'_'
-        })
+        && s.as_bytes()
+            .get(kw.len())
+            .is_none_or(|&next| !continues_name(next))
 }
 
 /// BEGIN..END 안쪽을 꺼낸다. 인용·주석 안의 키워드는 블록 경계가 아니다.
@@ -2263,15 +2273,17 @@ fn find_all_keywords(s: &str, kw: &str) -> Vec<usize> {
     let bytes = s.as_bytes();
     let mut found = Vec::new();
     let mut i = 0;
+    // 방금 끝난 인용의 끝. `$$…$$LANGUAGE`의 `$`는 앞 이름의 글자가 아니다.
+    let mut quoted = 0;
     while i < bytes.len() {
         if let Some(end) = quotes.end(i) {
-            i = end;
+            (i, quoted) = (end, end);
             continue;
         }
         if bytes
             .get(i..i + kw.len())
             .is_some_and(|word| word.eq_ignore_ascii_case(kw.as_bytes()))
-            && word_boundary(s, i, kw.len())
+            && word_boundary(s, i, kw.len(), quoted)
         {
             found.push(i);
         }
@@ -2281,12 +2293,16 @@ fn find_all_keywords(s: &str, kw: &str) -> Vec<usize> {
 }
 
 /// 위치 i부터 len 바이트가 독립 단어인지 — 식별자 문자로 붙어 있으면
-/// 키워드가 아니다.
-fn word_boundary(s: &str, i: usize, len: usize) -> bool {
-    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let before_ok = i == 0 || !ident(s.as_bytes()[i - 1]);
-    let after_ok = i + len >= s.len() || !ident(s.as_bytes()[i + len]);
-    before_ok && after_ok
+/// 키워드가 아니다. `quoted`는 바로 앞 인용이 끝난 위치다.
+fn word_boundary(s: &str, i: usize, len: usize, quoted: usize) -> bool {
+    let bytes = s.as_bytes();
+    let before_ok = i == 0 || i == quoted || !continues_name(bytes[i - 1]);
+    before_ok && bytes.get(i + len).is_none_or(|&next| !continues_name(next))
+}
+
+/// 이름을 잇는 글자인가. `from$alt`는 `FROM`이 아니라 이름 하나고, ASCII 밖 글자도 이름의 일부다.
+fn continues_name(byte: u8) -> bool {
+    is_ident_char(byte) || byte >= 0x80
 }
 
 /// 절차형 몸체에서 안전하게 재사용할 수 있는 텍스트 변수 상태.
@@ -2569,6 +2585,14 @@ impl ExtractionState {
         target.reading
     }
 
+    /// 대상의 이름 가운데 이 몸체가 선언한 것이 있는가.
+    fn declares_any(&self, target: &str) -> bool {
+        read_target(target).names.iter().any(|name| {
+            constant_sql::variable_key(name, self.dialect)
+                .is_some_and(|key| self.declared_symbols.contains(&key))
+        })
+    }
+
     /// 대상의 어느 이름도 이 몸체가 선언하지 않았는가. 그러면 무엇을 바꾸는지 모른다.
     fn is_unresolved(&self, target: &OutputTarget<'_>) -> bool {
         target.names.iter().all(|name| {
@@ -2624,9 +2648,16 @@ fn parse_procedural_body(
     format_shadowed: bool,
     names: NameRules,
 ) -> (ParsedTrigger, usize) {
-    let body = scannable_body(dialect, body);
+    let (body, unclosed) = scannable_body(dialect, body, text_dialect);
     let body = body.as_ref();
-    let extracted = quoted_routine_body(dialect, body);
+    // 인용 안의 몸체는 바깥 텍스트를 펼 때 문자열로 보고 건너뛴 것이라 따로 편다. 닫히지 않은 주석은 어디까지가
+    // 문장인지 모르므로 미추출로 센다. MySQL 텍스트에는 이미 주석이 없다.
+    let quoted = quoted_routine_body(dialect, body);
+    let (flat, unclosed_inside) = comments::flatten(
+        quoted.as_deref().unwrap_or(body),
+        nests_comments(dialect, text_dialect),
+    );
+    let extracted = quoted.is_some().then_some(flat);
     let starts_in_declare = extracted
         .as_ref()
         .is_some_and(|inner| !starts_with_keyword(skip_ws_comments(inner), "BEGIN"));
@@ -2643,6 +2674,7 @@ fn parse_procedural_body(
     }
     let (stmts, mut unextracted) =
         extract_procedural_statements(&inner, &mut state, starts_in_declare);
+    unextracted += usize::from(unclosed || unclosed_inside);
     let mut parsed = ParsedTrigger {
         writes: Vec::new(),
         cte_writes: Vec::new(),
@@ -3136,7 +3168,7 @@ fn extract_procedural_statements(
                         // SELECT .. INTO <변수>·RETURNING .. INTO <변수>는
                         // 변수 귀속 절 — 벗기지 않으면 변수가 테이블로 오인된다.
                         let stmt = match word.to_ascii_uppercase().as_str() {
-                            "SELECT" | "WITH" => strip_select_into(statement),
+                            "SELECT" | "WITH" => strip_select_into(statement, state.dialect),
                             "INSERT" | "UPDATE" | "DELETE" => {
                                 match find_top_level(statement, "RETURNING", true) {
                                     Some(r) => strip_returning_into(statement, r),
@@ -3190,30 +3222,12 @@ fn leading_assignment<'a>(text: &'a str, state: &ExtractionState) -> Option<(&'a
     if state.dialect == constant_sql::TextDialect::MsSql {
         return None;
     }
-    let mut declared = false;
-    let mut rest = text;
-    loop {
-        let (name, after) = identifiers::raw_name(rest)?;
-        declared |= constant_sql::variable_key(name, state.dialect)
-            .is_some_and(|key| state.declared_symbols.contains(&key));
-        rest = skip_ws_comments(after);
-        while rest.starts_with(['(', '[']) {
-            let end = if rest.starts_with('(') {
-                find_parameter_list_end(rest)
-            } else {
-                rest.find(']').map(|at| at + 1)
-            };
-            rest = skip_ws_comments(&rest[end?..]);
-        }
-        match rest.strip_prefix('.') {
-            Some(next) => rest = skip_ws_comments(next),
-            None => break,
-        }
-    }
+    let rest = name_chain_end(text)?;
     let target = &text[..text.len() - rest.len()];
     let value = rest.strip_prefix(":=").or_else(|| {
-        rest.strip_prefix('=')
-            .filter(|_| declared && state.dialect == constant_sql::TextDialect::Postgres)
+        rest.strip_prefix('=').filter(|_| {
+            state.dialect == constant_sql::TextDialect::Postgres && state.declares_any(target)
+        })
     })?;
     Some((target, value))
 }
@@ -3858,9 +3872,10 @@ fn find_first_top_level<'n>(
     let n = b.len();
     let mut depth = 0i32;
     let mut i = 0usize;
+    let mut quoted = 0;
     while i < n {
         if let Some(end) = quotes.end(i) {
-            i = end;
+            (i, quoted) = (end, end);
             continue;
         }
         i = match b[i] {
@@ -3877,7 +3892,7 @@ fn find_first_top_level<'n>(
                     depth == 0
                         && i + needle.len() <= n
                         && b[i..i + needle.len()].eq_ignore_ascii_case(needle.as_bytes())
-                        && (!word_boundary || self::word_boundary(s, i, needle.len()))
+                        && (!word_boundary || self::word_boundary(s, i, needle.len(), quoted))
                 });
                 if let Some(needle) = hit {
                     return Some((i, needle));
@@ -4062,9 +4077,14 @@ fn skip_quoted_ident(s: &str, i: usize) -> usize {
     b.len()
 }
 
-/// `--` 줄 주석의 끝 위치.
+/// `--` 줄 주석의 끝 위치. LF와 CRLF, 홀로 선 CR이 모두 줄을 끝낸다.
 fn skip_line_comment(s: &str, i: usize) -> usize {
-    s[i..].find('\n').map(|k| i + k + 1).unwrap_or(s.len())
+    let bytes = s.as_bytes();
+    match s[i..].find(['\n', '\r']).map(|at| i + at) {
+        Some(at) if bytes[at] == b'\r' && bytes.get(at + 1) == Some(&b'\n') => at + 2,
+        Some(at) => at + 1,
+        None => s.len(),
+    }
 }
 
 /// `/* */` 블록 주석의 끝 위치 — pg는 중첩을 허용해 깊이로 추적한다.
@@ -4126,50 +4146,18 @@ fn q_quote_delimiter(s: &str, i: usize) -> Option<(char, usize)> {
     Some((close, i + 2 + open.len_utf8()))
 }
 
-/// 중첩한 끝을 찾을 때 읽는 최대 길이. 닫히지 않은 중첩 주석이 이어진 몸체를 매번 끝까지 훑지 않게 한다.
-const MAX_NESTED_COMMENT_BYTES: usize = 64 * 1024;
-
-/// 텍스트 앞의 `/*` 주석 끝 다음 위치. 주석이 닫히지 않으면 None이다.
-///
-/// PostgreSQL과 SQL Server는 주석을 중첩한다. 중첩으로 읽어 닫히지 않으면 중첩을 모르는 방언의 주석 안에 `/*`가
-/// 있는 것이므로 첫 `*/`에서 끝난 것으로 본다.
-fn leading_comment_end(s: &str) -> Option<usize> {
-    let flat = s[2..].find("*/").map(|at| at + 4)?;
-    if !s[2..flat].contains("/*") {
-        return Some(flat);
-    }
-    let bytes = &s.as_bytes()[..s.len().min(flat + MAX_NESTED_COMMENT_BYTES)];
-    let (mut depth, mut at) = (1usize, 2usize);
-    while at + 1 < bytes.len() {
-        match &bytes[at..at + 2] {
-            b"/*" => depth += 1,
-            b"*/" => depth -= 1,
-            _ => {
-                at += 1;
-                continue;
-            }
-        }
-        at += 2;
-        if depth == 0 {
-            return Some(at);
-        }
-    }
-    Some(flat)
-}
-
 /// 공백과 주석(`--…`, `/*…*/`)을 건너뛴다 — 조각 선두·중간의 주석이
 /// 문장 머리 판별을 가리지 않게 추출 루프에서 매 반복 적용한다.
+///
+/// 중첩 주석은 `comments::flatten`이 미리 폈으므로 첫 `*/`가 끝이다.
 fn skip_ws_comments(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
-        if let Some(rest) = s.strip_prefix("--") {
-            match rest.find('\n') {
-                Some(p) => s = &rest[p + 1..],
-                None => return "",
-            }
-        } else if s.starts_with("/*") {
-            match leading_comment_end(s) {
-                Some(end) => s = &s[end..],
+        if s.starts_with("--") {
+            s = &s[skip_line_comment(s, 0)..];
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            match rest.find("*/") {
+                Some(p) => s = &rest[p + 2..],
                 None => return "",
             }
         } else {
@@ -4510,11 +4498,16 @@ fn collect_dynamic_bindings(
             state.invalidate_all_variables();
             return;
         };
+        // 출력 대상은 절 머리와 같은 단어일 수 있어 이름부터 소비하고 그 뒤에서 다음 절을 찾는다.
+        let names = match output_targets(expressions) {
+            (_, Ok(rest)) if into => expressions.len() - rest.len(),
+            _ => 0,
+        };
         let end = ["INTO", "USING", "RETURNING", "BULK"]
             .iter()
-            .filter_map(|keyword| find_top_level(expressions, keyword, true))
+            .filter_map(|keyword| find_top_level(&expressions[names..], keyword, true))
             .min()
-            .unwrap_or(expressions.len());
+            .map_or(expressions.len(), |at| names + at);
         let mut arguments = Vec::new();
         for argument in split_top_level_commas(&expressions[..end]) {
             let (mode, value) = split_call_mode(argument.trim());
@@ -4565,11 +4558,12 @@ fn strip_do<'a>(
         *unextracted += 1;
         return "";
     };
+    let (body, unclosed) = comments::flatten(&body, true);
     state.do_depth += 1;
     let (mut nested, nested_unextracted) = extract_procedural_statements(&body, state, false);
     state.do_depth -= 1;
     stmts.append(&mut nested);
-    *unextracted += nested_unextracted;
+    *unextracted += nested_unextracted + usize::from(unclosed);
     ""
 }
 
@@ -4687,8 +4681,7 @@ fn record_variable_writes(stmt: &str, head: &str, state: &mut ExtractionState) {
             } else {
                 target_start
             };
-            let end = find_top_level(target_start, "FROM", true).unwrap_or(target_start.len());
-            invalidate_variable_list(&target_start[..end], state);
+            invalidate_variable_list(target_start, state);
         }
         // 다른 방언에서 `SELECT v = 'x'`는 대입이 아니라 비교다.
         if state.dialect == constant_sql::TextDialect::MsSql {
@@ -4777,14 +4770,66 @@ fn record_select_assignments(stmt: &str, head: &str, state: &mut ExtractionState
     }
 }
 
+/// `INTO` 뒤 출력 대상들의 값을 버린다.
 fn invalidate_variable_list(list: &str, state: &mut ExtractionState) {
-    let end = ["FROM", "RETURNING", "USING"]
-        .iter()
-        .filter_map(|keyword| find_top_level(list, keyword, true))
-        .min()
-        .unwrap_or(list.len());
-    for target in split_top_level_commas(&list[..end]) {
+    let (targets, rest) = output_targets(list);
+    for target in targets {
         state.invalidate_possible_output(target);
+    }
+    // 이름으로 읽지 못한 대상(`:new.id`)부터는 다음 절까지를 쉼표로 나눠 본다.
+    if let Err(unread) = rest {
+        let end = ["FROM", "RETURNING", "USING"]
+            .iter()
+            .filter_map(|keyword| find_top_level(unread, keyword, true))
+            .min()
+            .unwrap_or(unread.len());
+        for target in split_top_level_commas(&unread[..end]) {
+            state.invalidate_possible_output(target);
+        }
+    }
+}
+
+/// `INTO` 뒤에서 쉼표로 이어진 대상 이름들과 그 뒤 나머지. 대상 하나를 이름으로 읽지 못하면 거기부터를 Err로 준다.
+///
+/// 대상은 `returning`처럼 절 머리와 같은 단어일 수 있으므로, 다음 절을 찾기 전에 이름부터 소비한다.
+fn output_targets(list: &str) -> (Vec<&str>, Result<&str, &str>) {
+    let mut targets = Vec::new();
+    let mut rest = skip_ws_comments(list);
+    loop {
+        let after = if rest.starts_with('@') {
+            variable_name(rest).map(|name| &rest[name.len()..])
+        } else {
+            name_chain_end(rest)
+        };
+        let Some(after) = after else {
+            return (targets, Err(rest));
+        };
+        targets.push(&rest[..rest.len() - after.len()]);
+        let after = skip_ws_comments(after);
+        match after.strip_prefix(',') {
+            Some(next) => rest = skip_ws_comments(next),
+            None => return (targets, Ok(after)),
+        }
+    }
+}
+
+/// 점과 첨자로 이은 이름(`v`·`blk.v`·`v[1]`) 뒤의 나머지. 이름으로 시작하지 않으면 None이다.
+fn name_chain_end(text: &str) -> Option<&str> {
+    let mut rest = text;
+    loop {
+        rest = skip_ws_comments(identifiers::raw_name(rest)?.1);
+        while rest.starts_with(['(', '[']) {
+            let end = if rest.starts_with('(') {
+                find_parameter_list_end(rest)
+            } else {
+                rest.find(']').map(|at| at + 1)
+            };
+            rest = skip_ws_comments(&rest[end?..]);
+        }
+        match rest.strip_prefix('.') {
+            Some(next) => rest = skip_ws_comments(next),
+            None => return Some(rest),
+        }
     }
 }
 
@@ -4925,7 +4970,23 @@ fn split_call_mode(argument: &str) -> (Option<CallMode>, &str) {
 
 /// `SELECT .. [BULK COLLECT] INTO <변수> [FROM ..]` — plpgsql/plsql의 변수
 /// 귀속 절을 벗긴다. 벗기지 않으면 변수명이 FROM 없는 테이블로 오인된다.
-fn strip_select_into(stmt: &str) -> String {
+fn strip_select_into(stmt: &str, dialect: constant_sql::TextDialect) -> String {
+    if dialect == constant_sql::TextDialect::Postgres {
+        // PL/pgSQL은 `INTO v`를 어디에나 받으므로(`SELECT INTO v f(x)`) 대상만 벗기고 뒤의 식을 남긴다.
+        if let Some(into) = find_top_level(stmt, "INTO", true) {
+            let list = skip_ws_comments(&stmt[into + "INTO".len()..]);
+            let list = if starts_with_keyword(list, "STRICT") {
+                &list["STRICT".len()..]
+            } else {
+                list
+            };
+            if let (_, Ok(rest)) = output_targets(list) {
+                return format!("{} {rest}", stmt[..into].trim_end())
+                    .trim_end()
+                    .to_owned();
+            }
+        }
+    }
     let cut = find_top_level(stmt, "BULK", true).or_else(|| find_top_level(stmt, "INTO", true));
     let Some(cut) = cut else {
         return stmt.trim().to_owned();
