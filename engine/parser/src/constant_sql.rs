@@ -131,6 +131,23 @@ pub(crate) fn fits_capacity(value: &str, capacity: TextCapacity) -> bool {
         }
 }
 
+/// 평가할 때 볼 수 있는 변수 값.
+#[derive(Clone, Copy)]
+pub(crate) struct Variables<'a> {
+    pub(crate) values: &'a BTreeMap<String, String>,
+    /// 별칭 키 → 값을 담은 변수의 키. 대상을 모르면 None이다.
+    pub(crate) aliases: &'a BTreeMap<String, Option<String>>,
+}
+
+impl Variables<'_> {
+    fn get(&self, key: &str) -> Option<&String> {
+        match self.aliases.get(key) {
+            Some(target) => self.values.get(target.as_ref()?),
+            None => self.values.get(key),
+        }
+    }
+}
+
 /// 식 전체가 제한된 텍스트 식으로 확정되면 그 결과를 돌려준다.
 #[cfg(test)]
 pub(crate) fn evaluate(
@@ -138,6 +155,10 @@ pub(crate) fn evaluate(
     dialect: TextDialect,
     variables: &BTreeMap<String, String>,
 ) -> Option<String> {
+    let variables = Variables {
+        values: variables,
+        aliases: &BTreeMap::new(),
+    };
     evaluate_with_format(source, dialect, variables, true)
 }
 
@@ -146,7 +167,7 @@ pub(crate) fn evaluate(
 pub(crate) fn evaluate_with_format(
     source: &str,
     dialect: TextDialect,
-    variables: &BTreeMap<String, String>,
+    variables: Variables<'_>,
     allow_format: bool,
 ) -> Option<String> {
     if dialect == TextDialect::MsSql && has_non_unicode_literal(source) {
@@ -169,7 +190,7 @@ struct Parser<'a> {
     source: &'a str,
     position: usize,
     dialect: TextDialect,
-    variables: &'a BTreeMap<String, String>,
+    variables: Variables<'a>,
     depth: usize,
     allow_format: bool,
 }
@@ -490,7 +511,11 @@ fn identifier_end(source: &str, start: usize) -> usize {
     }
 }
 
-fn parse_string(source: &str, start: usize, dialect: TextDialect) -> Option<(String, usize)> {
+pub(crate) fn parse_string(
+    source: &str,
+    start: usize,
+    dialect: TextDialect,
+) -> Option<(String, usize)> {
     let bytes = source.as_bytes();
     match bytes.get(start).copied()? {
         b'\'' => parse_quoted(source, start, false),
@@ -893,7 +918,10 @@ mod tests {
             evaluate_with_format(
                 "format('%s', 'x')",
                 TextDialect::Postgres,
-                &BTreeMap::new(),
+                Variables {
+                    values: &BTreeMap::new(),
+                    aliases: &BTreeMap::new(),
+                },
                 false
             ),
             None
@@ -902,7 +930,10 @@ mod tests {
             evaluate_with_format(
                 "pg_catalog.format('%s', 'x')",
                 TextDialect::Postgres,
-                &BTreeMap::new(),
+                Variables {
+                    values: &BTreeMap::new(),
+                    aliases: &BTreeMap::new(),
+                },
                 false
             ),
             Some("x".to_owned())

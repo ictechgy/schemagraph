@@ -6,6 +6,8 @@
 
 use sqlparser::ast::Ident;
 
+use super::constant_sql::{parse_string, TextDialect};
+
 /// 인용하지 않은 식별자를 접는 방식.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Folding {
@@ -83,11 +85,12 @@ pub(crate) fn split_name(text: &str, folding: Folding) -> Option<(Vec<String>, &
 }
 
 /// 원문에 적힌 이름 부분 하나를 따옴표와 `U&"…" UESCAPE '…'`까지 그대로 읽고, 그 뒤 나머지를 함께 돌려준다.
+/// `UESCAPE` 절이 있는데 그 문자를 읽지 못하면 어느 이름인지 모르므로 None이다.
 pub(crate) fn raw_name(text: &str) -> Option<(&str, &str)> {
     let after = match unicode_body(text) {
         Some(body) => {
             let (_, after) = name_part(body, Folding::Preserve)?;
-            escape_character(after).map_or(after, |(_, rest)| rest)
+            escape_clause(after)?.map_or(after, |(_, rest)| rest)
         }
         None => name_part(text, Folding::Preserve)?.1,
     };
@@ -101,23 +104,32 @@ pub(crate) fn unicode_body(text: &str) -> Option<&str> {
         .filter(|body| body.starts_with('"'))
 }
 
-/// `UESCAPE '!'`의 문자와 그 뒤 나머지.
-fn escape_character(after: &str) -> Option<(char, &str)> {
+/// `UESCAPE '!'`의 문자와 그 뒤 나머지. 절을 생략했으면 `Some(None)`, 절이 있는데 읽지 못하면 None이다.
+///
+/// PostgreSQL은 이 자리에 `E'!'`와 `$a$!$a$`도 받는다.
+fn escape_clause(after: &str) -> Option<Option<(char, &str)>> {
     let tail = super::skip_ws_comments(after);
     if !super::starts_with_keyword(tail, "UESCAPE") {
-        return None;
+        return Some(None);
     }
-    let mut quoted = super::skip_ws_comments(&tail["UESCAPE".len()..])
-        .strip_prefix('\'')?
-        .chars();
-    let escape = quoted.next()?;
-    Some((escape, quoted.as_str().strip_prefix('\'')?))
+    let literal = super::skip_ws_comments(&tail["UESCAPE".len()..]);
+    let (value, end) = parse_string(literal, 0, TextDialect::Postgres)?;
+    let rest = &literal[end..];
+    let mut characters = value.chars();
+    let escape = characters.next().filter(|escape| {
+        !escape.is_ascii_hexdigit()
+            && !escape.is_whitespace()
+            && !matches!(escape, '+' | '\'' | '"')
+    })?;
+    // 줄을 바꿔 이어 적은 리터럴(`'' ⏎ '!'`)은 한 문자열이다. 이어 붙이지 않고 읽지 못한 것으로 둔다.
+    let continued = super::skip_ws_comments(rest).starts_with('\'');
+    (characters.next().is_none() && !continued).then_some(Some((escape, rest)))
 }
 
 /// PostgreSQL `U&"sql\005fcmd"`의 이스케이프를 푼 이름. 잘못된 이스케이프면 None이다.
 pub(crate) fn unicode_name(text: &str) -> Option<String> {
     let (value, after) = name_part(unicode_body(text)?, Folding::Preserve)?;
-    let escape = escape_character(after).map_or('\\', |(escape, _)| escape);
+    let escape = escape_clause(after)?.map_or('\\', |(escape, _)| escape);
     let mut name = String::new();
     let mut rest = value.as_str();
     while let Some(position) = rest.find(escape) {
@@ -194,6 +206,23 @@ mod tests {
         ] {
             assert_eq!(raw_name(text).map(|(_, rest)| rest), Some(after), "{text}");
             assert_eq!(unicode_name(text).as_deref(), name, "{text}");
+        }
+        for clause in ["E'!'", "e'\\x21'", "$$!$$", "$a$!$a$", "/* 문자 */ '!'"] {
+            let text = format!("U&\"a!005fb\" uescape {clause}, c");
+            assert_eq!(
+                raw_name(&text).map(|(_, rest)| rest),
+                Some(", c"),
+                "{clause}"
+            );
+            assert_eq!(unicode_name(&text).as_deref(), Some("a_b"), "{clause}");
+        }
+        // 절이 있는데 읽지 못하면 생략한 것으로 보지 않는다.
+        for clause in [
+            "", "!", "'!!'", "''", "'a'", "'+'", "E'!", "''\n'!'", "U&'!'",
+        ] {
+            let text = format!("U&\"a!005fb\" UESCAPE {clause}");
+            assert_eq!(raw_name(&text), None, "{clause}");
+            assert_eq!(unicode_name(&text), None, "{clause}");
         }
         assert_eq!(raw_name("U & \"a\""), Some(("U", " & \"a\"")));
     }

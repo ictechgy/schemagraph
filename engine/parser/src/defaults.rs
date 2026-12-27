@@ -152,7 +152,7 @@ impl DefaultReader<'_, '_> {
         let mut hit = resolve_routine(self.graph, &target_schema, &name, lookup);
         let one_part = parts.len() == 1;
         if folding == Folding::AsciiLower && one_part && is_builtin_name(folding, &name) {
-            match choose(self.graph, &name, call_arguments(function), [hit]) {
+            match choose(self.graph, &name, &call_arguments(function), [hit]) {
                 Choice::Builtin => return,
                 Choice::User(user) => hit = user,
                 Choice::Undecided(candidates) => {

@@ -187,8 +187,7 @@ pub(super) fn collect_reads(
             }
             if let Some((name, arguments)) = table_function(factor, self.rules.mssql) {
                 self.called.insert(name as *const ObjectName);
-                self.parsed
-                    .record_function(name, (arguments, false), self.rules);
+                self.parsed.record_function(name, arguments, self.rules);
             }
             ControlFlow::Continue(())
         }

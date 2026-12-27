@@ -1363,6 +1363,13 @@ fn named_output_arguments_forget_the_actual_variable() {
         "CALL s.mutate(output_arg => blk.U&\"sql\\005fcmd\");",
         "CALL s.mutate((U&\"sql!005fcmd\" UESCAPE '!'));",
         "CALL s.mutate(U&\"sql\\zzzzcmd\");",
+        "CALL s.mutate(output_arg => U&\"sql!005fcmd\" UESCAPE E'!');",
+        "CALL s.mutate(output_arg => blk.U&\"sql!005fcmd\" UESCAPE $a$!$a$);",
+        "SELECT 'DELETE FROM actual' INTO U&\"sql!005fcmd\" UESCAPE E'!';",
+        "CALL s.mutate(U&\"sql!005fcmd\" UESCAPE '!!');",
+        "CALL s.mutate(U&\"sql!005fcmd\" UESCAPE ''\n'!');",
+        "CALL s.mutate(elsewhere);",
+        "SELECT 'x' INTO elsewhere.part;",
         "CALL s.mutate((rec).field);",
         "SELECT 'DELETE FROM actual' INTO blk.U&\"sql\\005fcmd\";",
         "EXECUTE 'SELECT 1' INTO U&\"sql\\005fcmd\";",
@@ -1408,6 +1415,88 @@ fn named_output_arguments_forget_the_actual_variable() {
     let sql = "CREATE PROCEDURE dbo.p AS BEGIN DECLARE @s nvarchar(99) = N'UPDATE audit SET id=1'; EXEC dbo.mutate @out = @s OUTPUT; EXEC(@s); END";
     let graph = body("sqlserver", "dbo", &["audit"], "p", sql);
     assert!(!edges(&graph, "dbo.p").contains(&"Writes dbo.audit".to_owned()));
+}
+
+/// PL/pgSQL `ALIAS FOR`의 두 이름은 한 변수다. 어느 쪽에 쓰든 옛 SQL을 확정하지 않는다.
+#[test]
+fn an_alias_and_its_target_share_one_value() {
+    let run = |declarations: &str, body: &str| {
+        plpgsql(&format!(
+            "<<blk>> DECLARE sql_cmd text := 'UPDATE audit SET id=1'; {declarations} BEGIN {body} END;"
+        ))
+    };
+    let alias = "alt ALIAS FOR sql_cmd; again /* 둘째 */ ALIAS FOR \"alt\";";
+    for (declarations, write) in [
+        (alias, "CALL s.mutate(output_arg => (blk.alt));"),
+        (alias, "CALL s.mutate(alt);"),
+        (alias, "CALL s.mutate((alt));"),
+        (alias, "CALL s.mutate(again);"),
+        (alias, "SELECT 'x' INTO alt;"),
+        (alias, "EXECUTE 'SELECT 1' INTO again;"),
+        (alias, "GET DIAGNOSTICS alt = ROW_COUNT;"),
+        (alias, "blk.alt := 'DELETE FROM actual';"),
+        // 문장 머리와 같은 이름, 한정한 대상, 읽지 못하는 이름.
+        ("open ALIAS FOR sql_cmd;", "CALL s.mutate(open);"),
+        ("alt ALIAS FOR blk.sql_cmd;", "alt := 'DELETE FROM actual';"),
+        ("alt ALIAS FOR blk.sql_cmd;", "CALL s.mutate(alt);"),
+        (
+            "alt ALIAS FOR U&\"sql!005fcmd\" UESCAPE '!!';",
+            "CALL s.mutate(alt);",
+        ),
+        (
+            "U&\"al!0074\" UESCAPE '!!' ALIAS FOR sql_cmd;",
+            "CALL s.mutate(alt);",
+        ),
+    ] {
+        let graph = run(declarations, &format!("{write} EXECUTE sql_cmd;"));
+        let found = edges(&graph, "s.p");
+        assert!(
+            !found.contains(&"Writes s.audit".to_owned()),
+            "{declarations} {write}: {found:?}"
+        );
+        assert_eq!(
+            state(&graph, "s.p"),
+            AnalysisState::Partial,
+            "{declarations} {write}"
+        );
+    }
+    // 반대로 원 변수에 쓰면 별칭으로도 옛 값을 읽지 않고, 확정한 대입은 어느 이름으로든 읽힌다.
+    let graph = run(alias, "CALL s.mutate(sql_cmd); EXECUTE alt;");
+    assert!(!edges(&graph, "s.p").contains(&"Writes s.audit".to_owned()));
+    assert_eq!(state(&graph, "s.p"), AnalysisState::Partial);
+    for (body, expected) in [
+        ("EXECUTE alt;", "Writes s.audit"),
+        (
+            "alt := 'DELETE FROM actual'; EXECUTE sql_cmd;",
+            "Writes s.actual",
+        ),
+        (
+            "sql_cmd := 'DELETE FROM actual'; EXECUTE again;",
+            "Writes s.actual",
+        ),
+    ] {
+        assert_eq!(edges(&run(alias, body), "s.p"), [expected], "{body}");
+    }
+    // 추적하지 않는 매개변수의 별칭에 쓰는 것은 상수를 바꾸지 않는다.
+    let graph = run(
+        "other ALIAS FOR $1;",
+        "CALL s.mutate(other); EXECUTE sql_cmd;",
+    );
+    assert!(edges(&graph, "s.p").contains(&"Writes s.audit".to_owned()));
+}
+
+/// 감싼 괄호가 아무리 많아도 한 번 훑어 벗긴다. 짝이 맞지 않으면 추적 값을 버린다.
+#[test]
+fn deeply_wrapped_output_arguments_are_unwrapped_once() {
+    let layers = 100_000;
+    for (open, close) in [(layers, layers), (layers, layers - 1)] {
+        let argument = format!("{}sql_cmd{}", "(".repeat(open), ")".repeat(close));
+        let graph = plpgsql(&format!(
+            "DECLARE sql_cmd text := 'UPDATE audit SET id=1'; BEGIN SELECT 1 INTO {argument}; EXECUTE sql_cmd; END;"
+        ));
+        assert!(!edges(&graph, "s.p").contains(&"Writes s.audit".to_owned()));
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Partial);
+    }
 }
 
 /// 형제 블록과 하위 질의의 별칭은 바깥 식에서 보이지 않는다.
@@ -1580,6 +1669,18 @@ fn sequence_builtins_are_told_apart_from_user_functions_by_arity() {
     assert_eq!(state(&graph, "s.p"), AnalysisState::Complete);
     assert_eq!(edges(&graph, "s.orders.id"), ["UsesSequence s.q"]);
 
+    // `regclass`를 받지 못한다고 증명되는 매개변수만 후보에서 뺀다.
+    for signature in [
+        "value text",
+        "VARIADIC text[]",
+        "regclass[]",
+        "x character varying",
+    ] {
+        let graph = run(signature, "nextval('s.q'::regclass)");
+        assert_eq!(edges(&graph, "s.p"), ["UsesSequence s.q"], "{signature}");
+        assert_eq!(state(&graph, "s.p"), AnalysisState::Complete, "{signature}");
+    }
+
     // 타입을 적지 않은 리터럴은 사용자 함수도 받을 수 있어 후보로 남긴다.
     let graph = run("text", "nextval('s.q')");
     for owner in ["s.p", "s.v"] {
@@ -1626,12 +1727,36 @@ fn a_polymorphic_user_function_sharing_a_builtin_name_stays_reachable() {
             "anyelement, integer",
         ),
         ("nextval('s.q'::regclass, 1)", "nextval", "VARIADIC \"any\""),
+        // `regclass → bigint`는 암시 변환이 아니라 내장 `setval`이 받지 못한다.
+        (
+            "setval('s.q'::regclass, 's.q'::regclass)",
+            "setval",
+            "VARIADIC regclass[]",
+        ),
+        (
+            "setval('s.q'::regclass, ('s.q'::pg_catalog.regclass))",
+            "setval",
+            "VARIADIC items regclass[]",
+        ),
+        (
+            "setval('s.q'::regclass, 's.q'::regclass)",
+            "setval",
+            "seq_ref, seq_ref",
+        ),
+        (
+            "setval('s.q'::regclass, 1, 's.q'::regclass)",
+            "setval",
+            "regclass, integer, VARIADIC s.seq_ref[]",
+        ),
     ] {
         let graph = run(call, name, signature);
         for owner in ["s.p", "s.v"] {
             assert_eq!(
-                edges(&graph, owner),
-                [format!("Calls s.{name}({signature})")],
+                edges(&graph, owner)
+                    .into_iter()
+                    .filter(|edge| !edge.starts_with("UsesSequence"))
+                    .collect::<Vec<_>>(),
+                [format!("Calls s.{name}({})", signature.replace('.', "%2E"))],
                 "{owner} {call}"
             );
             assert_eq!(
@@ -1641,8 +1766,14 @@ fn a_polymorphic_user_function_sharing_a_builtin_name_stays_reachable() {
             );
         }
         assert_eq!(
-            edges(&graph, "s.orders.id"),
-            [format!("DependsOn s.{name}({signature})")],
+            edges(&graph, "s.orders.id")
+                .into_iter()
+                .filter(|edge| !edge.starts_with("UsesSequence"))
+                .collect::<Vec<_>>(),
+            [format!(
+                "DependsOn s.{name}({})",
+                signature.replace('.', "%2E")
+            )],
             "{call}"
         );
     }
@@ -1657,12 +1788,21 @@ fn a_polymorphic_user_function_sharing_a_builtin_name_stays_reachable() {
         ),
         ("nextval('s.q'::regclass)", "nextval", "anynonarray"),
         ("nextval('s.q'::regclass)", "nextval", "oid"),
+        ("nextval('s.q'::regclass)", "nextval", "VARIADIC regclass[]"),
+        ("nextval('s.q'::regclass)", "nextval", "VARIADIC anyarray"),
+        ("nextval('s.q'::regclass)", "nextval", "value seq_ref"),
+        ("nextval('s.q'::regclass)", "nextval", "s.seq_ref"),
+        (
+            "setval('s.q'::regclass, 1)",
+            "setval",
+            "seq_ref, VARIADIC integer[]",
+        ),
     ] {
         let graph = run(call, name, signature);
         for owner in ["s.p", "s.v", "s.orders.id"] {
             assert_eq!(
                 candidates(&graph, owner),
-                [format!("s.{name}({signature})")],
+                [format!("s.{name}({})", signature.replace('.', "%2E"))],
                 "{owner} {call}"
             );
             assert_eq!(

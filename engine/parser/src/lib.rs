@@ -1035,11 +1035,11 @@ impl ParsedTrigger {
         }
     }
 
-    /// SQL이 이름으로 부르는 함수 하나를 모은다. `arguments`는 호출에 적은 인자 수다.
+    /// SQL이 이름으로 부르는 함수 하나를 모은다. `arguments`는 호출에 적은 인자들이다.
     fn record_function(
         &mut self,
         name: &ObjectName,
-        (arguments, regclass): (usize, bool),
+        arguments: builtins::CallArguments,
         rules: CollectRules,
     ) {
         if let Some(target) = user_routine_call(name, rules) {
@@ -1053,7 +1053,6 @@ impl ParsedTrigger {
             let call = builtins::BuiltinCall {
                 name,
                 arguments,
-                regclass,
                 path_changed: self.path_changed,
             };
             if !self.builtin_calls.contains(&call) {
@@ -2284,6 +2283,8 @@ struct ExtractionState {
     evaluation_enabled: bool,
     outer_block_seen: bool,
     declared_symbols: BTreeSet<String>,
+    /// PL/pgSQL `ALIAS FOR` 이름 → 같은 저장 위치의 추적 변수 키. 어느 변수인지 모르면 None이다.
+    aliases: BTreeMap<String, Option<String>>,
     /// T-SQL 변수 키 → 선언된 철자. 대소문자를 구분하는 collation에서는 `@s`와 `@S`가 다른 변수다.
     spellings: BTreeMap<String, String>,
     /// 철자가 다른 선언이 함께 있어 어느 변수의 값인지 모르는 키.
@@ -2310,6 +2311,7 @@ impl ExtractionState {
             evaluation_enabled: true,
             outer_block_seen: false,
             declared_symbols: BTreeSet::new(),
+            aliases: BTreeMap::new(),
             spellings: BTreeMap::new(),
             collided: BTreeSet::new(),
             do_depth: 0,
@@ -2365,6 +2367,10 @@ impl ExtractionState {
         if key.is_empty() {
             return;
         }
+        let Some(key) = self.storage_key(key) else {
+            self.invalidate_all_variables();
+            return;
+        };
         let value = self.assigned_value(&key, expression);
         self.set_variable(key, value);
     }
@@ -2381,7 +2387,7 @@ impl ExtractionState {
         let value = constant_sql::evaluate_with_format(
             expression,
             self.dialect,
-            &self.variables,
+            self.known_variables(),
             !self.format_shadowed,
         )?;
         let unicode_safe = self.dialect != constant_sql::TextDialect::MsSql
@@ -2421,12 +2427,55 @@ impl ExtractionState {
         }
     }
 
+    /// 이름이 가리키는 저장 위치의 키. 별칭의 대상을 모르면 None이다.
+    fn storage_key(&self, key: String) -> Option<String> {
+        match self.aliases.get(&key) {
+            Some(target) => target.clone(),
+            None => Some(key),
+        }
+    }
+
+    fn known_variables(&self) -> constant_sql::Variables<'_> {
+        constant_sql::Variables {
+            values: &self.variables,
+            aliases: &self.aliases,
+        }
+    }
+
+    /// `alt ALIAS FOR sql_cmd`는 `alt`와 `sql_cmd`를 한 변수로 만든다. 어느 쪽에 쓰든 두 이름의 값이 함께 바뀐다.
+    fn declare_alias(&mut self, name: Option<&str>, target: &str) {
+        let Some(key) = name.and_then(|name| constant_sql::variable_key(name, self.dialect)) else {
+            // 별칭의 이름을 모르면 뒤의 어떤 쓰기가 추적 변수를 바꾸는지 알 수 없다.
+            self.invalidate();
+            return;
+        };
+        self.declared_symbols.insert(key.clone());
+        self.remove_variable(&key);
+        self.capacities.remove(&key);
+        self.aliases.remove(&key);
+        let target = read_target(target);
+        let known = match (target.reading, target.names.as_slice()) {
+            (TargetReading::Named, [name]) => constant_sql::variable_key(name, self.dialect),
+            // `blk.v`의 `v`는 이 블록의 변수일 수도, 같은 이름의 매개변수일 수도 있다.
+            _ => None,
+        };
+        let target = known.and_then(|known| self.storage_key(known));
+        match target {
+            // 추적하지 않는 변수(`$1`, 매개변수, `NEW`)의 별칭에 쓰는 것은 추적 값을 바꾸지 않는다.
+            Some(target) if !self.capacities.contains_key(&target) => {}
+            target => {
+                self.aliases.insert(key, target);
+            }
+        }
+    }
+
     fn declare(&mut self, name: &str, type_text: &str, expression: Option<&str>) {
         let Some(key) = constant_sql::variable_key(name, self.dialect) else {
             self.invalidate_variable(name);
             return;
         };
         self.declared_symbols.insert(key.clone());
+        self.aliases.remove(&key);
         self.remove_variable(&key);
         self.capacities.remove(&key);
         self.unicode_capable.remove(&key);
@@ -2479,27 +2528,40 @@ impl ExtractionState {
             identifiers::name_part(name.trim(), identifiers::Folding::Preserve)
                 .map_or_else(String::new, |(value, _)| value.to_ascii_lowercase())
         });
-        self.remove_variable(&key);
+        match self.storage_key(key) {
+            Some(key) => self.remove_variable(&key),
+            None => self.invalidate_all_variables(),
+        }
     }
 
-    /// 출력 대상이 가리킬 수 있는 변수의 값을 모두 버리고, 이름을 끝까지 읽었는지 돌려준다.
-    fn invalidate_target(&mut self, target: &str) -> bool {
+    /// 출력 대상이 가리킬 수 있는 변수의 값을 모두 버리고, 대상을 어디까지 읽었는지 돌려준다.
+    fn invalidate_target(&mut self, target: &str) -> TargetReading {
         let target = read_target(target);
         for name in &target.names {
             self.invalidate_variable(name);
         }
-        target.reading == TargetReading::Named
+        if target.reading == TargetReading::Named && !target.call && self.is_unresolved(&target) {
+            return TargetReading::Unknown;
+        }
+        target.reading
     }
 
-    /// 값이 바뀔 수 있는 인자나 INTO 대상 하나의 값을 버린다. 대상을 끝까지 읽지 못했으면 어느 변수든
-    /// 바뀌었을 수 있으므로 모두 버린다.
+    /// 대상의 어느 이름도 이 몸체가 선언하지 않았는가. 그러면 무엇을 바꾸는지 모른다.
+    fn is_unresolved(&self, target: &OutputTarget<'_>) -> bool {
+        target.names.iter().all(|name| {
+            // `@v`는 선언 없이도 쓰는 세션 변수라 지역 변수와 겹치지 않는다.
+            !name.starts_with('@')
+                && constant_sql::variable_key(name, self.dialect)
+                    .is_some_and(|key| !self.declared_symbols.contains(&key))
+        })
+    }
+
+    /// 값이 바뀔 수 있는 인자나 INTO 대상 하나의 값을 버린다. 대상을 끝까지 읽지 못했거나 선언에서 찾지 못했으면
+    /// 어느 변수든 바뀌었을 수 있으므로 모두 버린다.
     fn invalidate_possible_output(&mut self, target: &str) {
         // T-SQL 출력 인자는 `@변수`뿐이고, 인자 목록의 끝을 알 수 없어 뒤 문장이 붙어 올 수 있다.
         let every_name_is_written = self.dialect == constant_sql::TextDialect::MsSql;
-        if !self.invalidate_target(target)
-            && !every_name_is_written
-            && read_target(target).reading == TargetReading::Unknown
-        {
+        if self.invalidate_target(target) == TargetReading::Unknown && !every_name_is_written {
             self.invalidate_all_variables();
         }
     }
@@ -2510,7 +2572,7 @@ impl ExtractionState {
             constant_sql::evaluate_with_format(
                 expression,
                 self.dialect,
-                &self.variables,
+                self.known_variables(),
                 allow_format,
             )
         } else {
@@ -2519,7 +2581,10 @@ impl ExtractionState {
             constant_sql::evaluate_with_format(
                 expression,
                 self.dialect,
-                &BTreeMap::new(),
+                constant_sql::Variables {
+                    values: &BTreeMap::new(),
+                    aliases: &self.aliases,
+                },
                 allow_format,
             )
         }
@@ -2795,6 +2860,13 @@ fn extract_procedural_statements(
                 }
                 continue;
             }
+            // 별칭 이름은 `open`처럼 아래 문장 머리와 같은 단어일 수 있어 먼저 읽는다.
+            if in_declare && state.dialect == constant_sql::TextDialect::Postgres {
+                if let Some((name, target)) = alias_declaration(rest) {
+                    state.declare_alias(name, target);
+                    break;
+                }
+            }
             let (word, wlen) = head_word(rest);
             match word.to_ascii_uppercase().as_str() {
                 "BEGIN" => {
@@ -3068,7 +3140,7 @@ fn extract_procedural_statements(
                                 // `blk.v := …`은 어느 변수의 대입인지 모른다(`read_target`). 이름을 끝까지 읽지
                                 // 못하면 어느 값이든 바뀌었을 수 있다.
                                 _ => {
-                                    if !state.invalidate_target(&rest[..p]) {
+                                    if state.invalidate_target(&rest[..p]) != TargetReading::Named {
                                         state.invalidate_all_variables();
                                     }
                                 }
@@ -4339,7 +4411,9 @@ fn collect_dynamic_bindings(
         let mut arguments = Vec::new();
         for argument in split_top_level_commas(&expressions[..end]) {
             let (mode, value) = split_call_mode(argument.trim());
-            if (into || mode.is_some_and(CallMode::writes)) && !state.invalidate_target(value) {
+            if (into || mode.is_some_and(CallMode::writes))
+                && state.invalidate_target(value) != TargetReading::Named
+            {
                 state.invalidate_all_variables();
             }
             arguments.push(value.trim());
@@ -4878,6 +4952,22 @@ fn declared_name(fragment: &str) -> Option<&str> {
     identifiers::raw_name(start).map(|(name, _)| name)
 }
 
+/// PL/pgSQL `이름 ALIAS FOR 대상` 선언의 이름과 대상. 이름을 읽지 못한 별칭이면 이름이 None이다.
+fn alias_declaration(text: &str) -> Option<(Option<&str>, &str)> {
+    let target_after = |text| {
+        let after = skip_ws_comments(text);
+        let after = starts_with_keyword(after, "ALIAS").then(|| &after["ALIAS".len()..])?;
+        let after = skip_ws_comments(after);
+        starts_with_keyword(after, "FOR").then(|| &after["FOR".len()..])
+    };
+    match identifiers::raw_name(text) {
+        Some((name, after)) => target_after(after).map(|target| (Some(name), target)),
+        None => {
+            target_after(&text[find_top_level(text, "ALIAS", true)?..]).map(|target| (None, target))
+        }
+    }
+}
+
 /// 출력 대상을 어디까지 읽었는가.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TargetReading {
@@ -4894,6 +4984,8 @@ struct OutputTarget<'a> {
     /// 점으로 이은 이름 부분의 원문. 인용한 `"SQL_CMD"`는 `sql_cmd`와 다른 변수일 수 있어 따옴표를 떼지 않는다.
     names: Vec<&'a str>,
     reading: TargetReading,
+    /// 이름 뒤에 괄호가 있는가. `lower(v)` 같은 호출이거나 컬렉션 원소다.
+    call: bool,
 }
 
 /// 출력 대상의 이름을 읽는다. 감싼 괄호는 벗긴다 — PL/pgSQL은 `CALL p((v))`의 `v`에도 INOUT 값을 넣는다.
@@ -4901,16 +4993,13 @@ struct OutputTarget<'a> {
 /// `blk.sql_cmd`의 `blk`는 블록 레이블이나 routine 이름일 수도, 레코드 변수일 수도 있다. 선언 범위를
 /// 따라가지 않으므로 가르지 않고, 값이 바뀔 수 있는 이름을 전부 돌려줘 호출자가 모두 버리게 한다.
 fn read_target(fragment: &str) -> OutputTarget<'_> {
-    let mut fragment = skip_ws_comments(fragment);
-    while fragment.starts_with('(') {
-        match find_parameter_list_end(fragment) {
-            Some(end) if skip_ws_comments(&fragment[end..]).is_empty() => {
-                fragment = skip_ws_comments(&fragment[1..end - 1]);
-            }
-            _ => break,
-        }
-    }
-    let read = |names, reading| OutputTarget { names, reading };
+    let fragment = without_wrapping_parentheses(fragment);
+    let mut call = false;
+    let read = |names, reading, call| OutputTarget {
+        names,
+        reading,
+        call,
+    };
     if fragment.starts_with('@') {
         let names: Vec<_> = variable_name(fragment).into_iter().collect();
         let reading = if names.is_empty() {
@@ -4918,32 +5007,38 @@ fn read_target(fragment: &str) -> OutputTarget<'_> {
         } else {
             TargetReading::Named
         };
-        return read(names, reading);
+        return read(names, reading, call);
     }
     // 리터럴과 Oracle `:new.c`는 이 몸체의 변수가 아니다.
     if fragment.is_empty()
         || fragment.starts_with(['\'', '+', '-', ':'])
         || fragment.starts_with(|first: char| first.is_ascii_digit())
     {
-        return read(Vec::new(), TargetReading::Constant);
+        return read(Vec::new(), TargetReading::Constant, call);
+    }
+    // 값을 받을 수 없는 키워드와, 지역 변수와 겹치지 않는 trigger 행이다.
+    let word = variable_name(fragment).filter(|word| fragment.len() == word.len());
+    if word.is_some_and(is_value_keyword) {
+        return read(Vec::new(), TargetReading::Constant, call);
     }
     let mut names = Vec::new();
     let mut rest = fragment;
     loop {
         let Some((name, after)) = identifiers::raw_name(rest) else {
-            return read(names, TargetReading::Unknown);
+            return read(names, TargetReading::Unknown, call);
         };
         names.push(name);
         rest = skip_ws_comments(after);
         // 배열 첨자와 컬렉션 원소(`v[1]`, `v(1)`)는 그 변수를 바꾼다.
         while rest.starts_with(['(', '[']) {
             let end = if rest.starts_with('(') {
+                call = true;
                 find_parameter_list_end(rest)
             } else {
                 rest.find(']').map(|at| at + 1)
             };
             let Some(end) = end else {
-                return read(names, TargetReading::Unknown);
+                return read(names, TargetReading::Unknown, call);
             };
             rest = skip_ws_comments(&rest[end..]);
         }
@@ -4961,7 +5056,78 @@ fn read_target(fragment: &str) -> OutputTarget<'_> {
         Some('&') if rest[1..].starts_with('\'') => TargetReading::Constant,
         Some(_) => TargetReading::Unknown,
     };
-    read(names, reading)
+    read(names, reading, call)
+}
+
+/// 이름처럼 보이지만 변수가 아닌 상수 키워드인가.
+fn is_value_keyword(word: &str) -> bool {
+    [
+        "NULL",
+        "TRUE",
+        "FALSE",
+        "DEFAULT",
+        "CURRENT_DATE",
+        "CURRENT_TIME",
+        "CURRENT_TIMESTAMP",
+        "LOCALTIME",
+        "LOCALTIMESTAMP",
+        "CURRENT_USER",
+        "SESSION_USER",
+        "CURRENT_ROLE",
+        "USER",
+    ]
+    .iter()
+    .any(|keyword| word.eq_ignore_ascii_case(keyword))
+}
+
+/// 텍스트 전체를 감싼 괄호를 모두 벗긴다. 짝은 한 번만 훑어 찾는다 — 겹마다 다시 훑으면 이차 시간이 된다.
+fn without_wrapping_parentheses(fragment: &str) -> &str {
+    let mut fragment = skip_ws_comments(fragment);
+    // 앞머리에 이어진 여는 괄호의 위치.
+    let mut opens = Vec::new();
+    let mut from = 0;
+    while fragment[from..].starts_with('(') {
+        opens.push(from);
+        from = fragment.len() - skip_ws_comments(&fragment[from + 1..]).len();
+    }
+    if opens.is_empty() {
+        return fragment;
+    }
+    // closes[i]는 opens[i]의 짝. 깊이가 앞머리 아래로 내려갈 때마다 가장 안쪽부터 정해진다.
+    let mut closes = vec![None; opens.len()];
+    let quotes = QuoteScanner::new(fragment);
+    let bytes = fragment.as_bytes();
+    let mut depth = opens.len();
+    let mut index = from;
+    while index < bytes.len() && depth > 0 {
+        if let Some(end) = quotes.end(index) {
+            index = end;
+            continue;
+        }
+        match bytes[index] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if let Some(close @ None) = closes.get_mut(depth) {
+                    *close = Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    let mut end = fragment.len();
+    let mut start = 0;
+    for (open, close) in opens.into_iter().zip(closes) {
+        // 이 겹의 닫는 괄호 뒤에 다른 글자가 있으면 전체를 감싼 괄호가 아니다.
+        let Some(close) = close.filter(|&at| skip_ws_comments(&fragment[at + 1..end]).is_empty())
+        else {
+            break;
+        };
+        (start, end) = (open + 1, close);
+    }
+    fragment = skip_ws_comments(&fragment[start..end]);
+    fragment
 }
 
 /// 스칼라 식이 호출·하위 질의·시퀀스를 담을 수 있는가. 아니면 의존이 생기지 않아 꺼내지 않는다.
@@ -5526,12 +5692,9 @@ fn local_declaration(stmt: &Statement) -> Option<&ObjectName> {
     (temporary || ddl::is_hash_temporary(name)).then_some(name)
 }
 
-/// 호출에 적은 인자 수와, 첫 인자를 `regclass`로 적었는지다.
-fn call_arguments(function: &sqlparser::ast::Function) -> (usize, bool) {
-    (
-        builtins::argument_count(&function.args),
-        builtins::casts_to_regclass(&function.args),
-    )
+/// 호출에 적은 인자들이다.
+fn call_arguments(function: &sqlparser::ast::Function) -> builtins::CallArguments {
+    builtins::CallArguments::of(&function.args)
 }
 
 /// 내장 함수가 아닌 함수 이름이면 호출 대상이다. 인용 이름과, 시스템 스키마가 아닌 스키마로 한정한
@@ -5556,20 +5719,22 @@ fn user_routine_call(name: &ObjectName, rules: CollectRules) -> Option<(Option<S
     (!target.1.is_empty() && user).then_some(target)
 }
 
-/// FROM 절의 테이블 함수 호출이면 그 이름이다.
-///
-/// 인자 수를 함께 돌려준다.
+/// FROM 절의 테이블 함수 호출이면 그 이름과 인자들이다.
 ///
 /// `FROM f(1)`·`LATERAL f(x)`·`CROSS APPLY dbo.fn(x)`는 관계가 아니라 routine을 부른다. T-SQL의 옛
 /// 테이블 힌트 `FROM t (NOLOCK)`도 같은 AST라 인자가 모두 힌트 이름이면 테이블로 본다.
-fn table_function(factor: &TableFactor, mssql: bool) -> Option<(&ObjectName, usize)> {
+fn table_function(
+    factor: &TableFactor,
+    mssql: bool,
+) -> Option<(&ObjectName, builtins::CallArguments)> {
+    let read = builtins::CallArguments::listed;
     match factor {
         TableFactor::Table {
             name,
             args: Some(arguments),
             ..
-        } if !(mssql && is_table_hint_list(&arguments.args)) => Some((name, arguments.args.len())),
-        TableFactor::Function { name, args, .. } => Some((name, args.len())),
+        } if !(mssql && is_table_hint_list(&arguments.args)) => Some((name, read(&arguments.args))),
+        TableFactor::Function { name, args, .. } => Some((name, read(args))),
         _ => None,
     }
 }

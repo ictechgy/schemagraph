@@ -4,9 +4,9 @@
 //! 의존자 없는 후보로 보고된다. 카탈로그에 같은 이름의 routine이 있을 때만 인자 수로 다시 본다.
 
 use schemagraph_core::{EdgeKind, Graph, VertexId};
-use sqlparser::ast::{DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments};
+use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Value};
 
-use super::identifiers::Folding;
+use super::identifiers::{name_part, Folding};
 use super::{body_edge, resolve_routine, scope, split_top_level_commas};
 use super::{CallNotes, Namespace, RoutineHit};
 
@@ -14,9 +14,7 @@ use super::{CallNotes, Namespace, RoutineHit};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BuiltinCall {
     pub(crate) name: String,
-    pub(crate) arguments: usize,
-    /// 첫 인자를 `regclass`로 적었는가. 시퀀스 함수는 이 타입을 받으므로 다른 타입의 사용자 함수는 밀린다.
-    pub(crate) regclass: bool,
+    pub(crate) arguments: CallArguments,
     /// 몸체가 `search_path`를 바꾼 뒤의 호출인가. 선언한 경로로 찾을 수 없다.
     pub(crate) path_changed: bool,
 }
@@ -30,17 +28,102 @@ pub(crate) fn argument_count(arguments: &FunctionArguments) -> usize {
     }
 }
 
-/// 첫 인자가 `'s.q'::regclass`처럼 `regclass`로 형 변환한 식인가.
-pub(crate) fn casts_to_regclass(arguments: &FunctionArguments) -> bool {
-    let FunctionArguments::List(list) = arguments else {
-        return false;
+/// 호출에 적은 인자들. 식만 보고 타입을 아는 인자는 그 타입의 정식 이름을, 모르는 인자는 None을 담는다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CallArguments(Vec<Option<&'static str>>);
+
+impl CallArguments {
+    pub(crate) fn of(arguments: &FunctionArguments) -> Self {
+        Self(match arguments {
+            FunctionArguments::List(list) => return Self::listed(&list.args),
+            other => vec![None; argument_count(other)],
+        })
+    }
+
+    /// FROM 절의 테이블 함수처럼 인자 목록만 있는 호출.
+    pub(crate) fn listed(arguments: &[FunctionArg]) -> Self {
+        Self(arguments.iter().map(argument_type).collect())
+    }
+
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// 식에 적힌 것만으로 정해지는 인자 타입. 이름으로 넘긴 인자는 어느 매개변수의 값인지 몰라 None이다.
+fn argument_type(argument: &FunctionArg) -> Option<&'static str> {
+    let FunctionArg::Unnamed(FunctionArgExpr::Expr(expression)) = argument else {
+        return None;
     };
-    matches!(
-        list.args.first(),
-        Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Cast { data_type, .. })))
-            if matches!(data_type, DataType::Regclass)
-                || data_type.to_string().eq_ignore_ascii_case("pg_catalog.regclass")
-    )
+    let mut expression = expression;
+    while let Expr::Nested(inner) = expression {
+        expression = inner;
+    }
+    match expression {
+        Expr::Cast { data_type, .. } | Expr::TypedString { data_type, .. } => {
+            known_type(&data_type.to_string())
+        }
+        Expr::Value(value) => match &value.value {
+            Value::Boolean(_) => Some("boolean"),
+            Value::Number(number, _) if number.contains(['.', 'e', 'E']) => Some("numeric"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// PostgreSQL 내장 타입 이름을 정식 이름으로 바꾼다. 도메인과 사용자 타입을 비롯해 표에 없는 이름은 None이다.
+fn known_type(written: &str) -> Option<&'static str> {
+    let written = written.trim();
+    // 내장 `"char"`만 따옴표가 붙는다. 다른 인용 이름은 사용자 타입이다.
+    if written == "\"char\"" {
+        return Some("\"char\"");
+    }
+    let lower = written.to_ascii_lowercase();
+    let lower = lower.strip_prefix("pg_catalog.").unwrap_or(&lower);
+    // `timestamp(3) with time zone`의 길이·정밀도는 타입을 바꾸지 않는다.
+    let name = match (lower.find('('), lower.find(')')) {
+        (Some(open), Some(close)) if open < close => {
+            format!("{}{}", lower[..open].trim_end(), &lower[close + 1..])
+        }
+        _ => lower.to_owned(),
+    };
+    Some(match name.as_str() {
+        "regclass" => "regclass",
+        "oid" => "oid",
+        "smallint" | "int2" => "smallint",
+        "integer" | "int" | "int4" => "integer",
+        "bigint" | "int8" => "bigint",
+        "numeric" | "decimal" | "dec" => "numeric",
+        "real" | "float4" => "real",
+        "double precision" | "float8" | "float" => "double precision",
+        "money" => "money",
+        "boolean" | "bool" => "boolean",
+        "text" => "text",
+        "character varying" | "varchar" => "character varying",
+        "character" | "char" | "bpchar" => "character",
+        "name" => "name",
+        "bytea" => "bytea",
+        "uuid" => "uuid",
+        "json" => "json",
+        "jsonb" => "jsonb",
+        "xml" => "xml",
+        "date" => "date",
+        "interval" => "interval",
+        "time" | "time without time zone" => "time without time zone",
+        "timetz" | "time with time zone" => "time with time zone",
+        "timestamp" | "timestamp without time zone" => "timestamp without time zone",
+        "timestamptz" | "timestamp with time zone" => "timestamp with time zone",
+        "bit" => "bit",
+        "varbit" | "bit varying" => "bit varying",
+        "inet" => "inet",
+        "cidr" => "cidr",
+        "macaddr" => "macaddr",
+        "macaddr8" => "macaddr8",
+        "tsvector" => "tsvector",
+        "tsquery" => "tsquery",
+        _ => return None,
+    })
 }
 
 /// 서버가 내장 함수를 두는 스키마인가. 다른 스키마로 한정한 이름은 내장 함수를 가리키지 않는다.
@@ -111,36 +194,48 @@ fn fit(graph: &Graph, id: &VertexId, arguments: usize) -> Fit {
     }
 }
 
-/// 첫 매개변수가 `regclass` 값을 받을 수 있는가. 시그니처를 모르면 받을 수 있다고 본다.
+/// 매개변수 하나가 이 타입의 인자를 받을 수 없다고 증명되는가.
 ///
-/// `regclass`는 `oid`로만 암시 변환되고, 다형 타입(`anyelement` 등)은 어떤 타입이든 받는다.
-fn takes_regclass(graph: &Graph, id: &VertexId) -> bool {
-    const POLYMORPHIC: [&str; 12] = [
-        "any",
-        "anyelement",
-        "anyarray",
-        "anynonarray",
-        "anyenum",
-        "anyrange",
-        "anymultirange",
-        "anycompatible",
-        "anycompatiblearray",
-        "anycompatiblenonarray",
-        "anycompatiblerange",
-        "anycompatiblemultirange",
-    ];
-    let Some(parameters) = input_parameters(graph, id) else {
-        return true;
+/// `regclass`는 `oid`로만 암시 변환된다. 그 밖의 내장 타입은 받지 못하지만 도메인·사용자 타입·다형 타입은 받을 수
+/// 있다. 모르는 타입을 "받지 못한다"로 보면 실제로 부르는 함수가 후보에서 빠져 삭제 후보가 된다.
+fn rejects(parameter: &str, argument: &str) -> bool {
+    if argument != "regclass" {
+        return false;
+    }
+    let variadic = has_mode(parameter, "VARIADIC");
+    let moded = variadic || has_mode(parameter, "IN") || has_mode(parameter, "INOUT");
+    let declared = match parameter.split_once(char::is_whitespace) {
+        Some((_, declared)) if moded => declared.trim(),
+        _ => parameter.trim(),
     };
-    // 시그니처에는 방향과 매개변수 이름이 함께 올 수 있다(`VARIADIC items "any"`).
-    let written = parameters
-        .first()
-        .and_then(|first| first.split_whitespace().last());
-    let Some(written) = written else {
+    // 펼쳐 넘긴 가변 인자는 배열이 아니라 원소 타입과 맞춘다. 가변이 아닌 배열은 스칼라를 받지 못한다.
+    let declared = match declared.strip_suffix("[]") {
+        Some(element) if variadic => element,
+        Some(_) => return true,
+        None => declared,
+    };
+    // 시그니처에는 타입 앞에 매개변수 이름이 올 수 있다(`value character varying`).
+    let known = known_type(declared).or_else(|| {
+        let (_, after) = name_part(declared, Folding::Preserve)?;
+        after
+            .starts_with(char::is_whitespace)
+            .then(|| known_type(after))?
+    });
+    known.is_some_and(|known| !matches!(known, "regclass" | "oid"))
+}
+
+/// 타입을 아는 인자 가운데 이 routine의 매개변수가 받지 못하는 것이 있는가. 시그니처를 모르면 없다고 본다.
+fn rejects_any(graph: &Graph, id: &VertexId, arguments: &CallArguments) -> bool {
+    let Some(parameters) = input_parameters(graph, id) else {
         return false;
     };
-    let name = written.trim_matches('"').to_ascii_lowercase();
-    POLYMORPHIC.contains(&name.as_str()) || name.ends_with("regclass") || name.ends_with("oid")
+    let last = parameters
+        .last()
+        .filter(|parameter| has_mode(parameter, "VARIADIC"));
+    arguments.0.iter().enumerate().any(|(index, argument)| {
+        let parameter = parameters.get(index).or(last);
+        matches!((parameter, argument), (Some(parameter), Some(argument)) if rejects(parameter, argument))
+    })
 }
 
 /// PostgreSQL에서 내장 함수와 이름이 같은 호출이 부르는 대상.
@@ -157,13 +252,13 @@ pub(crate) enum Choice {
 pub(crate) fn choose(
     graph: &Graph,
     name: &str,
-    (arguments, regclass): (usize, bool),
+    arguments: &CallArguments,
     hits: impl IntoIterator<Item = RoutineHit>,
 ) -> Choice {
-    // 내장 호출이 성립하는지부터 가린다. 인자 수가 맞지 않으면 어떤 타입의 사용자 함수든 그 호출의 대상이다.
+    // 내장 호출이 성립하는지부터 가린다. 내장 함수가 받지 못하면 어떤 타입의 사용자 함수든 그 호출의 대상이다.
     let builtin = postgres_builtin_takes(name, arguments);
-    // `regclass`를 그대로 받는 내장 함수는 시퀀스 함수뿐이다. 다른 내장 함수에서는 타입으로 후보를 버리지 않는다.
-    let exact = builtin && regclass && matches!(name, "nextval" | "currval" | "setval");
+    // 시퀀스 함수만 `regclass`를 그대로 받는다. 다른 내장 함수에서는 타입으로 후보를 버리지 않는다.
+    let typed = builtin && !sequence_parameters(name).is_empty();
     let mut candidates: Vec<VertexId> = hits
         .into_iter()
         .flat_map(|hit| match hit {
@@ -171,8 +266,8 @@ pub(crate) fn choose(
             RoutineHit::Ambiguous(ids) => ids,
             RoutineHit::None => Vec::new(),
         })
-        .filter(|id| fit(graph, id, arguments) != Fit::No)
-        .filter(|id| !exact || takes_regclass(graph, id))
+        .filter(|id| fit(graph, id, arguments.count()) != Fit::No)
+        .filter(|id| !typed || !rejects_any(graph, id, arguments))
         .collect();
     candidates.sort();
     candidates.dedup();
@@ -222,17 +317,16 @@ pub(crate) fn apply_builtin_calls(
                 .map(|schema| resolve_routine(graph, schema, &call.name, lookup))
                 .collect::<Vec<_>>(),
         };
-        let (candidates, builtin) =
-            match choose(graph, &call.name, (call.arguments, call.regclass), hits) {
-                Choice::Builtin | Choice::User(RoutineHit::None) => continue,
-                Choice::User(RoutineHit::One(id)) if !call.path_changed => {
-                    graph.add_edge(body_edge(from, id, EdgeKind::Calls));
-                    continue;
-                }
-                Choice::User(RoutineHit::One(id)) => (vec![id], false),
-                Choice::User(RoutineHit::Ambiguous(ids)) => (ids, false),
-                Choice::Undecided(ids) => (ids, true),
-            };
+        let (candidates, builtin) = match choose(graph, &call.name, &call.arguments, hits) {
+            Choice::Builtin | Choice::User(RoutineHit::None) => continue,
+            Choice::User(RoutineHit::One(id)) if !call.path_changed => {
+                graph.add_edge(body_edge(from, id, EdgeKind::Calls));
+                continue;
+            }
+            Choice::User(RoutineHit::One(id)) => (vec![id], false),
+            Choice::User(RoutineHit::Ambiguous(ids)) => (ids, false),
+            Choice::Undecided(ids) => (ids, true),
+        };
         ambiguous = true;
         let choices = if builtin {
             "the built-in function or a user overload"
@@ -242,7 +336,7 @@ pub(crate) fn apply_builtin_calls(
         let message = format!(
             "{from} calls {} with {} argument(s), which may be {choices} ({} candidate(s)); edge omitted",
             call.name,
-            call.arguments,
+            call.arguments.count(),
             candidates.len()
         );
         out.diagnostics.push(
@@ -254,14 +348,44 @@ pub(crate) fn apply_builtin_calls(
     ambiguous
 }
 
-/// PostgreSQL 내장 함수가 이 인자 수로 부르는 호출을 받을 수 있는가.
+/// PostgreSQL 내장 함수가 이 호출을 받을 수 있는가.
 ///
 /// 인자 수를 적어 두지 않은 이름은 어떤 수든 받을 수 있다고 본다. 표에서 빠졌다는 사실로 내장 함수가 없다고
-/// 단정하면 `decode(text, text)` 호출이 인자 수만 같은 사용자 함수로 확정된다.
-fn postgres_builtin_takes(name: &str, arguments: usize) -> bool {
-    match postgres_builtin_arguments(name) {
-        Some((least, most)) => (least..=most).contains(&arguments),
+/// 단정하면 `decode(text, text)` 호출이 인자 수만 같은 사용자 함수로 확정된다. 타입은 시퀀스 함수만 본다.
+fn postgres_builtin_takes(name: &str, arguments: &CallArguments) -> bool {
+    let count = match postgres_builtin_arguments(name) {
+        Some((least, most)) => (least..=most).contains(&arguments.count()),
         None => !is_absent_from_postgres(name),
+    };
+    count
+        && sequence_parameters(name)
+            .iter()
+            .zip(&arguments.0)
+            .all(|(accepted, argument)| argument.is_none_or(|known| accepted.contains(&known)))
+}
+
+/// 시퀀스 내장 함수의 매개변수마다 암시 변환으로 받는 타입. 다른 이름은 빈 목록이다.
+///
+/// `regclass → bigint`는 대입 변환이라 `setval(regclass, regclass)`를 내장 함수가 받지 못한다. 변환 여부가
+/// 불확실한 문자 타입은 받는 쪽에 둔다 — 후보가 늘 뿐 사용자 함수가 사라지지 않는다.
+fn sequence_parameters(name: &str) -> &'static [&'static [&'static str]] {
+    const REGCLASS: &[&str] = &[
+        "regclass",
+        "oid",
+        "smallint",
+        "integer",
+        "bigint",
+        "text",
+        "character varying",
+        "character",
+        "name",
+        "\"char\"",
+    ];
+    const BIGINT: &[&str] = &["smallint", "integer", "bigint"];
+    match name {
+        "nextval" | "currval" => &[REGCLASS],
+        "setval" => &[REGCLASS, BIGINT, &["boolean"]],
+        _ => &[],
     }
 }
 

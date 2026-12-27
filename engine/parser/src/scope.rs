@@ -971,11 +971,11 @@ fn ident_location(ident: &Ident) -> Option<SourceLocation> {
 }
 
 impl Binder<'_, '_> {
-    /// 함수 호출 하나를 해석한다. `arguments`는 인자 수와 첫 인자의 `regclass` 여부다.
+    /// 함수 호출 하나를 해석한다. `arguments`는 호출에 적은 인자들이다.
     fn call(
         &mut self,
         function: &ObjectName,
-        arguments: (usize, bool),
+        arguments: super::builtins::CallArguments,
         source: Option<SourceLocation>,
     ) {
         let parts = self.parts(function);
@@ -1062,7 +1062,7 @@ impl Binder<'_, '_> {
         function: &ObjectName,
         routine: &str,
         path: &super::SearchPath,
-        (quoted_name, arguments): (bool, (usize, bool)),
+        (quoted_name, arguments): (bool, super::builtins::CallArguments),
         source: Option<SourceLocation>,
     ) {
         let known = path.collected().any(|schema| {
@@ -1101,7 +1101,7 @@ impl Binder<'_, '_> {
         &mut self,
         function: &ObjectName,
         routine: &str,
-        arguments: (usize, bool),
+        arguments: super::builtins::CallArguments,
         hit: super::RoutineHit,
         source: Option<SourceLocation>,
     ) {
@@ -1110,7 +1110,7 @@ impl Binder<'_, '_> {
             self.record_call(function, hit, source);
             return;
         }
-        match choose(self.graph, routine, arguments, [hit]) {
+        match choose(self.graph, routine, &arguments, [hit]) {
             Choice::Builtin => {}
             Choice::User(hit) => self.record_call(function, hit, source),
             Choice::Undecided(candidates) => self.diagnostics.push(
@@ -1972,7 +1972,7 @@ impl Binder<'_, '_> {
             _ => {
                 let mssql = matches!(self.catalog.dialect, "sqlserver" | "mssql");
                 if let Some((function, arguments)) = super::table_function(factor, mssql) {
-                    self.call(function, (arguments, false), location(factor));
+                    self.call(function, arguments, location(factor));
                 }
                 self.note("SG_RELATION_UNSUPPORTED","table function, pivot, or other relation form is not supported for column resolution".into(),location(factor));
                 Relation {
