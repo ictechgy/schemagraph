@@ -24,6 +24,23 @@ use crate::document::{CatalogDocument, ObjectDoc};
 /// 비관계 객체는 SQL 관계 조인 키와 다른 의미라 선언하지 않는다.
 const RELATION_KINDS: &[&str] = &["table", "view", "materialized-view"];
 
+/// 소비자(isthmus)가 한 문서에서 받는 사실의 최대 개수. 하나라도 넘으면 문서 전체를 거부한다.
+pub const MAX_FACTS: usize = 100_000;
+
+/// 소비자가 거부할 크기의 문서를 성공으로 내보내지 않게 한다.
+///
+/// 앞부분만 싣고 자르면 빠진 선언이 "없는 테이블"로 읽힌다. 범위를 나누는 일은 무엇을 남길지 아는
+/// 호출자의 몫이라 실패로 알린다.
+pub fn check_fact_limit(document: &Value) -> Result<(), String> {
+    let count = document["facts"].as_array().map_or(0, Vec::len);
+    if count <= MAX_FACTS {
+        return Ok(());
+    }
+    Err(format!(
+        "the catalog needs {count} facts but the exchange format accepts at most {MAX_FACTS} per document; scan fewer schemas with --schema and write one facts document per schema set"
+    ))
+}
+
 /// 카탈로그 문서를 isthmus bridge-facts v1 문서로 변환한다.
 ///
 /// `project`는 호출 측 문서와 공유하는 realpath여야 하고 `generated_at`은
@@ -583,6 +600,14 @@ mod tests {
             new["facts"][1]["dataContract"]["fields"][1]["in"],
             "constraint"
         );
+    }
+
+    #[test]
+    fn fact_limit_accepts_the_boundary_and_rejects_one_more() {
+        let document = |count: usize| json!({"facts": vec![Value::Null; count]});
+        assert!(check_fact_limit(&document(MAX_FACTS)).is_ok());
+        let error = check_fact_limit(&document(MAX_FACTS + 1)).unwrap_err();
+        assert!(error.contains("100001 facts"), "{error}");
     }
 
     #[test]

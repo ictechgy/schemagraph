@@ -474,3 +474,75 @@ fn root_not_found_64는_language_traversal에만_쓰고_기본_json_notfound는_
         assert_eq!(json_of(&output)["found"], false, "{command}");
     }
 }
+
+/// 소비자는 루트 id가 겹치는 문서를 거부한다. 순번은 남은 루트의 자리이고 뺀 subject는 한계로 남는다.
+#[test]
+fn 같은_정점을_가리키는_subject는_한_번만_싣는다() {
+    let directory = tempfile::tempdir().unwrap();
+    let graph = directory.path().join("graph.json");
+    shop_graph(&graph);
+    let output = traversal(
+        &graph,
+        directory.path(),
+        &[
+            "impact",
+            "customers",
+            "app.customers",
+            "products",
+            "nope",
+            "nope",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(64));
+    let document = json_of(&output);
+    let ids: Vec<_> = document["roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|root| root["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["app.customers", "app.products", "nope"]);
+    let notes: Vec<_> = document["limitations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|note| {
+            note.as_str()
+                .filter(|note| note.starts_with("duplicate-root:"))
+        })
+        .collect();
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(notes[0].contains("'app.customers'") && notes[0].contains("roots[0]"));
+}
+
+/// 소비자의 depth 상한은 128이다. 더 긴 사슬은 그 안까지만 싣고 잘렸다고 말한다.
+#[test]
+fn 교환_깊이는_128에서_멈추고_잘렸음을_알린다() {
+    let directory = tempfile::tempdir().unwrap();
+    let chain = |length: usize| {
+        let path = directory.path().join(format!("chain{length}.json"));
+        let vertices: Vec<_> = (0..=length)
+            .map(|i| json!({"id": format!("s.t{i}"), "kind": "table", "level": "object", "name": format!("t{i}"), "schema": "s"}))
+            .collect();
+        let edges: Vec<_> = (0..length)
+            .map(|i| json!({"from": format!("s.t{}", i + 1), "to": format!("s.t{i}"), "kind": "references"}))
+            .collect();
+        let value = json!({"version": 2, "vertices": vertices, "edges": edges, "limitations": []});
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        path
+    };
+    for (length, truncated) in [(128, false), (129, true)] {
+        let output = traversal(&chain(length), directory.path(), &["impact", "s.t0"]);
+        assert_eq!(output.status.code(), Some(0));
+        let document = json_of(&output);
+        assert_eq!(document["reached"].as_array().unwrap().len(), 128);
+        assert_eq!(document["truncated"], json!(truncated), "{length}");
+        if truncated {
+            assert_eq!(document["truncationReasons"], json!(["depth-limit"]));
+            assert!(document["limitations"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("depth-limit:"));
+        }
+    }
+}

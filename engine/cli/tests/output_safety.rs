@@ -399,3 +399,79 @@ fn read_only_and_special_outputs_are_preserved() {
         "regular file",
     );
 }
+
+/// catalog와 `diff` 입력은 두 번 읽는다. FIFO면 앞부분을 잃거나 쓰는 쪽을 끝없이 기다리므로 바로 거절해야 한다.
+#[cfg(unix)]
+#[test]
+fn inputs_that_are_read_twice_must_be_regular_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    catalog(root, "catalog.json", "app");
+    let made = Command::new("mkfifo").arg(root.join("pipe")).status();
+    assert!(made.unwrap().success());
+    // 쓰는 쪽이 없는 FIFO라, 거절하지 않는 명령은 여기서 끝나지 않는다.
+    for args in [
+        &["scan", "--document", "pipe", "-o", "graph.json"][..],
+        &["diff", "pipe", "catalog.json"],
+        &["diff", "catalog.json", "pipe"],
+        &["review", "pipe", "catalog.json"],
+        &["review", "catalog.json", "pipe"],
+    ] {
+        let child = Command::new(env!("CARGO_BIN_EXE_schemagraph"))
+            .current_dir(root)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert_error(finish_soon(child, args), "regular file");
+    }
+    assert!(!root.join("graph.json").exists());
+}
+
+/// 한 번만 읽는 graph는 셸의 `<(…)`로 넘겨도 읽는다.
+#[cfg(unix)]
+#[test]
+fn a_graph_may_come_from_a_pipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    catalog(root, "catalog.json", "app");
+    let scan = run(
+        root,
+        &["scan", "--document", "catalog.json", "-o", "graph.json"],
+    );
+    assert!(scan.status.success(), "{scan:?}");
+    let made = Command::new("mkfifo").arg(root.join("pipe")).status();
+    assert!(made.unwrap().success());
+    let args = ["lint", "--graph", "pipe"];
+    let child = Command::new(env!("CARGO_BIN_EXE_schemagraph"))
+        .current_dir(root)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let graph = fs::read(root.join("graph.json")).unwrap();
+    let pipe = root.join("pipe");
+    let writer = std::thread::spawn(move || fs::write(pipe, graph));
+    let piped = finish_soon(child, &args);
+    writer.join().unwrap().unwrap();
+    let direct = run(root, &["lint", "--graph", "graph.json"]);
+    assert!(direct.status.success(), "{direct:?}");
+    assert_eq!(piped.stdout, direct.stdout);
+}
+
+/// 자식이 멈추면 테스트 전체가 멈추지 않게 죽이고 실패한다.
+#[cfg(unix)]
+fn finish_soon(mut child: std::process::Child, args: &[&str]) -> Output {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > end {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("{args:?} waited on the pipe");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    child.wait_with_output().unwrap()
+}

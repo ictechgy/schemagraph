@@ -91,14 +91,29 @@ impl<'g> ReferenceIndex<'g> {
         doc: &CatalogDocument,
         reference: &CatalogObjectRef,
     ) -> Option<VertexId> {
+        let object = self.resolve_object(doc, reference)?;
+        match &reference.member {
+            Some(member) => self.member(&object, member),
+            None => Some(object),
+        }
+    }
+
+    /// 참조가 가리키는 객체의 정점 id. 참조에 적힌 멤버는 보지 않는다.
+    pub fn resolve_object(
+        &mut self,
+        doc: &CatalogDocument,
+        reference: &CatalogObjectRef,
+    ) -> Option<VertexId> {
         if !same_database(doc, reference) {
             return None;
         }
-        let object = self.object(reference)?;
-        match &reference.member {
-            Some(member) => self.column(object, member),
-            None => Some(object.id.clone()),
-        }
+        self.object(reference).map(|object| object.id.clone())
+    }
+
+    /// `object`가 담은 컬럼 중 이름이 `member`인 유일한 정점의 id. 객체의 컬럼은 처음 물을 때 한 번만 훑는다.
+    pub fn member(&mut self, object: &VertexId, member: &str) -> Option<VertexId> {
+        let graph = self.graph;
+        self.column(graph.vertex(object)?, member)
     }
 
     /// 참조의 schema·name·kind·signature를 만족하는 유일한 스키마 직속 정점.
@@ -269,6 +284,32 @@ mod tests {
             "dependencies":dependencies
         }))
         .expect("test document is valid")
+    }
+
+    /// 한 객체의 컬럼을 여럿 찾아도 그 객체의 자식은 한 번만 훑는다.
+    #[test]
+    fn members_of_one_object_are_scanned_once() {
+        let mut doc = wide_document(1, 0);
+        let column = doc.schemas[0].objects[0].columns[0].clone();
+        doc.schemas[0].objects[0].columns = (0..800)
+            .map(|index| {
+                let mut column = column.clone();
+                column.name = format!("c{index}");
+                column.ordinal = index + 1;
+                column
+            })
+            .collect();
+        let graph = crate::graph::document_to_graph(&doc);
+        let table = VertexId::object("app", "t0");
+        let mut references = ReferenceIndex::new(&graph);
+        work::take_scanned();
+        for index in 0..800 {
+            let name = format!("c{index}");
+            let found = references.member(&table, &name);
+            assert_eq!(found, Some(VertexId::member("app", "t0", &name)));
+        }
+        assert_eq!(references.member(&table, "missing"), None);
+        assert_eq!(work::take_scanned(), graph.outgoing(&table).len());
     }
 
     /// 색인 도입 전의 해석을 그대로 옮긴 기준 — 참조마다 스키마와 객체의 자식을 훑는다.

@@ -260,10 +260,25 @@ func (c *oracleCatalog) reply(query string, args []driver.NamedValue) scriptedRe
 	}
 	for marker, rows := range c.details {
 		if strings.Contains(query, marker) {
+			if marker == "FROM ALL_TRIGGERS" {
+				return triggersTouching(rows, args)
+			}
 			return c.owned(rows, args)
 		}
 	}
 	return scriptedReply{}
+}
+
+// triggersTouching은 바인딩된 스키마가 트리거나 대상 테이블을 소유한 행을 남긴다(열 0이 OWNER, 1이 TABLE_OWNER).
+func triggersTouching(rows [][]driver.Value, args []driver.NamedValue) scriptedReply {
+	schema, bound := namedArg(args, "schema")
+	kept := [][]driver.Value{}
+	for _, row := range rows {
+		if !bound || row[0] == schema || row[1] == schema {
+			kept = append(kept, row)
+		}
+	}
+	return scriptedRows(kept...)
 }
 
 // owned는 바인딩된 소유자의 행만 남긴다. 바인딩이 없으면 보이는 사전 전체를 보낸다.
@@ -307,7 +322,7 @@ func oracleFixtureCatalog(sysLines int) *oracleCatalog {
 			"VIEW_NAME, TEXT FROM ALL_VIEWS": {
 				{"APP", "ORDER_TOTALS", "SELECT TOTAL FROM ORDERS"}, {"SYS", "ALL_FIXTURES", "SELECT DUMMY FROM DUAL"},
 			},
-			"FROM ALL_TRIGGERS":    {{"APP", "ORDERS", "ORDERS_AUDIT", "BEGIN NULL; END;"}},
+			"FROM ALL_TRIGGERS":    {{"APP", "APP", "ORDERS", "ORDERS_AUDIT", "BEGIN NULL; END;"}},
 			"PACKAGE_NAME IS NULL": {{"APP", "PING", "NUMBER"}},
 		},
 		sent: map[string]int{},

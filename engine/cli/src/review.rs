@@ -1,9 +1,13 @@
 //! 카탈로그 차이를 그래프의 실제 id로 해석해 순수 검토 분석으로 전달한다.
 
 use anyhow::{bail, Context, Result};
-use schemagraph_analysis::review::Change;
-use schemagraph_core::{EdgeKind, Graph, VertexId, VertexKind};
-use schemagraph_source::{self as source, diff::DocumentDiff};
+use schemagraph_analysis::review::{Change, Snapshot};
+use schemagraph_core::{Graph, VertexId, VertexKind};
+use schemagraph_source::{
+    self as source,
+    dependencies::ReferenceIndex,
+    diff::{DocumentDiff, DocumentItem, IdentifiedItem},
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::cell::OnceCell;
@@ -36,21 +40,15 @@ fn root_id(graph: &Graph, id: &str, kind: Option<&str>) -> Option<VertexId> {
         .map(|v| v.id.clone())
 }
 
-fn column_id(graph: &Graph, id: &str, name: &str) -> Option<VertexId> {
-    let parent = root_id(graph, id, None)?;
-    let matches: Vec<_> = graph
-        .outgoing(&parent)
-        .iter()
-        .filter(|e| e.kind == EdgeKind::Contains)
-        .filter_map(|e| graph.vertex(&e.to))
-        .filter(|v| v.kind == VertexKind::Column && v.name == name)
-        .collect();
-    (matches.len() == 1).then(|| matches[0].id.clone())
-}
-
 struct Changes<'a> {
     before: &'a Graph,
     after: &'a Graph,
+    /// 두 문서의 항목 색인. 변경마다 소유 객체의 정체를 지문에 적는 데 쓴다.
+    old: Structures<'a>,
+    new: Structures<'a>,
+    /// 두 그래프의 이름 색인. 변경 행이 많아도 행마다 스키마나 컬럼 전체를 훑지 않게 그래프마다 하나를 쓴다.
+    before_references: ReferenceIndex<'a>,
+    after_references: ReferenceIndex<'a>,
     items: Vec<Change>,
     /// `Change`의 before/after가 비어도 구조 변경의 실제 대상을 fingerprint에
     /// 포함하기 위한 diff subset이다. usage·captured_at은 이 값에 넣지 않는다.
@@ -58,102 +56,171 @@ struct Changes<'a> {
     notes: Vec<String>,
 }
 
-impl Changes<'_> {
+/// 변경 대상의 정점 id. 이름이 같은 다른 객체가 생기거나 사라지면 같은 객체의 id가 문서마다 다르다.
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    before: Option<&'a str>,
+    after: Option<&'a str>,
+}
+
+impl<'a> Target<'a> {
+    fn added(id: &'a str) -> Self {
+        Self {
+            before: None,
+            after: Some(id),
+        }
+    }
+
+    fn removed(id: &'a str) -> Self {
+        Self {
+            before: Some(id),
+            after: None,
+        }
+    }
+
+    fn changed(old_id: Option<&'a str>, id: &'a str) -> Self {
+        Self {
+            before: Some(old_id.unwrap_or(id)),
+            after: Some(id),
+        }
+    }
+}
+
+impl<'a> Changes<'a> {
+    /// 두 스냅샷의 (문서, 그래프)로 빈 변경 목록을 만든다. 색인은 처음 찾을 때 채운다.
+    fn new(
+        (old, before): (&'a source::CatalogDocument, &'a Graph),
+        (new, after): (&'a source::CatalogDocument, &'a Graph),
+        notes: Vec<String>,
+    ) -> Self {
+        Self {
+            before,
+            after,
+            old: Structures::new(old),
+            new: Structures::new(new),
+            before_references: ReferenceIndex::new(before),
+            after_references: ReferenceIndex::new(after),
+            items: Vec::new(),
+            details: BTreeMap::new(),
+            notes,
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "변경 기록의 선택적 상세 필드를 한 지점에서 직렬화한다"
     )]
     fn add_detailed(
         &mut self,
-        id: &str,
+        target: Target<'_>,
         member: Option<&str>,
         object_kind: Option<&str>,
         kind: &str,
         before: Option<String>,
         after: Option<String>,
-        detail: Option<Value>,
+        detail: Value,
     ) {
-        let resolve = |graph| match member {
-            Some(name) => column_id(graph, id, name),
-            None => root_id(graph, id, object_kind),
+        let resolve = |graph, references: &mut ReferenceIndex<'_>, id: Option<&str>| match member {
+            Some(name) => references.member(&root_id(graph, id?, None)?, name),
+            None => root_id(graph, id?, object_kind),
         };
-        let target = resolve(self.before).or_else(|| resolve(self.after));
-        match target {
-            Some(id) => {
+        let resolved = resolve(self.before, &mut self.before_references, target.before)
+            .map(|id| (id, Snapshot::Before))
+            .or_else(|| {
+                resolve(self.after, &mut self.after_references, target.after)
+                    .map(|id| (id, Snapshot::After))
+            });
+        match resolved {
+            Some((id, snapshot)) => {
                 let change = Change {
                     id,
                     kind: kind.into(),
                     before,
                     after,
+                    snapshot,
                 };
-                if let Some(detail) = detail {
-                    self.details.insert(change.clone(), detail);
-                }
-                self.items.push(change);
+                self.record(change, target, detail);
             }
             None => self.notes.push(format!(
-                "changed object '{id}' could not be resolved to a graph vertex"
+                "changed object '{}' could not be resolved to a graph vertex",
+                target.after.or(target.before).unwrap_or_default()
             )),
         }
     }
 
-    fn collect(
-        &mut self,
-        diff: &DocumentDiff,
-        old: &source::CatalogDocument,
-        new: &source::CatalogDocument,
-    ) -> Result<()> {
-        for (schemas, kind) in [
-            (&diff.schemas.added, "schema-added"),
-            (&diff.schemas.removed, "schema-removed"),
+    /// 변경 하나와 그 지문 재료를 싣는다.
+    ///
+    /// 종류가 그대로인 변경도 소유 객체의 종류를 적는다. 적지 않으면 함수 `x`의 변경을 승인한 기준선이 이름과
+    /// 몸체가 같은 프로시저 `x`의 변경까지 덮는다.
+    fn record(&mut self, change: Change, target: Target<'_>, detail: Value) {
+        let owner = json!({
+            "before": target.before.map(|id| self.old.owner(id)),
+            "after": target.after.map(|id| self.new.owner(id)),
+        });
+        self.details
+            .insert(change.clone(), json!({"owner": owner, "change": detail}));
+        self.items.push(change);
+    }
+
+    fn collect(&mut self, diff: &DocumentDiff) -> Result<()> {
+        let (old, new) = (self.old.document, self.new.document);
+        for (schemas, kind, added) in [
+            (&diff.schemas.added, "schema-added", true),
+            (&diff.schemas.removed, "schema-removed", false),
         ] {
             for schema in schemas {
                 let id = VertexId::schema(schema);
+                let target = if added {
+                    Target::added(id.as_str())
+                } else {
+                    Target::removed(id.as_str())
+                };
                 self.add_detailed(
-                    id.as_str(),
+                    target,
                     None,
                     None,
                     kind,
                     None,
                     None,
-                    Some(json!({"schema":schema})),
+                    json!({"schema":schema}),
                 );
             }
         }
-        let added = Structures::new(new);
         for item in diff.objects.added.iter().chain(&diff.routines.added) {
+            let detail = self.new.detail(self.after, &item.id);
             self.add_detailed(
-                &item.id,
+                Target::added(&item.id),
                 None,
                 Some(&item.kind),
                 "object-added",
                 None,
                 Some(item.kind.clone()),
-                Some(added.detail(self.after, &item.id)),
+                detail,
             );
         }
-        let removed = Structures::new(old);
         for item in diff.objects.removed.iter().chain(&diff.routines.removed) {
+            let detail = self.old.detail(self.before, &item.id);
             self.add_detailed(
-                &item.id,
+                Target::removed(&item.id),
                 None,
                 Some(&item.kind),
                 "object-removed",
                 Some(item.kind.clone()),
                 None,
-                Some(removed.detail(self.before, &item.id)),
+                detail,
             );
         }
         for object in &diff.objects.changed {
+            let target = Target::changed(object.old_id.as_deref(), &object.id);
             if let Some(kind) = &object.kind {
                 self.add_detailed(
-                    &object.id,
+                    target,
                     None,
                     None,
                     "object-kind-changed",
                     Some(kind.old.clone()),
                     Some(kind.new.clone()),
-                    Some(serde_json::to_value(kind)?),
+                    serde_json::to_value(kind)?,
                 );
             }
             for col in &object.columns.added {
@@ -163,70 +230,70 @@ impl Changes<'_> {
                     "column-added"
                 };
                 self.add_detailed(
-                    &object.id,
+                    target,
                     Some(&col.name),
                     None,
                     kind,
                     None,
                     Some(col.data_type.clone()),
-                    Some(serde_json::to_value(col)?),
+                    serde_json::to_value(col)?,
                 );
             }
             for col in &object.columns.removed {
                 self.add_detailed(
-                    &object.id,
+                    target,
                     Some(&col.name),
                     None,
                     "column-removed",
                     Some(col.data_type.clone()),
                     None,
-                    Some(serde_json::to_value(col)?),
+                    serde_json::to_value(col)?,
                 );
             }
             for col in &object.columns.changed {
                 if col.old.data_type != col.new.data_type {
                     self.add_detailed(
-                        &object.id,
+                        target,
                         Some(&col.name),
                         None,
                         "column-type-changed",
                         Some(col.old.data_type.clone()),
                         Some(col.new.data_type.clone()),
-                        Some(json!({"old": &col.old, "new": &col.new})),
+                        json!({"old": &col.old, "new": &col.new}),
                     );
                 }
                 if col.old.nullable != col.new.nullable {
                     self.add_detailed(
-                        &object.id,
+                        target,
                         Some(&col.name),
                         None,
                         "column-nullability-changed",
                         Some(col.old.nullable.to_string()),
                         Some(col.new.nullable.to_string()),
-                        Some(json!({"old": &col.old, "new": &col.new})),
+                        json!({"old": &col.old, "new": &col.new}),
                     );
                 }
                 if col.old.default != col.new.default {
                     self.add_detailed(
-                        &object.id,
+                        target,
                         Some(&col.name),
                         None,
                         "column-default-changed",
                         col.old.default.clone(),
                         col.new.default.clone(),
-                        Some(json!({"old": &col.old, "new": &col.new})),
+                        json!({"old": &col.old, "new": &col.new}),
                     );
                 }
                 if col.old.pk_position != col.new.pk_position || col.old.ordinal != col.new.ordinal
                 {
                     self.add_detailed(
-                        &object.id,
+                        target,
                         Some(&col.name),
                         None,
                         "column-position-or-key-changed",
                         None,
                         None,
-                        Some(json!({"old": &col.old, "new": &col.new})),
+                        json!({"old": &col.old, "new": &col.new}),
                     );
                 }
             }
@@ -235,28 +302,28 @@ impl Changes<'_> {
                 || !object.constraints.changed.is_empty()
             {
                 self.add_detailed(
-                    &object.id,
+                    target,
                     None,
                     None,
                     "constraints-changed",
                     None,
                     None,
-                    Some(json!({
+                    json!({
                         "added": &object.constraints.added,
                         "removed": &object.constraints.removed,
                         "changed": &object.constraints.changed,
-                    })),
+                    }),
                 );
             }
             if !object.indexes.removed.is_empty() || !object.indexes.changed.is_empty() {
                 self.add_detailed(
-                    &object.id,
+                    target,
                     None,
                     None,
                     "indexes-changed",
                     None,
                     None,
-                    Some(indexes_detail(&object.indexes)),
+                    indexes_detail(&object.indexes),
                 );
             } else if !object.indexes.added.is_empty() {
                 let kind = if object.indexes.added.iter().any(|index| index.unique) {
@@ -265,13 +332,13 @@ impl Changes<'_> {
                     "index-added"
                 };
                 self.add_detailed(
-                    &object.id,
+                    target,
                     None,
                     None,
                     kind,
                     None,
                     None,
-                    Some(indexes_detail(&object.indexes)),
+                    indexes_detail(&object.indexes),
                 );
             }
             if !object.triggers.added.is_empty()
@@ -279,61 +346,116 @@ impl Changes<'_> {
                 || !object.triggers.changed.is_empty()
             {
                 self.add_detailed(
-                    &object.id,
+                    target,
                     None,
                     None,
                     "triggers-changed",
                     None,
                     None,
-                    Some(json!({
+                    json!({
                         "added": &object.triggers.added,
                         "removed": &object.triggers.removed,
                         "changed": &object.triggers.changed,
-                    })),
+                    }),
                 );
             }
             if object.body_changed {
-                self.definition(&object.id, None);
+                // 테이블 DDL은 몸체 분석 대상이 아니라 그래프에 해시가 없다. 원문 해시가 없으면 서로 다른
+                // DDL 변경이 같은 fingerprint가 되어 한 번의 승인이 다음 변경까지 덮는다.
+                let detail = raw_bodies(&self.old, &self.new, target);
+                self.definition_with_detail(target, None, detail);
             }
         }
         for routine in &diff.routines.changed {
             if routine.body_changed || routine.language.is_some() || routine.kind.is_some() {
+                let target = Target::changed(routine.old_id.as_deref(), &routine.id);
+                let detail = json!({
+                    "kind": &routine.kind,
+                    "language": &routine.language,
+                    "bodyChanged": routine.body_changed,
+                    "rawBody": raw_bodies(&self.old, &self.new, target),
+                });
                 self.definition_with_detail(
-                    &routine.id,
+                    target,
                     routine.kind.as_ref().map(|k| k.old.as_str()),
-                    Some(json!({
-                        "kind": &routine.kind,
-                        "language": &routine.language,
-                        "bodyChanged": routine.body_changed,
-                    })),
+                    detail,
                 );
             }
         }
-        let mut dependency_details: BTreeMap<VertexId, (Vec<Value>, Vec<Value>)> = BTreeMap::new();
-        // 바뀐 행이 많아도 행마다 스키마 전체를 훑지 않게 그래프마다 색인 하나를 쓴다.
-        let mut before_references = source::dependencies::ReferenceIndex::new(self.before);
-        let mut after_references = source::dependencies::ReferenceIndex::new(self.after);
+        // 변경이 속한 정점과 스냅샷 → 소유 객체의 (이전 id, 새 id), 추가된 행, 사라진 행.
+        type Rows = ((Option<String>, Option<String>), Vec<Value>, Vec<Value>);
+        let mut dependency_details: BTreeMap<(VertexId, Snapshot), Rows> = BTreeMap::new();
+        // 의존 행이 바뀌지 않았으면 두 문서를 다시 짝짓지 않는다.
+        let changed = !diff.dependencies.added.is_empty() || !diff.dependencies.removed.is_empty();
+        let old_ids = if changed {
+            source::diff::corresponding_ids(old, new)
+        } else {
+            BTreeMap::new()
+        };
+        let new_ids: BTreeMap<&String, &String> =
+            old_ids.iter().map(|(new, old)| (old, new)).collect();
         for (added, dependencies) in [
             (true, &diff.dependencies.added),
             (false, &diff.dependencies.removed),
         ] {
             for dependency in dependencies {
-                let id = before_references
-                    .resolve(old, &dependency.source)
-                    .or_else(|| after_references.resolve(new, &dependency.source));
-                if let Some(id) = id {
-                    let values = if added {
-                        &mut dependency_details.entry(id).or_default().0
+                let member = dependency.source.member.as_deref();
+                // 행이 실제로 있는 문서에서 원천을 먼저 확정한다. 시그니처를 생략한 참조는 오버로드가 달라진
+                // 다른 문서에서 다른 함수로 풀리거나 모호하다. 그 뒤 diff의 대응으로 이전 정점을 찾는다.
+                let owners = if added {
+                    self.after_references
+                        .resolve_object(new, &dependency.source)
+                        .map(|id| {
+                            let old = old_ids.get(id.as_str()).filter(|old| {
+                                let kind =
+                                    |graph: &Graph, id: &VertexId| graph.vertex(id).map(|v| v.kind);
+                                // 같은 id를 다른 종류의 객체가 이어받았으면 새 객체로 본다.
+                                kind(self.before, &VertexId::from_raw(old)) == kind(self.after, &id)
+                            });
+                            (old.cloned(), Some(id.as_str().to_owned()))
+                        })
+                } else {
+                    self.before_references
+                        .resolve_object(old, &dependency.source)
+                        .map(|id| {
+                            let id = id.as_str().to_owned();
+                            let new = new_ids.get(&id).map(|new| (*new).clone());
+                            (Some(id), new)
+                        })
+                };
+                let vertex = |references: &mut ReferenceIndex<'_>, id: &Option<String>| {
+                    let id = VertexId::from_raw(id.as_ref()?);
+                    match member {
+                        Some(member) => references.member(&id, member),
+                        None => Some(id),
+                    }
+                };
+                let target = owners.and_then(|owners| {
+                    vertex(&mut self.before_references, &owners.0)
+                        .map(|id| (id, Snapshot::Before))
+                        .or_else(|| {
+                            vertex(&mut self.after_references, &owners.1)
+                                .map(|id| (id, Snapshot::After))
+                        })
+                        .map(|key| (key, owners))
+                });
+                if let Some((key, owners)) = target {
+                    let rows = dependency_details
+                        .entry(key)
+                        .or_insert_with(|| (owners, Vec::new(), Vec::new()));
+                    let values = if added { &mut rows.1 } else { &mut rows.2 };
+                    let (structures, references) = if added {
+                        (&self.new, &mut self.after_references)
                     } else {
-                        &mut dependency_details.entry(id).or_default().1
+                        (&self.old, &mut self.before_references)
                     };
-                    values.push(serde_json::to_value(dependency)?);
+                    values.push(dependency_detail(dependency, structures, references)?);
                 } else {
                     self.notes.push(format!("changed catalog dependency source '{}.{}' could not be resolved to a graph vertex",dependency.source.schema,dependency.source.name));
                 }
             }
         }
-        for (id, (mut added, mut removed)) in dependency_details {
+        for ((id, snapshot), (owners, mut added, mut removed)) in dependency_details {
             sort_json_values(&mut added);
             sort_json_values(&mut removed);
             let change = Change {
@@ -341,34 +463,58 @@ impl Changes<'_> {
                 kind: "catalog-dependencies-changed".into(),
                 before: None,
                 after: None,
+                snapshot,
             };
-            self.details
-                .insert(change.clone(), json!({"added": added, "removed": removed}));
-            self.items.push(change);
+            let target = Target {
+                before: owners.0.as_deref(),
+                after: owners.1.as_deref(),
+            };
+            self.record(change, target, json!({"added": added, "removed": removed}));
         }
         Ok(())
     }
 
-    fn definition(&mut self, id: &str, kind: Option<&str>) {
-        self.definition_with_detail(id, kind, None);
-    }
-
-    fn definition_with_detail(&mut self, id: &str, kind: Option<&str>, detail: Option<Value>) {
-        let hash = |graph: &Graph| {
-            root_id(graph, id, kind)
+    fn definition_with_detail(&mut self, target: Target<'_>, kind: Option<&str>, detail: Value) {
+        let hash = |graph: &Graph, id: Option<&str>| {
+            id.and_then(|id| root_id(graph, id, kind))
                 .and_then(|id| graph.analysis().get(&id))
                 .and_then(|a| a.body_hash.clone())
         };
         self.add_detailed(
-            id,
+            target,
             None,
             kind,
             "definition-changed",
-            hash(self.before),
-            hash(self.after),
+            hash(self.before, target.before),
+            hash(self.after, target.after),
             detail,
         );
     }
+}
+
+/// 의존 행과 그 행이 있는 문서에서 푼 대상의 정체.
+///
+/// 행은 대상의 시그니처나 종류를 생략할 수 있다. 원문만 담으면 `f(integer)`를 가리킨 행의 승인이 다른 문서에서
+/// `f(text)`를 가리키는 같은 철자의 행까지 덮는다. 풀리지 않은 대상은 null이고 비교는 불완전하다고 보고된다.
+fn dependency_detail(
+    dependency: &source::document::CatalogDependency,
+    structures: &Structures<'_>,
+    references: &mut ReferenceIndex<'_>,
+) -> Result<Value> {
+    let target = &dependency.target;
+    let resolved = references
+        .resolve_object(structures.document, target)
+        .filter(|id| match &target.member {
+            Some(member) => references.member(id, member).is_some(),
+            None => true,
+        })
+        .map(|id| json!({"object": structures.owner(id.as_str()), "member": target.member}));
+    let mut row = dependency.clone();
+    for end in [&mut row.source, &mut row.target] {
+        end.signature =
+            schemagraph_core::normalized_signature(end.signature.as_deref()).map(str::to_owned);
+    }
+    Ok(json!({"row": serde_json::to_value(row)?, "target": resolved}))
 }
 
 fn index_detail(index: &source::document::IndexDoc) -> Value {
@@ -386,6 +532,14 @@ fn text_hash(text: Option<&String>) -> Option<String> {
     let text = text?;
     let digest = Sha256::digest(text.as_bytes());
     Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// 변경 전후 문서 원문의 몸체 해시. 없는 몸체는 null이라 "없음 → 있음"도 구분된다.
+fn raw_bodies(before: &Structures<'_>, after: &Structures<'_>, target: Target<'_>) -> Value {
+    json!({
+        "before": target.before.and_then(|id| before.raw_body_hash(id)),
+        "after": target.after.and_then(|id| after.raw_body_hash(id)),
+    })
 }
 
 fn sort_json_values(values: &mut [Value]) {
@@ -414,14 +568,7 @@ fn body_hash(graph: &Graph, id: &str, kind: Option<&str>) -> Option<String> {
 /// 훑어 id → 항목 맵을 만들고, 그 뒤로는 조회만 한다.
 struct Structures<'a> {
     document: &'a source::CatalogDocument,
-    entries: OnceCell<BTreeMap<String, Structure<'a>>>,
-}
-
-/// id가 가리키는 문서 항목.
-#[derive(Clone, Copy)]
-enum Structure<'a> {
-    Object(&'a source::document::ObjectDoc),
-    Routine(&'a source::document::RoutineDoc),
+    entries: OnceCell<BTreeMap<String, IdentifiedItem<'a>>>,
 }
 
 impl<'a> Structures<'a> {
@@ -433,67 +580,81 @@ impl<'a> Structures<'a> {
         }
     }
 
+    fn identified(&self, id: &str) -> Option<&IdentifiedItem<'a>> {
+        self.entries
+            .get_or_init(|| structure_entries(self.document))
+            .get(id)
+    }
+
+    fn entry(&self, id: &str) -> Option<DocumentItem<'a>> {
+        self.identified(id).map(|identified| identified.item)
+    }
+
+    /// 변경이 속한 객체나 routine의 정체. 충돌로 붙은 `@kind`가 아닌 카탈로그의 이름과 종류를 적는다.
+    fn owner(&self, id: &str) -> Value {
+        match self.identified(id).map(|found| (found.schema, found.item)) {
+            Some((schema, DocumentItem::Object(object))) => json!({
+                "schema": schema,
+                "name": object.name,
+                "kind": object.kind,
+            }),
+            Some((schema, DocumentItem::Routine(routine))) => json!({
+                "schema": schema,
+                "name": routine.name,
+                "kind": routine.kind,
+                "memberOf": routine.member_of,
+                "signature": source::diff::normalized_signature(routine),
+                "language": routine.language,
+            }),
+            None => Value::Null,
+        }
+    }
+
+    /// 문서에 실린 몸체 원문의 해시. 분석하지 않는 몸체(테이블 DDL)도 담는다.
+    fn raw_body_hash(&self, id: &str) -> Option<String> {
+        text_hash(match self.entry(id)? {
+            DocumentItem::Object(object) => object.body.as_ref(),
+            DocumentItem::Routine(routine) => routine.body.as_ref(),
+        })
+    }
+
     /// 실제 object/routine 구조를 fingerprint에 넣되 usage와 시각적 관측값은 제외한다.
     fn detail(&self, graph: &Graph, id: &str) -> Value {
-        let entries = self
-            .entries
-            .get_or_init(|| structure_entries(self.document));
-        match entries.get(id) {
-            Some(Structure::Object(object)) => json!({
+        match self.entry(id) {
+            Some(DocumentItem::Object(object)) => json!({
                 "id": id,
                 "kind": object.kind,
                 "bodyHash": body_hash(graph, id, None),
+                "rawBodyHash": text_hash(object.body.as_ref()),
                 "columns": &object.columns,
                 "constraints": &object.constraints,
                 "indexes": object.indexes.iter().map(index_detail).collect::<Vec<_>>(),
                 "triggers": object.triggers.iter().map(trigger_detail).collect::<Vec<_>>(),
             }),
-            Some(Structure::Routine(routine)) => json!({
+            Some(DocumentItem::Routine(routine)) => json!({
                 "id": id,
                 "kind": routine.kind,
                 "language": routine.language,
-                "signature": routine.signature,
+                "signature": source::diff::normalized_signature(routine),
                 "memberOf": routine.member_of,
                 "source": routine.source,
                 "bodyHash": body_hash(graph, id, Some(&routine.kind)),
+                "rawBodyHash": text_hash(routine.body.as_ref()),
             }),
             None => json!({"id": id}),
         }
     }
 }
 
-/// 문서의 객체 id와 routine의 기본·`name@kind` id를 항목에 잇는다.
+/// 문서의 객체와 routine을 diff가 보고하는 정점 id에 잇는다.
 ///
-/// 스키마 순서대로 객체를 먼저, 그 스키마의 routine을 다음에 넣고 같은 id는 먼저 넣은 항목을
-/// 지킨다. 그래서 문서를 앞에서부터 훑어 처음 일치한 항목을 고르던 때와 같은 항목이 나온다.
-fn structure_entries(document: &source::CatalogDocument) -> BTreeMap<String, Structure<'_>> {
+/// 식별자가 같은 중복 기록만 id를 나눠 갖는다. 그때는 문서에서 먼저 나온 기록을 쓴다.
+fn structure_entries(document: &source::CatalogDocument) -> BTreeMap<String, IdentifiedItem<'_>> {
     let mut entries = BTreeMap::new();
-    for schema in &document.schemas {
-        for object in &schema.objects {
-            #[cfg(test)]
-            work::visited(1);
-            let id = VertexId::object(&schema.name, &object.name);
-            entries
-                .entry(id.as_str().to_owned())
-                .or_insert(Structure::Object(object));
-        }
-        for routine in &schema.routines {
-            #[cfg(test)]
-            work::visited(1);
-            let base = VertexId::routine(
-                &schema.name,
-                routine.member_of.as_deref(),
-                &routine.name,
-                routine.signature.as_deref(),
-            );
-            let renamed = format!("{}@{}", base.as_str(), routine.kind);
-            entries
-                .entry(base.as_str().to_owned())
-                .or_insert(Structure::Routine(routine));
-            entries
-                .entry(renamed)
-                .or_insert(Structure::Routine(routine));
-        }
+    for item in source::diff::identified_items(document) {
+        #[cfg(test)]
+        work::visited(1);
+        entries.entry(item.id.clone()).or_insert(item);
     }
     entries
 }
@@ -588,7 +749,7 @@ pub(crate) fn run_with_options(options: ReviewOptions<'_>) -> Result<i32> {
     let diff = source::diff::diff_documents(&old, &new);
     let mut notes = source::context::comparison_notes(&old, &new);
     for (label, document, graph) in [("before", &old, &before), ("after", &new, &after)] {
-        let mut references = source::dependencies::ReferenceIndex::new(graph);
+        let mut references = ReferenceIndex::new(graph);
         let missing = document
             .dependencies
             .iter()
@@ -601,18 +762,12 @@ pub(crate) fn run_with_options(options: ReviewOptions<'_>) -> Result<i32> {
             notes.push(format!("{label} snapshot has {missing} catalog dependency records with uncollected or ambiguous endpoints"));
         }
     }
-    let mut changes = Changes {
-        before: &before,
-        after: &after,
-        items: vec![],
-        details: BTreeMap::new(),
-        notes,
-    };
-    changes.collect(&diff, &old, &new)?;
+    let mut changes = Changes::new((&old, &before), (&new, &after), notes);
+    changes.collect(&diff)?;
     let all_changes = changes.items.clone();
     let details = changes.details.clone();
     let comparison_notes = changes.notes.clone();
-    let report = schemagraph_analysis::review::review_with_cancellation(
+    let mut report = schemagraph_analysis::review::review_with_cancellation(
         &before,
         &after,
         all_changes.clone(),
@@ -624,6 +779,16 @@ pub(crate) fn run_with_options(options: ReviewOptions<'_>) -> Result<i32> {
     );
     if cancel.load(Ordering::Relaxed) {
         return Ok(130);
+    }
+    let duplicates =
+        source::codec::duplicate_identities(&old) + source::codec::duplicate_identities(&new);
+    if duplicates > 0 {
+        // 식별자가 같은 항목은 어느 것이 바뀌었는지 이름으로 가릴 수 없다. 변경 0건을 완전한 비교로 내지 않는다.
+        report.complete = false;
+        report.limitations.push(format!(
+            "across both snapshots, {duplicates} catalog records share an identity with another record; changes among them may be missing or misattributed"
+        ));
+        report.limitations.sort();
     }
     let policy = policy_path.map(review_policy::load_policy).transpose()?;
     let baseline = baseline_path
@@ -804,54 +969,8 @@ mod tests {
         .unwrap()
     }
 
-    /// 색인 도입 전의 구조 상세 — 항목마다 문서를 앞에서부터 훑는다.
-    fn linear_structure_detail(
-        document: &source::CatalogDocument,
-        graph: &Graph,
-        id: &str,
-    ) -> Value {
-        for schema in &document.schemas {
-            for object in &schema.objects {
-                if VertexId::object(&schema.name, &object.name).as_str() == id {
-                    return json!({
-                        "id": id,
-                        "kind": object.kind,
-                        "bodyHash": body_hash(graph, id, None),
-                        "columns": &object.columns,
-                        "constraints": &object.constraints,
-                        "indexes": object.indexes.iter().map(index_detail).collect::<Vec<_>>(),
-                        "triggers": object.triggers.iter().map(trigger_detail).collect::<Vec<_>>(),
-                    });
-                }
-            }
-            for routine in &schema.routines {
-                let base = VertexId::routine(
-                    &schema.name,
-                    routine.member_of.as_deref(),
-                    &routine.name,
-                    routine.signature.as_deref(),
-                );
-                let candidate = base.as_str();
-                let renamed = format!("{candidate}@{}", routine.kind);
-                if id != candidate && id != renamed {
-                    continue;
-                }
-                return json!({
-                    "id": id,
-                    "kind": routine.kind,
-                    "language": routine.language,
-                    "signature": routine.signature,
-                    "memberOf": routine.member_of,
-                    "source": routine.source,
-                    "bodyHash": body_hash(graph, id, Some(&routine.kind)),
-                });
-            }
-        }
-        json!({"id": id})
-    }
-
     #[test]
-    fn indexed_structure_details_match_the_first_linear_match() {
+    fn structure_details_follow_the_graph_vertex_ids() {
         // 같은 id의 객체와 routine, `@kind` 분리 id, overload, 패키지 멤버, 알 수 없는 kind,
         // 같은 이름의 스키마 두 개, escape가 필요한 이름을 한 문서에 섞는다.
         let document: source::CatalogDocument = serde_json::from_value(json!({
@@ -885,32 +1004,33 @@ mod tests {
         .unwrap();
         let graph = super::super::analyze_document(&document, false);
         let structures = Structures::new(&document);
-        let mut ids: Vec<String> = structure_entries(&document).into_keys().collect();
-        ids.extend(
-            [
-                "s.nope",
-                "",
-                "s.f@table",
-                "s.t@function",
-                "o.f@function",
-                "s.dup@table",
-            ]
-            .map(str::to_owned),
-        );
-        for id in &ids {
-            assert_eq!(
-                structures.detail(&graph, id),
-                linear_structure_detail(&document, &graph, id),
-                "{id}"
-            );
+        // 색인의 id는 모두 그래프의 정점이고, 정점의 종류가 항목의 종류와 같다.
+        for (id, IdentifiedItem { item, .. }) in structure_entries(&document) {
+            let vertex = graph.vertex(&VertexId::from_raw(&id)).unwrap();
+            let kind = match item {
+                DocumentItem::Object(object) => match object.kind.as_str() {
+                    "view" => VertexKind::View,
+                    _ => VertexKind::Table,
+                },
+                DocumentItem::Routine(routine) => match routine.kind.as_str() {
+                    "procedure" => VertexKind::Procedure,
+                    "package" => VertexKind::Package,
+                    _ => VertexKind::Function,
+                },
+            };
+            assert_eq!(vertex.kind, kind, "{id}");
+        }
+        for id in ["s.nope", "", "s.f@table", "o.f@function", "s.agg@aggregate"] {
+            assert_eq!(structures.detail(&graph, id), json!({"id": id}));
         }
         // 객체가 같은 id의 routine보다, 앞 스키마의 항목이 뒤 스키마의 항목보다 먼저다.
         assert_eq!(structures.detail(&graph, "s.f")["kind"], "table");
         assert_eq!(structures.detail(&graph, "s.f@function")["language"], "sql");
         assert_eq!(structures.detail(&graph, "s.dup")["language"], "sql");
+        assert_eq!(structures.detail(&graph, "s.agg")["kind"], "aggregate");
         assert_eq!(
-            structures.detail(&graph, "s.agg@aggregate")["kind"],
-            "aggregate"
+            structures.detail(&graph, "s.f@procedure")["language"],
+            "plsql"
         );
     }
 
@@ -920,23 +1040,17 @@ mod tests {
         for (old, new) in [(&empty, &full), (&full, &empty)] {
             let before = super::super::analyze_document(old, false);
             let after = super::super::analyze_document(new, false);
-            let mut changes = Changes {
-                before: &before,
-                after: &after,
-                items: vec![],
-                details: BTreeMap::new(),
-                notes: vec![],
-            };
+            let mut changes = Changes::new((old, &before), (new, &after), vec![]);
             work::take_visited();
             changes
-                .collect(&source::diff::diff_documents(old, new), old, new)
+                .collect(&source::diff::diff_documents(old, new))
                 .unwrap();
             let visited = work::take_visited();
             assert_eq!(changes.items.len(), 250, "{:?}", changes.notes);
             assert!(changes
                 .items
                 .iter()
-                .all(|change| changes.details[change]["kind"].is_string()));
+                .all(|change| changes.details[change]["change"]["kind"].is_string()));
             // 항목마다 문서를 처음부터 훑으면 변경 수 × 객체 수가 된다.
             assert!(
                 visited <= 250,
@@ -951,15 +1065,9 @@ mod tests {
         new.dependencies.push(serde_json::from_value(serde_json::json!({"source":{"schema":"app","name":"f","signature":"integer","kind":"function"},"target":{"schema":"app","name":"t","kind":"table"},"catalog":"pg_depend","dependency_type":"n"})).unwrap());
         let before = super::super::analyze_document(&old, false);
         let after = super::super::analyze_document(&new, false);
-        let mut changes = Changes {
-            before: &before,
-            after: &after,
-            items: vec![],
-            details: BTreeMap::new(),
-            notes: vec![],
-        };
+        let mut changes = Changes::new((&old, &before), (&new, &after), vec![]);
         changes
-            .collect(&source::diff::diff_documents(&old, &new), &old, &new)
+            .collect(&source::diff::diff_documents(&old, &new))
             .unwrap();
         assert!(changes.notes.is_empty(), "{:?}", changes.notes);
         assert!(changes
@@ -989,15 +1097,9 @@ mod tests {
         .unwrap();
         let before = super::super::analyze_document(&old, false);
         let after = super::super::analyze_document(&new, false);
-        let mut changes = Changes {
-            before: &before,
-            after: &after,
-            items: vec![],
-            details: BTreeMap::new(),
-            notes: vec![],
-        };
+        let mut changes = Changes::new((&old, &before), (&new, &after), vec![]);
         changes
-            .collect(&source::diff::diff_documents(&old, &new), &old, &new)
+            .collect(&source::diff::diff_documents(&old, &new))
             .unwrap();
         let change = changes
             .items
@@ -1005,7 +1107,7 @@ mod tests {
             .find(|change| change.kind == "indexes-changed")
             .unwrap();
         assert!(change.before.is_none() && change.after.is_none());
-        let detail = changes.details.get(change).unwrap();
+        let detail = &changes.details.get(change).unwrap()["change"];
         assert!(detail["changed"][0]["old"].get("usage").is_none());
         assert!(detail["changed"][0]["new"].get("usage").is_none());
         let first = review_policy::fingerprint(change, Some(detail), &old, &new);
@@ -1015,9 +1117,58 @@ mod tests {
         assert_ne!(first, second);
         for kind in ["constraints-changed", "triggers-changed"] {
             let structural = changes.items.iter().find(|item| item.kind == kind).unwrap();
-            let structural_detail = changes.details.get(structural).unwrap();
+            let structural_detail = &changes.details.get(structural).unwrap()["change"];
             assert!(structural_detail.get("usage").is_none());
         }
+    }
+
+    #[test]
+    fn a_foreign_key_that_shares_its_name_is_reviewed_on_its_own() {
+        // MariaDB는 한 테이블에서 UNIQUE와 FK가 같은 이름을 쓸 수 있다.
+        let document = |foreign_key: Option<&str>| -> source::CatalogDocument {
+            let mut constraints =
+                vec![serde_json::json!({"name":"dup","kind":"unique","columns":["a"]})];
+            constraints.extend(foreign_key.map(|table| {
+                serde_json::json!({"name":"dup","kind":"fk","columns":["a"],
+                    "referenced":{"table":table,"columns":["id"]}})
+            }));
+            let table = |name: &str, column: &str, constraints: serde_json::Value| {
+                serde_json::json!({"name":name,"kind":"table","columns":[{"name":column,
+                    "data_type":"int","nullable":false,"ordinal":1,"pk_position":0}],
+                    "constraints":constraints,"indexes":[],"triggers":[]})
+            };
+            serde_json::from_value(serde_json::json!({
+                "version":1, "reader":"test", "dialect":"mysql", "limitations":[],
+                "schemas":[{"name":"app","routines":[],"objects":[
+                    table("p", "id", serde_json::json!([])),
+                    table("q", "id", serde_json::json!([])),
+                    table("t", "a", constraints.into())
+                ]}]
+            }))
+            .unwrap()
+        };
+        let review = |old: &source::CatalogDocument, new: &source::CatalogDocument| {
+            let before = super::super::analyze_document(old, false);
+            let after = super::super::analyze_document(new, false);
+            let mut changes = Changes::new((old, &before), (new, &after), vec![]);
+            changes
+                .collect(&source::diff::diff_documents(old, new))
+                .unwrap();
+            let change = changes
+                .items
+                .iter()
+                .find(|change| change.kind == "constraints-changed")
+                .map(|change| changes.details[change]["change"].clone());
+            change.unwrap_or_default()
+        };
+        let dropped = review(&document(Some("p")), &document(None));
+        assert_eq!(dropped["removed"][0]["kind"], "fk", "{dropped}");
+        assert_eq!(dropped["changed"], serde_json::json!([]));
+        let retargeted = review(&document(Some("p")), &document(Some("q")));
+        assert_eq!(retargeted["changed"][0]["name"], "dup", "{retargeted}");
+        assert_eq!(retargeted["changed"][0]["old"]["referenced"]["table"], "p");
+        assert_eq!(retargeted["changed"][0]["new"]["referenced"]["table"], "q");
+        assert!(review(&document(Some("p")), &document(Some("p"))).is_null());
     }
 
     #[test]
@@ -1047,22 +1198,16 @@ mod tests {
         new.dependencies = vec![dependency("t"), dependency("v")];
         let before = super::super::analyze_document(&old, false);
         let after = super::super::analyze_document(&new, false);
-        let mut changes = Changes {
-            before: &before,
-            after: &after,
-            items: vec![],
-            details: BTreeMap::new(),
-            notes: vec![],
-        };
+        let mut changes = Changes::new((&old, &before), (&new, &after), vec![]);
         changes
-            .collect(&source::diff::diff_documents(&old, &new), &old, &new)
+            .collect(&source::diff::diff_documents(&old, &new))
             .unwrap();
         let change = changes
             .items
             .iter()
             .find(|change| change.kind == "catalog-dependencies-changed")
             .unwrap();
-        let detail = changes.details.get(change).unwrap();
+        let detail = &changes.details.get(change).unwrap()["change"];
         assert_eq!(detail["added"].as_array().unwrap().len(), 1);
         assert_eq!(detail["removed"].as_array().unwrap().len(), 1);
         let forward = review_policy::fingerprint(change, Some(detail), &old, &new);
@@ -1096,22 +1241,16 @@ mod tests {
         .unwrap();
         let before = super::super::analyze_document(&old, false);
         let after = super::super::analyze_document(&new, false);
-        let mut changes = Changes {
-            before: &before,
-            after: &after,
-            items: vec![],
-            details: BTreeMap::new(),
-            notes: vec![],
-        };
+        let mut changes = Changes::new((&old, &before), (&new, &after), vec![]);
         changes
-            .collect(&source::diff::diff_documents(&old, &new), &old, &new)
+            .collect(&source::diff::diff_documents(&old, &new))
             .unwrap();
         let object = changes
             .items
             .iter()
             .find(|change| change.id.as_str() == "app.users")
             .unwrap();
-        let object_detail = changes.details.get(object).unwrap();
+        let object_detail = &changes.details.get(object).unwrap()["change"];
         assert_eq!(object_detail["columns"].as_array().unwrap().len(), 1);
         assert!(object_detail["indexes"][0].get("usage").is_none());
         let routine = changes
@@ -1119,7 +1258,7 @@ mod tests {
             .iter()
             .find(|change| change.id.as_str() == "app.f(integer)")
             .unwrap();
-        assert!(changes.details.get(routine).unwrap()["bodyHash"].is_string());
+        assert!(changes.details.get(routine).unwrap()["change"]["bodyHash"].is_string());
     }
 
     #[test]
@@ -1142,22 +1281,16 @@ mod tests {
         .unwrap();
         let before = super::super::analyze_document(&old, false);
         let after = super::super::analyze_document(&new, false);
-        let mut changes = Changes {
-            before: &before,
-            after: &after,
-            items: vec![],
-            details: BTreeMap::new(),
-            notes: vec![],
-        };
+        let mut changes = Changes::new((&old, &before), (&new, &after), vec![]);
         changes
-            .collect(&source::diff::diff_documents(&old, &new), &old, &new)
+            .collect(&source::diff::diff_documents(&old, &new))
             .unwrap();
         let change = changes
             .items
             .iter()
             .find(|change| change.kind == "definition-changed")
             .unwrap();
-        let detail = changes.details.get(change).unwrap();
+        let detail = &changes.details.get(change).unwrap()["change"];
         assert_eq!(detail["language"]["old"], "sql");
         assert_eq!(detail["language"]["new"], "plpgsql");
     }

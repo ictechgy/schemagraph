@@ -136,8 +136,14 @@ without a limitation, just as an edge is not drawn when one of its ends has no
 vertex there. For example, functions are object-level vertices, so in
 `graph --level column` a trigger's analysis keeps its diagnostics but lists no
 function candidates, the same way an edge from the trigger to a function is not
-drawn at that level. `dead` reads the unprojected graph and always sees every
-candidate.
+drawn at that level. In `--level object`, diagnostics with candidates on a column
+or trigger move to the analysis of the object that owns it, so `dead` on a saved
+object-level graph still sees every candidate. A view with triggers keeps one
+`fires` edge to itself in `--level object`: the trigger vertices are gone, but
+they still keep the view, and what they call, in use. `cycles` and `rules` do
+not count that edge. A function that a column default calls, or may call, stays
+in use even when the view that owns the column is a candidate, as it does in the
+full graph.
 
 These are reachability facts, not permission to delete database objects. A
 missing usage record is different from observed zero activity; neither is an
@@ -251,7 +257,9 @@ schemagraph scan --document catalog.json --sql-dir ./queries --query-schema main
 SQL files become `query` vertices named from their relative paths. The collector
 preserves UTF-8 SQL and relative source paths; the Rust parser resolves dependencies.
 Files are read recursively in sorted order. Symlinks, `.git`, `target`, `build`,
-and `node_modules` are excluded. A failed read or invalid file leaves the input
+and `node_modules` are excluded, and a limitation counts the skipped links and
+build directories. A directory with more than 64 levels, 20,000 SQL files, or
+256 MiB of SQL is refused. A failed read or invalid file leaves the input
 document unchanged. Exporting query records requires catalog version 2 and the
 `external-queries-v1` required feature; the example selects v2 automatically.
 
@@ -537,7 +545,8 @@ rejected without `--format language-traversal`. MCP tools keep the default JSON.
   `symbol.usr`; `symbol.usr` and `symbol.qualifiedName` hold the same value.
   `roots[].id` is the resolved vertex id even when the subject was given as a
   short name, and `roots` keeps the command-line order: `reached[].roots`
-  refers to those positions.
+  refers to those positions. A subject that names the same vertex as an earlier
+  one is listed once, and a `duplicate-root:` limitation records it.
 - `reached` lists every vertex reached from at least one root other than
   itself, **including roots**. `impact public.User public.Account` lists
   `Account` when it references `User`, and passing every table of a database
@@ -551,12 +560,11 @@ rejected without `--format language-traversal`. MCP tools keep the default JSON.
   id). Its `via` is still an adjacent vertex, but that vertex's own `depth` may
   be smaller than `depth - 1` when the listed root reaches it more directly;
   use `path` for the exact chain from another root. `reached` is ordered by
-  `depth`, then id, so a list cut by `--max` keeps the nearest vertices and
+  `depth`, then id (compared by UTF-16 code units, as the consumer does), so a list cut by `--max` keeps the nearest vertices and
   every kept `via`.
 - `reached[].roots` lists every root that reaches the vertex within the
   requested depth, not only the nearest one, in ascending order. A root never
-  lists its own index (nor the index of a duplicate subject naming the same
-  vertex). It is capped at 64 indices per vertex (the smallest are kept); a cap
+  lists its own index. It is capped at 64 indices per vertex (the smallest are kept); a cap
   sets top-level `rootsTruncated: true`, otherwise the key is absent.
 - `relationships` lists every dependency edge kind the traversal saw arriving
   at the vertex, with the same meaning as a neighbor's `edges`: the union over
@@ -582,10 +590,15 @@ rejected without `--format language-traversal`. MCP tools keep the default JSON.
   per-root signal. Results for the resolved roots are complete unless another
   reason is also listed.
 - `truncated` is true when any `truncationReasons` exist (`result-limit`,
-  `visited-limit`, `edge-limit`, `cancelled`, `root-not-found`);
+  `visited-limit`, `edge-limit`, `depth-limit`, `cancelled`, `root-not-found`);
   `truncationReasons` is omitted when empty. After a budget stop or
   cancellation, `reached`, `roots`, `relationships`, and `via` are lower bounds
-  built from the edges examined.
+  built from the edges examined. `depth-limit` means that `--depth` cut a path,
+  so a vertex, or a root that reaches it, may be missing.
+- The document stays within what isthmus accepts: `--depth` above 128 is
+  treated as 128, `--max` above 100,000 as 100,000, and more than 10,000
+  subjects is an error. `facts` likewise fails instead of writing more than
+  100,000 facts; collect fewer schemas to stay below it.
 
 ## Share or serve a snapshot
 

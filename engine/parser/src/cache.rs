@@ -173,6 +173,24 @@ fn candidates_exist(graph: &Graph, analysis: &ObjectAnalysis) -> bool {
         .all(|candidate| graph.vertex(candidate).is_some())
 }
 
+/// 몸체 간선의 대상이 될 수 있는 정점 종류인가.
+///
+/// 같은 이름의 테이블이 생기면 시퀀스·함수의 id가 `@kind`로 옮겨 가고 원래 id는 테이블의 것이 된다.
+/// 지문이 이를 놓치더라도 테이블을 "호출"하는 간선은 복원하지 않는다.
+fn target_kind_fits(edge: EdgeKind, target: VertexKind) -> bool {
+    let routine = matches!(
+        target,
+        VertexKind::Function | VertexKind::Procedure | VertexKind::Package
+    );
+    match edge {
+        EdgeKind::UsesSequence => target == VertexKind::Sequence,
+        EdgeKind::UsesType => target == VertexKind::Type,
+        EdgeKind::Calls => routine,
+        EdgeKind::Reads | EdgeKind::Writes => !routine && target != VertexKind::Type,
+        _ => true,
+    }
+}
+
 /// 빌린 (from, to, kind) 간선 키.
 type KeyRef<'a> = (&'a VertexId, &'a VertexId, EdgeKind);
 
@@ -258,7 +276,9 @@ impl<'a> CachedKeys<'a> {
             && graph
                 .vertex(&edge.from)
                 .is_some_and(|vertex| owned || vertex.kind == VertexKind::Column)
-            && graph.vertex(&edge.to).is_some()
+            && graph
+                .vertex(&edge.to)
+                .is_some_and(|vertex| target_kind_fits(edge.kind, vertex.kind))
             && edge.kind.is_dependency()
             && !edge.evidence.is_empty()
             && edge
@@ -970,6 +990,242 @@ mod tests {
         assert!(!context.trusted);
     }
 
+    /// 정의문 머리의 표기를 하나하나 거르지 않는다 — 빠진 표기는 낡은 결과를 재사용한다.
+    #[test]
+    fn definition_spellings_use_conservative_cache_context() {
+        for (dialect, body) in [
+            ("sqlserver", "CREATE OR ALTER PROCEDURE main.mutate AS BEGIN DELETE FROM audit END"),
+            ("mysql", "CREATE DEFINER=`root`@`%` PROCEDURE mutate() BEGIN DELETE FROM audit; END"),
+            ("postgres", "CREATE /* c */ FUNCTION mutate() RETURNS void AS $$ DELETE FROM audit $$ LANGUAGE sql"),
+            ("postgres", "CREATE CONSTRAINT TRIGGER g AFTER INSERT ON audit FOR EACH ROW EXECUTE FUNCTION mutate()"),
+            ("oracle", "CREATE OR REPLACE EDITIONABLE PROCEDURE mutate IS BEGIN DELETE FROM audit; END;"),
+            ("postgres", "DO $$ BEGIN DELETE FROM audit; END $$"),
+            ("postgres", "DROP TABLE audit"),
+        ] {
+            let doc: CatalogDocument = serde_json::from_value(serde_json::json!({
+                "version":1,"dialect":dialect,"reader":"test","limitations":[],
+                "schemas":[{"name":"main","objects":[],"routines":[
+                    {"name":"mutate","kind":"procedure","language":"sql","body":body}]}]
+            }))
+            .unwrap();
+            let owner = VertexId::routine("main", None, "mutate", None);
+            let graph = schemagraph_source::graph::document_to_graph(&doc);
+            let context = crate::scope::cache_context(&doc, &graph, &owner, body);
+            assert!(!context.trusted, "{dialect}: {body}");
+        }
+    }
+
+    /// 관계 방문에 나오지 않는 이름(COPY 대상·시퀀스)과 다른 스키마의 동명 테이블도 결과를 정한다.
+    /// 문서가 바뀐 뒤의 warm 실행은 언제나 cold 실행과 같아야 한다.
+    #[test]
+    fn warm_results_follow_copy_targets_sequences_and_other_schemas() {
+        let object = |name: &str, kind: &str, columns: &[&str]| {
+            serde_json::json!({
+                "name":name,"kind":kind,"constraints":[],"indexes":[],"triggers":[],
+                "columns":columns.iter().enumerate().map(|(i, column)| serde_json::json!({
+                    "name":column,"data_type":"integer","nullable":true,"ordinal":i + 1,"pk_position":0
+                })).collect::<Vec<_>>()
+            })
+        };
+        let document = |body: &str,
+                        own: Vec<serde_json::Value>,
+                        other: Vec<serde_json::Value>|
+         -> CatalogDocument {
+            serde_json::from_value(serde_json::json!({
+                "version":1,"dialect":"postgres","reader":"test","limitations":[],
+                "schemas":[
+                    {"name":"main","objects":own,"routines":[
+                        {"name":"mutate","kind":"procedure","language":"sql","body":body}]},
+                    {"name":"other","routines":[],"objects":other}
+                ]
+            }))
+            .unwrap()
+        };
+        let items = |columns: &[&str]| object("items", "table", columns);
+        for (body, before, after) in [
+            (
+                "COPY items FROM STDIN",
+                (vec![items(&["id"])], vec![]),
+                (vec![items(&["id", "extra"])], vec![]),
+            ),
+            (
+                "COPY items TO STDOUT",
+                (vec![items(&["id"])], vec![]),
+                (vec![items(&["id", "extra"])], vec![]),
+            ),
+            (
+                "INSERT INTO items(id) VALUES (nextval('main.q'))",
+                (vec![items(&["id"])], vec![]),
+                (vec![items(&["id"]), object("q", "sequence", &[])], vec![]),
+            ),
+            (
+                "DELETE FROM items",
+                (vec![items(&["id"])], vec![]),
+                (vec![items(&["id"])], vec![items(&["id"])]),
+            ),
+        ] {
+            let documents = [
+                document(body, before.0, before.1),
+                document(body, after.0, after.1),
+            ];
+            let mut cache = ScopedMemoryCache::default();
+            let mut outcomes = Vec::new();
+            for doc in &documents {
+                let mut cold = schemagraph_source::graph::document_to_graph(doc);
+                let cold_result = crate::enrich_from_document(&mut cold, doc);
+                let mut warm = schemagraph_source::graph::document_to_graph(doc);
+                let warm_result = crate::enrich_with_cache(&mut warm, doc, Some(&mut cache));
+                assert_eq!(warm_result, cold_result, "{body}");
+                assert_eq!(warm.edges(), cold.edges(), "{body}");
+                assert_eq!(warm.analysis(), cold.analysis(), "{body}");
+                outcomes.push(format!("{:?} {:?}", cold.edges(), cold.analysis()));
+            }
+            assert_ne!(outcomes[0], outcomes[1], "{body}");
+        }
+    }
+
+    /// 두 문서를 차례로 읽으며 캐시를 이어 쓴 결과가 새로 분석한 결과와 늘 같은지 본다.
+    fn assert_warm_equals_cold(label: &str, documents: &[CatalogDocument]) -> Vec<Vec<String>> {
+        let mut cache = ScopedMemoryCache::default();
+        documents
+            .iter()
+            .map(|doc| {
+                let mut cold = schemagraph_source::graph::document_to_graph(doc);
+                let cold_result = crate::enrich_from_document(&mut cold, doc);
+                let mut warm = schemagraph_source::graph::document_to_graph(doc);
+                let warm_result = crate::enrich_with_cache(&mut warm, doc, Some(&mut cache));
+                assert_eq!(warm_result, cold_result, "{label}");
+                assert_eq!(warm.edges(), cold.edges(), "{label}");
+                assert_eq!(warm.analysis(), cold.analysis(), "{label}");
+                cold.edges()
+                    .iter()
+                    .map(|edge| format!("{:?} {} {}", edge.kind, edge.from, edge.to))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn cache_object(
+        name: &str,
+        kind: &str,
+        columns: &[&str],
+        body: Option<&str>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "name":name,"kind":kind,"constraints":[],"indexes":[],"triggers":[],"body":body,
+            "columns":columns.iter().enumerate().map(|(i, column)| serde_json::json!({
+                "name":column,"data_type":"integer","nullable":true,"ordinal":i + 1,"pk_position":0
+            })).collect::<Vec<_>>()
+        })
+    }
+
+    /// 경로를 선언하지 않은 routine의 COPY 대상이 다른 스키마에만 있어도 그 컬럼 구성이 결과를 정한다.
+    #[test]
+    fn warm_copy_follows_the_columns_of_a_table_in_another_schema() {
+        let document = |body: &str, columns: &[&str]| -> CatalogDocument {
+            serde_json::from_value(serde_json::json!({
+                "version":1,"dialect":"postgres","reader":"test","limitations":[],
+                "schemas":[
+                    {"name":"s","objects":[],"routines":[
+                        {"name":"p","kind":"procedure","language":"sql","body":body}]},
+                    {"name":"other","routines":[],"objects":[cache_object("items", "table", columns, None)]}
+                ]
+            }))
+            .unwrap()
+        };
+        for (body, changes) in [
+            ("COPY items FROM '/tmp/items.csv'", true),
+            ("COPY items(id, extra) FROM '/tmp/items.csv'", true),
+            ("COPY items(id) FROM '/tmp/items.csv'", false),
+            ("COPY items TO '/tmp/items.csv'", true),
+        ] {
+            let steps = assert_warm_equals_cold(
+                body,
+                &[
+                    document(body, &["id"]),
+                    document(body, &["id", "extra"]),
+                    document(body, &["extra", "id"]),
+                ],
+            );
+            let touches_extra = |step: &[String]| {
+                step.iter()
+                    .any(|edge| edge.ends_with("s.p other.items.extra"))
+            };
+            assert!(!touches_extra(&steps[0]), "{body}: {:?}", steps[0]);
+            assert_eq!(touches_extra(&steps[1]), changes, "{body}: {:?}", steps[1]);
+            assert_eq!(touches_extra(&steps[2]), changes, "{body}: {:?}", steps[2]);
+        }
+    }
+
+    /// 같은 이름의 테이블이 생기면 시퀀스와 함수의 id가 `@kind`로 옮겨 간다. 저장한 간선이 원래 id를
+    /// 차지한 테이블에 붙으면 테이블을 호출하는 그래프가 된다.
+    #[test]
+    fn warm_results_follow_ids_split_by_a_new_table() {
+        let document = |dialect: &str, view: &str, taken: Option<&str>| -> CatalogDocument {
+            let mut objects = vec![
+                cache_object("T", "table", &["ID"], None),
+                cache_object("Q", "sequence", &[], None),
+                cache_object("V", "view", &["ID"], Some(view)),
+            ];
+            objects.extend(taken.map(|name| cache_object(name, "table", &["ID"], None)));
+            serde_json::from_value(serde_json::json!({
+                "version":1,"dialect":dialect,"reader":"test","limitations":[],
+                "schemas":[{"name":"S","objects":objects,"routines":[
+                    {"name":"foo","kind":"function","language":"sql","body":"SELECT 1"}]}]
+            }))
+            .unwrap()
+        };
+        for (dialect, view, taken, before, after) in [
+            (
+                "db2",
+                "SELECT NEXT VALUE FOR S.Q AS ID FROM S.T",
+                "Q",
+                "UsesSequence S.V S.Q",
+                "UsesSequence S.V S.Q@sequence",
+            ),
+            (
+                "postgres",
+                "SELECT \"S\".foo() AS \"ID\"",
+                "foo",
+                "Calls S.V S.foo",
+                "Calls S.V S.foo@function",
+            ),
+        ] {
+            let steps = assert_warm_equals_cold(
+                view,
+                &[
+                    document(dialect, view, None),
+                    document(dialect, view, Some(taken)),
+                    document(dialect, view, None),
+                ],
+            );
+            for (step, expected) in steps.iter().zip([before, after, before]) {
+                assert!(
+                    step.iter().any(|edge| edge == expected),
+                    "{dialect}: {step:?}"
+                );
+            }
+        }
+    }
+
+    /// 지문이 같더라도 대상의 종류가 간선과 맞지 않으면 저장한 결과를 쓰지 않는다.
+    #[test]
+    fn a_restored_edge_needs_a_target_of_the_right_kind() {
+        for (edge, fits, wrong) in [
+            (
+                EdgeKind::UsesSequence,
+                VertexKind::Sequence,
+                VertexKind::Table,
+            ),
+            (EdgeKind::Calls, VertexKind::Function, VertexKind::Table),
+            (EdgeKind::Reads, VertexKind::Table, VertexKind::Function),
+            (EdgeKind::Writes, VertexKind::Column, VertexKind::Type),
+        ] {
+            assert!(target_kind_fits(edge, fits));
+            assert!(!target_kind_fits(edge, wrong));
+        }
+    }
+
     #[test]
     fn declared_search_path_uses_conservative_cache_context() {
         // 줄바꿈으로 갈린 CREATE·FUNCTION은 정의문 감싸기 검사에 걸리지 않는다. 경로의 다른
@@ -985,6 +1241,118 @@ mod tests {
         let owner = VertexId::routine("public", None, "f", None);
         let graph = schemagraph_source::graph::document_to_graph(&doc);
         assert!(!crate::scope::cache_context(&doc, &graph, &owner, body).trusted);
+    }
+
+    /// 이름에 든 구분자가 필드 경계와 섞이면 다른 문서의 결과를 재사용한다. 저장한 결과로 읽은 그래프는 새로 읽은
+    /// 그래프와 같아야 한다.
+    #[test]
+    fn names_with_separators_never_reuse_another_documents_result() {
+        let column = |name: &str, data_type: &str| serde_json::json!({"name":name,"data_type":data_type,"nullable":true,"ordinal":1,"pk_position":0});
+        let object = |name: &str, columns: Vec<serde_json::Value>| serde_json::json!({"name":name,"kind":"table","columns":columns,"constraints":[],"indexes":[],"triggers":[]});
+        let routine = |name: &str, signature: Option<&str>, member: Option<&str>| serde_json::json!({"name":name,"kind":"function","language":"sql","body":"SELECT 1","signature":signature,"member_of":member});
+        let document = |dialect: &str, body: &str, others: serde_json::Value| -> CatalogDocument {
+            let mut schemas = vec![serde_json::json!({"name":"app","objects":[],"routines":[
+                {"name":"p","kind":"function","language":"sql","body":body}]})];
+            schemas.extend(others.as_array().unwrap().iter().cloned());
+            serde_json::from_value(serde_json::json!({
+                "version":1,"dialect":dialect,"reader":"test","limitations":[],"schemas":schemas
+            }))
+            .unwrap()
+        };
+        let schema = |name: &str,
+                      objects: Vec<serde_json::Value>,
+                      routines: Vec<serde_json::Value>| serde_json::json!({"name":name,"objects":objects,"routines":routines});
+        let pairs = [
+            // 스키마와 이름의 경계.
+            (
+                "SELECT lower(1)",
+                serde_json::json!([
+                    schema(
+                        "public",
+                        vec![],
+                        vec![routine("x.lower", Some("integer"), None)]
+                    ),
+                    schema("public.x", vec![], vec![])
+                ]),
+                serde_json::json!([
+                    schema("public", vec![], vec![]),
+                    schema(
+                        "public.x",
+                        vec![],
+                        vec![routine("lower", Some("integer"), None)]
+                    )
+                ]),
+            ),
+            // 인자가 없다는 사실과 시그니처를 모르는 것.
+            (
+                "SELECT calc(1)",
+                serde_json::json!([schema(
+                    "public",
+                    vec![],
+                    vec![routine("calc", Some(""), None)]
+                )]),
+                serde_json::json!([schema("public", vec![], vec![routine("calc", None, None)])]),
+            ),
+            // 컬럼 이름과 타입의 경계.
+            (
+                "SELECT \"a:b\" FROM items",
+                serde_json::json!([schema(
+                    "public",
+                    vec![object("items", vec![column("a:b", "c")])],
+                    vec![]
+                )]),
+                serde_json::json!([schema(
+                    "public",
+                    vec![object("items", vec![column("a", "b:c")])],
+                    vec![]
+                )]),
+            ),
+            // 관계의 스키마와 이름의 경계.
+            (
+                "SELECT id FROM items",
+                serde_json::json!([
+                    schema(
+                        "x",
+                        vec![object("items", vec![column("id", "integer")])],
+                        vec![]
+                    ),
+                    schema("x.items", vec![], vec![])
+                ]),
+                serde_json::json!([
+                    schema("x", vec![], vec![]),
+                    schema(
+                        "x.items",
+                        vec![object("items", vec![column("id", "integer")])],
+                        vec![]
+                    )
+                ]),
+            ),
+        ];
+        let owner = VertexId::routine("app", None, "p", None);
+        for (body, left, right) in pairs {
+            let documents = [left, right].map(|others| document("postgres", body, others));
+            let [first, second] = [0, 1].map(|at| {
+                let graph = schemagraph_source::graph::document_to_graph(&documents[at]);
+                crate::scope::cache_context(&documents[at], &graph, &owner, body)
+            });
+            assert!(first.trusted && second.trusted, "{body}");
+            assert_ne!(first.fingerprint, second.fingerprint, "{body}");
+            let mut cache = ScopedMemoryCache::default();
+            let mut results = Vec::new();
+            for doc in [&documents[0], &documents[1], &documents[0]] {
+                let mut cold = schemagraph_source::graph::document_to_graph(doc);
+                let cold_result = crate::enrich_from_document(&mut cold, doc);
+                let mut warm = schemagraph_source::graph::document_to_graph(doc);
+                let warm_result = crate::enrich_with_cache(&mut warm, doc, Some(&mut cache));
+                assert_eq!(warm_result, cold_result, "{body}");
+                assert_eq!(warm.edges(), cold.edges(), "{body}");
+                assert_eq!(warm.analysis(), cold.analysis(), "{body}");
+                assert_eq!(warm.origins(), cold.origins(), "{body}");
+                results.push(format!("{:?}{:?}", cold.edges(), cold.analysis()));
+            }
+            // 두 문서의 답이 달라야 재사용이 드러난다.
+            assert_ne!(results[0], results[1], "{body}");
+        }
     }
 
     #[test]

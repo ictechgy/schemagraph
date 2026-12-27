@@ -115,6 +115,15 @@ fn scan_routine_in_context(
     scan_routine_with_objects(body, dialect, language, kind, context, Vec::new())
 }
 
+/// 인용 없이 만든 객체를 서버가 카탈로그에 적는 철자. Oracle·Db2는 대문자로 저장한다.
+fn catalog_name(dialect: &str, name: &str) -> String {
+    if matches!(dialect, "oracle" | "db2") {
+        name.to_uppercase()
+    } else {
+        name.to_owned()
+    }
+}
+
 /// `scan_routine_in_context`의 카탈로그에 테이블을 더한다(ASCII 밖 이름의 대상 등).
 fn scan_routine_with_objects(
     body: &str,
@@ -130,6 +139,12 @@ fn scan_routine_with_objects(
         object("audit", &["id", "name"]),
     ];
     objects.extend(extra);
+    for object in &mut objects {
+        object.name = catalog_name(dialect, &object.name);
+        for column in &mut object.columns {
+            column.name = catalog_name(dialect, &column.name);
+        }
+    }
     let doc = CatalogDocument {
         context,
         dependencies: Vec::new(),
@@ -707,22 +722,22 @@ fn sqlserver_update_alias_promotes_the_unique_from_relation() {
 #[test]
 fn oracle_tuple_assignment_maps_known_width_positionally() {
     let graph = scan_routine_with(
-        "UPDATE \"audit\" a SET (\"id\", \"name\") = (SELECT o.\"id\", c.\"name\" FROM \"orders\" o JOIN \"customers\" c ON c.\"id\" = o.\"customer_id\" WHERE o.\"id\" = a.\"id\")",
+        "UPDATE \"AUDIT\" a SET (\"ID\", \"NAME\") = (SELECT o.\"ID\", c.\"NAME\" FROM \"ORDERS\" o JOIN \"CUSTOMERS\" c ON c.\"ID\" = o.\"CUSTOMER_ID\" WHERE o.\"ID\" = a.\"ID\")",
         "oracle",
         "sql",
     );
-    assert!(edge(&graph, "s.mutate", "s.audit.id", EdgeKind::Writes));
-    assert!(edge(&graph, "s.mutate", "s.audit.name", EdgeKind::Writes));
+    assert!(edge(&graph, "s.mutate", "s.AUDIT.ID", EdgeKind::Writes));
+    assert!(edge(&graph, "s.mutate", "s.AUDIT.NAME", EdgeKind::Writes));
     assert!(edge(
         &graph,
-        "s.audit.id",
-        "s.orders.id",
+        "s.AUDIT.ID",
+        "s.ORDERS.ID",
         EdgeKind::DerivesFrom
     ));
     assert!(edge(
         &graph,
-        "s.audit.name",
-        "s.customers.name",
+        "s.AUDIT.NAME",
+        "s.CUSTOMERS.NAME",
         EdgeKind::DerivesFrom
     ));
     assert!(!has_diagnostic(&graph, "SG_DML_TARGET_SHAPE"));
@@ -1987,16 +2002,14 @@ fn tsql_open_ends_at_the_cursor_name() {
         ),
     ] {
         let graph = scan_routine_kind(body, dialect, language, "procedure");
-        assert!(
-            edge(&graph, "s.mutate", "s.orders", EdgeKind::Reads),
-            "{dialect}: {:?}",
-            graph.edges()
-        );
-        assert!(
-            edge(&graph, "s.mutate", "s.audit", EdgeKind::Writes),
-            "{dialect}: {:?}",
-            graph.edges()
-        );
+        for (name, kind) in [("orders", EdgeKind::Reads), ("audit", EdgeKind::Writes)] {
+            let target = format!("s.{}", catalog_name(dialect, name));
+            assert!(
+                edge(&graph, "s.mutate", &target, kind),
+                "{dialect}: {:?}",
+                graph.edges()
+            );
+        }
     }
     // PL/SQL 매개변수 커서 `OPEN c(1)`의 인자는 다음 문장이 아니다.
     let graph = scan_routine_kind(
@@ -2006,7 +2019,7 @@ fn tsql_open_ends_at_the_cursor_name() {
         "procedure",
     );
     assert!(
-        edge(&graph, "s.mutate", "s.audit", EdgeKind::Writes),
+        edge(&graph, "s.mutate", "s.AUDIT", EdgeKind::Writes),
         "{:?}",
         graph.edges()
     );
@@ -2894,7 +2907,7 @@ fn tsql_routine_header_does_not_open_a_declaration_section() {
         "plsql",
         "procedure",
     );
-    assert!(edge(&graph, "s.mutate", "s.customers", EdgeKind::Reads));
+    assert!(edge(&graph, "s.mutate", "s.CUSTOMERS", EdgeKind::Reads));
 }
 
 /// T-SQL 스칼라 함수와 다중 문장 테이블 반환 함수의 머리는 `AS`를 생략할 수 있다(`CREATE FUNCTION f(@a int)

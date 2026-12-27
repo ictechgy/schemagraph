@@ -338,8 +338,7 @@ func TestMySQLSchemaBatchCursorFailureLeavesThatPartEmpty(t *testing.T) {
 }
 
 // 제약 행과 키 컬럼 행은 서버에서 잇지 않는다. MariaDB 11.4는 두 information_schema 표의 JOIN을 인덱스 없는 블록
-// 중첩 반복으로 실행해, 그 질의 하나가 테이블 수의 제곱으로 느려졌다(4,000테이블에서 약 4초). 이름이 같은 제약 행이
-// 둘 이상인 드문 테이블만 테이블 하나짜리 조인으로 다시 읽는다(TestMySQLConstraintsWithSharedNamesKeepTheServerJoinOrder).
+// 중첩 반복으로 실행해, 그 질의 하나가 테이블 수의 제곱으로 느려졌다(4,000테이블에서 약 4초).
 func TestMySQLCatalogQueriesDoNotJoinInformationSchemaTables(t *testing.T) {
 	db, server := newScriptedDB(mysqlTablesReply(3))
 	defer closeScriptedDB(t, db)
@@ -363,48 +362,28 @@ func TestMySQLSchemaWithoutObjectsSendsNoDetailQueries(t *testing.T) {
 	}
 }
 
-// mysqlRoutineCatalog는 routine 목록, 스키마 단위 파라미터 행, routine 하나를 따로 묻는 질의의 응답을 정한다.
-// 따로 묻는 질의는 서버처럼 이름을 대소문자 무시로 비교해, 대소문자만 다른 routine의 파라미터도 함께 돌려준다.
+// mysqlRoutineCatalog는 routine 목록과 스키마 단위 파라미터 행의 응답을 정한다.
 type mysqlRoutineCatalog struct {
 	routines   [][]driver.Value // routine_name, routine_type, routine_definition
-	parameters [][]driver.Value // specific_name, dtd_identifier (specific_name, ordinal_position 순)
+	parameters [][]driver.Value // routine_type, specific_name, dtd_identifier
 	batchErr   error
 }
 
-func (c mysqlRoutineCatalog) reply(query string, args []driver.NamedValue) scriptedReply {
+func (c mysqlRoutineCatalog) reply(query string, _ []driver.NamedValue) scriptedReply {
 	switch {
 	case strings.Contains(query, "FROM information_schema.routines"):
 		return scriptedRows(c.routines...)
-	case strings.Contains(query, "ORDER BY specific_name, ordinal_position"):
+	case strings.Contains(query, "FROM information_schema.parameters"):
 		if c.batchErr != nil {
 			return scriptedReply{err: c.batchErr}
 		}
 		return scriptedRows(c.parameters...)
-	case strings.Contains(query, "specific_name = ?"):
-		var rows [][]driver.Value
-		for _, row := range c.parameters {
-			if strings.EqualFold(row[0].(string), args[1].Value.(string)) {
-				rows = append(rows, []driver.Value{row[1]})
-			}
-		}
-		return scriptedReply{columns: []string{"dtd_identifier"}, rows: rows}
 	}
 	return scriptedReply{}
 }
 
-// separateParameterQueries는 routine 하나를 따로 물은 이름을 질의 순서대로 모은다.
-func separateParameterQueries(calls []scriptedCall) []string {
-	var names []string
-	for _, call := range calls {
-		if strings.Contains(call.query, "specific_name = ?") {
-			names = append(names, call.args[1].Value.(string))
-		}
-	}
-	return names
-}
-
-// collectMySQLRoutines는 가짜 MySQL에서 routine을 읽어 이름·종류별 시그니처와, 따로 물은 이름을 돌려준다.
-func collectMySQLRoutines(t *testing.T, catalog mysqlRoutineCatalog) (map[string]string, []string, []string) {
+// collectMySQLRoutines는 가짜 MySQL에서 routine을 읽어 이름·종류별 시그니처와 파라미터 질의 수, 수확기를 돌려준다.
+func collectMySQLRoutines(t *testing.T, catalog mysqlRoutineCatalog) (map[string]string, int, *harvester) {
 	t.Helper()
 	db, server := newScriptedDB(catalog.reply)
 	defer closeScriptedDB(t, db)
@@ -417,72 +396,61 @@ func collectMySQLRoutines(t *testing.T, catalog mysqlRoutineCatalog) (map[string
 		}
 		signatures[routine.Name+" "+routine.Kind] = signature
 	}
-	return signatures, separateParameterQueries(server.recorded()), h.limitations
+	queries := 0
+	for _, call := range server.recorded() {
+		if strings.Contains(call.query, "information_schema.parameters") {
+			queries++
+		}
+	}
+	return signatures, queries, h
 }
 
-// 파라미터는 스키마마다 한 번 읽어 정확한 이름으로 찾는다. 이름이 같은 function·procedure와 대소문자만 다른 이름은
-// 예전처럼 따로 물어, 서버 콜레이션 비교로 합쳐지던 결과(같은 순서 포함)를 그대로 둔다.
-func TestMySQLRoutineParametersAreReadOncePerSchema(t *testing.T) {
+// 파라미터는 스키마마다 한 번 읽어 (종류, 정확한 이름)으로 찾는다. 이름만 보면 같은 이름의 function과 procedure,
+// 대소문자만 다른 둘이 서로의 파라미터를 받아 calc(x INT)와 calc(IN y, OUT z)가 모두 int,varchar(20),int가 됐다.
+func TestMySQLRoutineParametersBelongToOneRoutine(t *testing.T) {
 	catalog := mysqlRoutineCatalog{
 		routines: [][]driver.Value{
-			{"Mixed", "FUNCTION", "RETURN 1"}, {"add_item", "PROCEDURE", "SELECT 1"}, {"count_items", "FUNCTION", "RETURN 1"},
-			{"dup", "FUNCTION", "RETURN 1"}, {"dup", "PROCEDURE", "SELECT 1"}, {"mixed", "PROCEDURE", "SELECT 1"},
-			{"no_params", "PROCEDURE", "SELECT 1"},
+			{"Mixed", "FUNCTION", "RETURN 1"}, {"add_item", "PROCEDURE", "SELECT 1"}, {"café", "FUNCTION", "RETURN 1"},
+			{"calc", "FUNCTION", "RETURN 1"}, {"calc", "PROCEDURE", "SELECT 1"}, {"count_items", "FUNCTION", "RETURN 1"},
+			{"mixed", "PROCEDURE", "SELECT 1"}, {"no_params", "PROCEDURE", "SELECT 1"}, {"twin", "FUNCTION", "RETURN 1"},
+			{"twin", "PROCEDURE", "SELECT 1"},
 		},
 		parameters: [][]driver.Value{
-			{"Mixed", "int"}, {"add_item", "int"}, {"add_item", "varchar(10)"}, {"count_items", nil},
-			{"dup", "int"}, {"dup", "date"}, {"mixed", "text"},
+			{"FUNCTION", "Mixed", "int"}, {"FUNCTION", "café", "date"}, {"FUNCTION", "calc", "int"},
+			{"FUNCTION", "count_items", nil}, {"FUNCTION", "twin", "int"}, {"PROCEDURE", "add_item", "int"},
+			{"PROCEDURE", "add_item", "varchar(10)"}, {"PROCEDURE", "calc", "varchar(20)"}, {"PROCEDURE", "calc", "int"},
+			{"PROCEDURE", "mixed", "text"}, {"PROCEDURE", "twin", "int"},
 		},
 	}
-	signatures, separate, limitations := collectMySQLRoutines(t, catalog)
+	signatures, queries, h := collectMySQLRoutines(t, catalog)
 	want := map[string]string{
-		"Mixed function": "int,text", "add_item procedure": "int,varchar(10)", "count_items function": "<none>",
-		"dup function": "int,date", "dup procedure": "int,date", "mixed procedure": "int,text", "no_params procedure": "<none>",
+		"Mixed function": "int", "add_item procedure": "int,varchar(10)", "café function": "date",
+		"calc function": "int", "calc procedure": "varchar(20),int", "count_items function": "<none>",
+		"mixed procedure": "text", "no_params procedure": "<none>", "twin function": "int", "twin procedure": "int",
 	}
 	if !reflect.DeepEqual(signatures, want) {
 		t.Fatalf("signatures = %v, want %v", signatures, want)
 	}
-	if wantSeparate := []string{"Mixed", "dup", "dup", "mixed"}; !slices.Equal(separate, wantSeparate) {
-		t.Fatalf("separately queried routines = %q, want %q", separate, wantSeparate)
-	}
-	if !slices.Equal(limitations, []string{"app.dup: function and procedure share a vertex id and will be merged"}) {
-		t.Fatalf("limitations = %q", limitations)
+	// 시그니처까지 같은 둘은 엔진이 종류로 id를 가르므로 한계가 아니다.
+	if queries != 1 || len(h.limitations) != 0 || h.catalogIncomplete {
+		t.Fatalf("queries=%d limitations=%q incomplete=%v", queries, h.limitations, h.catalogIncomplete)
 	}
 }
 
-// ASCII가 아닌 routine 이름이 있으면 악센트 무시 비교를 옮길 수 없으므로, 그 스키마의 모든 routine을 따로 묻는다.
-func TestMySQLRoutineParametersWithNonASCIINamesAreQueriedSeparately(t *testing.T) {
-	catalog := mysqlRoutineCatalog{
-		routines:   [][]driver.Value{{"café", "FUNCTION", "RETURN 1"}, {"plain", "PROCEDURE", "SELECT 1"}},
-		parameters: [][]driver.Value{{"café", "int"}, {"plain", "date"}},
-	}
-	signatures, separate, _ := collectMySQLRoutines(t, catalog)
-	if want := map[string]string{"café function": "int", "plain procedure": "date"}; !reflect.DeepEqual(signatures, want) {
-		t.Fatalf("signatures = %v, want %v", signatures, want)
-	}
-	if !slices.Equal(separate, []string{"café", "plain"}) {
-		t.Fatalf("separately queried routines = %q", separate)
-	}
-}
-
-// 스키마 단위 파라미터 조회가 실패하면 routine마다 예전에 따로 묻다 실패했을 때와 같은 limitation을 남기고, 시그니처
-// 없이 계속한다. 따로 묻는 질의로 다시 시도하지 않는다.
-func TestMySQLRoutineParameterBatchFailureKeepsPerRoutineWording(t *testing.T) {
-	catalog := mysqlRoutineCatalog{
+// 파라미터를 읽지 못하면 시그니처 없이 계속하되 스키마마다 한 번 알리고 미완전으로 표시한다. 완전한 문서로 남으면
+// 다음 스냅샷과의 비교가 모든 routine을 삭제·추가로 본다.
+func TestMySQLRoutineParameterFailureMarksTheCatalogIncomplete(t *testing.T) {
+	signatures, _, h := collectMySQLRoutines(t, mysqlRoutineCatalog{
 		routines:   [][]driver.Value{{"add_item", "PROCEDURE", "SELECT 1"}, {"count_items", "FUNCTION", "RETURN 1"}},
-		parameters: [][]driver.Value{{"add_item", "int"}},
+		parameters: [][]driver.Value{{"PROCEDURE", "add_item", "int"}},
 		batchErr:   fmt.Errorf("injected\nparameter failure"),
-	}
-	signatures, separate, limitations := collectMySQLRoutines(t, catalog)
+	})
 	if want := map[string]string{"add_item procedure": "<none>", "count_items function": "<none>"}; !reflect.DeepEqual(signatures, want) {
 		t.Fatalf("signatures = %v, want %v", signatures, want)
 	}
-	want := []string{
-		"app.add_item: routine parameters unavailable — injected parameter failure",
-		"app.count_items: routine parameters unavailable — injected parameter failure",
-	}
-	if len(separate) != 0 || !slices.Equal(limitations, want) {
-		t.Fatalf("separate=%q limitations=%q, want no separate queries and %q", separate, limitations, want)
+	want := []string{"app: routine parameters unavailable — injected parameter failure"}
+	if !h.catalogIncomplete || !slices.Equal(h.limitations, want) {
+		t.Fatalf("incomplete=%v limitations=%q, want %q", h.catalogIncomplete, h.limitations, want)
 	}
 }
 
@@ -496,41 +464,5 @@ func TestMySQLRoutineParametersAreNotQueriedWithoutRoutines(t *testing.T) {
 		if strings.Contains(call.query, "information_schema.parameters") {
 			t.Fatalf("parameters were queried without routines: %s", call.query)
 		}
-	}
-}
-
-func TestMySQLCollationSensitiveNames(t *testing.T) {
-	tests := []struct {
-		name          string
-		routines      []string
-		specificNames []string
-		separate      []string
-		everyName     bool
-	}{
-		{name: "distinct ascii", routines: []string{"a", "b"}, specificNames: []string{"a", "b"}},
-		{name: "same name twice", routines: []string{"f", "f"}, specificNames: []string{"f"}, separate: []string{"f"}},
-		{name: "case variants", routines: []string{"F", "f", "g"}, specificNames: []string{"F", "f"}, separate: []string{"F", "f"}},
-		{name: "variant only in parameters", routines: []string{"f"}, specificNames: []string{"F"}, separate: []string{"f"}},
-		{name: "non-ascii routine", routines: []string{"é"}, everyName: true},
-		{name: "non-ascii parameter owner", routines: []string{"e"}, specificNames: []string{"é"}, everyName: true},
-		{name: "trailing space", routines: []string{"f "}, everyName: true},
-		{name: "control character", routines: []string{"f\t"}, everyName: true},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			specificNames := map[string]bool{}
-			for _, name := range test.specificNames {
-				specificNames[name] = true
-			}
-			separate, everyName := mysqlCollationSensitiveNames(test.routines, specificNames)
-			var got []string
-			for name := range separate {
-				got = append(got, name)
-			}
-			slices.Sort(got)
-			if everyName != test.everyName || !slices.Equal(got, test.separate) {
-				t.Fatalf("separate=%q everyName=%v, want %q %v", got, everyName, test.separate, test.everyName)
-			}
-		})
 	}
 }

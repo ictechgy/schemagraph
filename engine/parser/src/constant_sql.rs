@@ -6,6 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::identifiers::{
+    name_len, name_part, raw_name, unicode_body, unicode_name, Folding, SqlTrim,
+};
+
 /// 상수 텍스트 식을 해석할 때 적용할 SQL 방언의 차이.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TextDialect {
@@ -129,6 +133,23 @@ pub(crate) fn fits_capacity(value: &str, capacity: TextCapacity) -> bool {
         }
 }
 
+/// 평가할 때 볼 수 있는 변수 값.
+#[derive(Clone, Copy)]
+pub(crate) struct Variables<'a> {
+    pub(crate) values: &'a BTreeMap<String, String>,
+    /// 별칭 키 → 값을 담은 변수의 키. 대상을 모르면 None이다.
+    pub(crate) aliases: &'a BTreeMap<String, Option<String>>,
+}
+
+impl Variables<'_> {
+    fn get(&self, key: &str) -> Option<&String> {
+        match self.aliases.get(key) {
+            Some(target) => self.values.get(target.as_ref()?),
+            None => self.values.get(key),
+        }
+    }
+}
+
 /// 식 전체가 제한된 텍스트 식으로 확정되면 그 결과를 돌려준다.
 #[cfg(test)]
 pub(crate) fn evaluate(
@@ -136,6 +157,10 @@ pub(crate) fn evaluate(
     dialect: TextDialect,
     variables: &BTreeMap<String, String>,
 ) -> Option<String> {
+    let variables = Variables {
+        values: variables,
+        aliases: &BTreeMap::new(),
+    };
     evaluate_with_format(source, dialect, variables, true)
 }
 
@@ -144,7 +169,7 @@ pub(crate) fn evaluate(
 pub(crate) fn evaluate_with_format(
     source: &str,
     dialect: TextDialect,
-    variables: &BTreeMap<String, String>,
+    variables: Variables<'_>,
     allow_format: bool,
 ) -> Option<String> {
     if dialect == TextDialect::MsSql && has_non_unicode_literal(source) {
@@ -167,7 +192,7 @@ struct Parser<'a> {
     source: &'a str,
     position: usize,
     dialect: TextDialect,
-    variables: &'a BTreeMap<String, String>,
+    variables: Variables<'a>,
     depth: usize,
     allow_format: bool,
 }
@@ -216,11 +241,23 @@ impl<'a> Parser<'a> {
         }
 
         let start = self.position;
+        if self.source[start..].starts_with('"') || unicode_body(&self.source[start..]).is_some() {
+            let (_, after) = raw_name(&self.source[start..]).ok_or(())?;
+            let end = self.source.len() - after.len();
+            self.position = end;
+            self.skip_space_and_comments();
+            // 한정 이름과 호출은 어느 변수·함수인지 정하지 않는다.
+            if matches!(self.source.as_bytes().get(self.position), Some(b'.' | b'(')) {
+                return Err(());
+            }
+            let key = variable_key(&self.source[start..end], self.dialect).ok_or(())?;
+            return self.variables.get(&key).cloned().ok_or(());
+        }
         let name_end = identifier_end(self.source, start);
         if name_end == start {
             return Err(());
         }
-        let mut name_end = name_end;
+        let (mut name_end, mut qualified) = (name_end, false);
         self.position = name_end;
         self.skip_space_and_comments();
         if self.source.as_bytes().get(self.position) == Some(&b'.') {
@@ -229,7 +266,7 @@ impl<'a> Parser<'a> {
             if qualified_end == self.position {
                 return Err(());
             }
-            name_end = qualified_end;
+            (name_end, qualified) = (qualified_end, true);
             self.position = qualified_end;
             self.skip_space_and_comments();
         }
@@ -237,6 +274,11 @@ impl<'a> Parser<'a> {
         if self.source.as_bytes().get(self.position) == Some(&b'(') {
             self.position += 1;
             return self.call(name);
+        }
+        // `blk.v`의 `blk`가 블록 레이블인지 레코드인지, 안쪽 블록이 `v`를 다시 선언했는지 따라가지 않는다. 점까지
+        // 이어 붙인 철자로 찾으면 인용한 한 이름 `"blk.v"`의 값이 된다.
+        if qualified || (self.dialect == TextDialect::Postgres && is_value_function(name)) {
+            return Err(());
         }
         self.variables
             .get(&normalize_variable(name))
@@ -302,21 +344,9 @@ impl<'a> Parser<'a> {
                 self.position += 1;
             }
             if self.source[self.position..].starts_with("--") {
-                self.position += 2;
-                while self
-                    .source
-                    .as_bytes()
-                    .get(self.position)
-                    .is_some_and(|byte| *byte != b'\n')
-                {
-                    self.position += 1;
-                }
+                self.position = super::skip_line_comment(self.source, self.position);
             } else if self.source[self.position..].starts_with("/*") {
-                let Some(end) = self.source[self.position + 2..].find("*/") else {
-                    self.position = self.source.len();
-                    return;
-                };
-                self.position += end + 4;
+                self.position = block_comment_end(self.source, self.position, self.dialect);
             }
             if before == self.position {
                 return;
@@ -336,11 +366,24 @@ pub(crate) fn references_variables(
     let bytes = source.as_bytes();
     let mut position = 0;
     while position < bytes.len() {
-        if let Some(end) = skip_comment(source, position) {
+        if let Some(end) = skip_comment(source, position, dialect) {
             position = end;
             continue;
         }
         if let Some((_, end)) = parse_string(source, position, dialect) {
+            position = end;
+            continue;
+        }
+        if source[position..].starts_with('"') {
+            let Some((_, after)) = name_part(&source[position..], Folding::Preserve) else {
+                return true;
+            };
+            let end = source.len() - after.len();
+            // 어느 변수인지 모르는 인용 이름은 대상을 참조할 수 있다고 본다.
+            if variable_key(&source[position..end], dialect).is_none_or(|key| names.contains(&key))
+            {
+                return true;
+            }
             position = end;
             continue;
         }
@@ -373,11 +416,44 @@ fn normalize_variable(name: &str) -> String {
     name.trim_start_matches('@').to_ascii_lowercase()
 }
 
+/// 원문에 적힌 변수 이름(`sql_cmd`·`"SQL_CMD"`·`@v`)의 비교 키. 어느 변수인지 정할 수 없으면 None이다.
+///
+/// PostgreSQL과 Oracle은 인용하지 않은 이름만 접으므로 PL/pgSQL의 `sql_cmd`와 `"SQL_CMD"`는 다른 변수다.
+/// 접은 철자와 같은 인용 이름은 인용하지 않은 이름과 같은 키를, 다른 인용 이름은 따옴표를 남긴 키를 쓴다 —
+/// 따옴표가 있는 키는 인용하지 않은 이름의 키와 겹치지 않는다. `"blk.v"`처럼 인용해야만 쓸 수 있는 이름도
+/// 따옴표를 남긴다 — 떼면 한정한 이름 `blk.v`와 같은 철자가 된다. 다른 방언은 인용 이름의 대소문자 규칙을
+/// 문서로 정할 수 없다(MySQL의 `ANSI_QUOTES`, Db2).
+pub(crate) fn variable_key(name: &str, dialect: TextDialect) -> Option<String> {
+    let name = name.sql_trim();
+    let unicode = unicode_body(name).is_some();
+    if !unicode && !name.starts_with(['"', '`', '[']) {
+        return Some(normalize_variable(name));
+    }
+    let folding = match dialect {
+        TextDialect::Postgres => Folding::AsciiLower,
+        TextDialect::Oracle => Folding::Upper,
+        TextDialect::MsSql | TextDialect::Other => return None,
+    };
+    let value = if unicode {
+        unicode_name(name)?
+    } else {
+        name_part(name, Folding::Preserve)
+            .filter(|_| name.starts_with('"'))?
+            .0
+    };
+    let plain = name_len(&value) == value.len();
+    Some(if plain && folding.fold(&value) == value {
+        value.to_ascii_lowercase()
+    } else {
+        format!("\"{value}\"")
+    })
+}
+
 fn has_non_unicode_literal(source: &str) -> bool {
     let bytes = source.as_bytes();
     let mut position = 0;
     while position < bytes.len() {
-        if let Some(end) = skip_comment(source, position) {
+        if let Some(end) = skip_comment(source, position, TextDialect::MsSql) {
             position = end;
             continue;
         }
@@ -396,43 +472,44 @@ fn has_non_unicode_literal(source: &str) -> bool {
     false
 }
 
-fn skip_comment(source: &str, position: usize) -> Option<usize> {
+fn skip_comment(source: &str, position: usize, dialect: TextDialect) -> Option<usize> {
     if source[position..].starts_with("--") {
-        return Some(
-            source[position + 2..]
-                .find('\n')
-                .map_or(source.len(), |end| position + 2 + end + 1),
-        );
+        return Some(super::skip_line_comment(source, position));
     }
     if source[position..].starts_with("/*") {
-        return source[position + 2..]
-            .find("*/")
-            .map(|end| position + 2 + end + 2)
-            .or(Some(source.len()));
+        return Some(block_comment_end(source, position, dialect));
     }
     None
 }
 
+/// `/*`로 여는 주석의 끝 다음 위치. PostgreSQL과 SQL Server만 주석을 중첩한다.
+fn block_comment_end(source: &str, position: usize, dialect: TextDialect) -> usize {
+    if matches!(dialect, TextDialect::Postgres | TextDialect::MsSql) {
+        return super::skip_block_comment(source, position);
+    }
+    source[position + 2..]
+        .find("*/")
+        .map_or(source.len(), |end| position + 2 + end + 2)
+}
+
+/// PostgreSQL이 식에서 변수보다 먼저 SQL 값으로 읽는 예약어인가. 같은 이름의 변수는 `"user"`로만 읽을 수 있다.
+fn is_value_function(name: &str) -> bool {
+    super::is_value_keyword(name)
+}
+
 fn identifier_end(source: &str, start: usize) -> usize {
-    let bytes = source.as_bytes();
-    let mut end = start;
-    if bytes.get(end) == Some(&b'@') {
-        end += 1;
-    }
-    while bytes
-        .get(end)
-        .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'#'))
-    {
-        end += 1;
-    }
-    if end == start || (end == start + 1 && bytes[start] == b'@') {
-        start
-    } else {
-        end
+    let name = start + usize::from(source[start..].starts_with('@'));
+    match name_len(&source[name..]) {
+        0 => start,
+        length => name + length,
     }
 }
 
-fn parse_string(source: &str, start: usize, dialect: TextDialect) -> Option<(String, usize)> {
+pub(crate) fn parse_string(
+    source: &str,
+    start: usize,
+    dialect: TextDialect,
+) -> Option<(String, usize)> {
     let bytes = source.as_bytes();
     match bytes.get(start).copied()? {
         b'\'' => parse_quoted(source, start, false),
@@ -445,7 +522,9 @@ fn parse_string(source: &str, start: usize, dialect: TextDialect) -> Option<(Str
         b'q' | b'Q' if dialect == TextDialect::Oracle && bytes.get(start + 1) == Some(&b'\'') => {
             parse_q_quoted(source, start)
         }
-        b'$' if dialect == TextDialect::Postgres => parse_dollar_quoted(source, start),
+        b'$' if dialect == TextDialect::Postgres && super::dollar_opens(source, start) => {
+            parse_dollar_quoted(source, start)
+        }
         _ => None,
     }
 }
@@ -556,14 +635,14 @@ fn parse_dollar_quoted(source: &str, start: usize) -> Option<(String, usize)> {
     } else {
         if !bytes
             .get(tag_end)
-            .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_' || *byte >= 0x80)
         {
             return None;
         }
         tag_end += 1;
         while bytes
             .get(tag_end)
-            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte >= 0x80)
         {
             tag_end += 1;
         }
@@ -835,7 +914,10 @@ mod tests {
             evaluate_with_format(
                 "format('%s', 'x')",
                 TextDialect::Postgres,
-                &BTreeMap::new(),
+                Variables {
+                    values: &BTreeMap::new(),
+                    aliases: &BTreeMap::new(),
+                },
                 false
             ),
             None
@@ -844,7 +926,10 @@ mod tests {
             evaluate_with_format(
                 "pg_catalog.format('%s', 'x')",
                 TextDialect::Postgres,
-                &BTreeMap::new(),
+                Variables {
+                    values: &BTreeMap::new(),
+                    aliases: &BTreeMap::new(),
+                },
                 false
             ),
             Some("x".to_owned())

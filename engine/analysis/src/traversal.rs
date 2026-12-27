@@ -44,7 +44,7 @@ pub struct ReachedVertex {
 /// 얻은 하한이다.
 #[derive(Debug, Clone)]
 pub struct MultiRootReport {
-    /// 도달 정점들 — 자기가 아닌 루트에서 닿은 정점 전부(루트 포함). (거리, id) 순이다.
+    /// 도달 정점들 — 자기가 아닌 루트에서 닿은 정점 전부(루트 포함). (거리, id의 UTF-16 순)이다.
     pub reached: Vec<ReachedVertex>,
     /// 방문해 기록한 정점 수(서로 다른 루트 포함).
     pub visited: usize,
@@ -56,6 +56,9 @@ pub struct MultiRootReport {
     pub complete: bool,
     /// 어느 도달 정점이든 루트 번호가 상한에 걸려 잘렸는가.
     pub roots_truncated: bool,
+    /// `depth` 경계의 정점에 더 따라갈 의존성 간선이 남았는가. 요청한 depth는 범위를 정한 것이라 그
+    /// 자체로 잘린 결과가 아니지만, 호출자가 depth를 대신 줄였으면 이 값으로 잘렸음을 알려야 한다.
+    pub beyond_depth: bool,
 }
 
 /// 여러 루트에서 의존성 이웃을 한 번의 예산으로 탐색한다.
@@ -93,7 +96,7 @@ pub fn walk_roots(
         if !seeds.is_empty() {
             reasons.insert("visited-limit");
         }
-        return finish(Vec::new(), 0, 0, reasons, false);
+        return finish(Vec::new(), 0, 0, reasons, false, false);
     }
     let search = Search {
         graph,
@@ -106,12 +109,20 @@ pub fn walk_roots(
     let explored = search.run(&mut reasons);
     let sets = RootSets::propagate(&explored, roots, depth, cancel, &mut reasons);
     let (visited, examined_edges) = (explored.visited, explored.examined_edges);
+    let beyond_depth = explored.beyond_depth;
     let mut reached = collect(graph, explored, &seeds, &sets, cancel, &mut reasons);
     if reached.len() > max_results {
         reasons.insert("result-limit");
         reached.truncate(max_results);
     }
-    finish(reached, visited, examined_edges, reasons, true)
+    finish(
+        reached,
+        visited,
+        examined_edges,
+        reasons,
+        true,
+        beyond_depth,
+    )
 }
 
 /// 그래프에 실제로 있는 루트 id만 모은다. 빠진 루트가 있으면 이유를 남긴다.
@@ -141,6 +152,7 @@ fn finish(
     examined_edges: usize,
     reasons: BTreeSet<&str>,
     traversed: bool,
+    beyond_depth: bool,
 ) -> MultiRootReport {
     let complete = traversed && !reasons.iter().any(|reason| *reason != "result-limit");
     MultiRootReport {
@@ -150,6 +162,7 @@ fn finish(
         examined_edges,
         truncation_reasons: reasons.into_iter().map(str::to_owned).collect(),
         complete,
+        beyond_depth,
     }
 }
 
@@ -175,6 +188,7 @@ struct Explored {
     root_edges: BTreeMap<VertexId, BTreeSet<EdgeKind>>,
     visited: usize,
     examined_edges: usize,
+    beyond_depth: bool,
 }
 
 impl Search<'_> {
@@ -189,6 +203,7 @@ impl Search<'_> {
             root_edges: BTreeMap::new(),
             visited: self.seeds.len(),
             examined_edges: 0,
+            beyond_depth: false,
         };
         let mut queue = VecDeque::new();
         for seed in self.seeds {
@@ -217,6 +232,7 @@ impl Search<'_> {
         }
         let distance = explored.seen[id].distance();
         if distance >= self.depth {
+            explored.beyond_depth = explored.beyond_depth || self.has_next(id);
             return true;
         }
         // 간선 예산을 이미 다 썼으면 dense adjacency를 복사하지 않는다.
@@ -234,6 +250,19 @@ impl Search<'_> {
             }
         }
         true
+    }
+
+    /// 펼치지 않은 정점에 따라갈 간선이 있는가. 이미 본 정점으로 가는 간선도 루트 집합을 바꾸므로 센다.
+    fn has_next(&self, id: &VertexId) -> bool {
+        let (adjacency, reverse) = if self.reverse {
+            (self.graph.incoming(id), true)
+        } else {
+            (self.graph.outgoing(id), false)
+        };
+        adjacency.iter().any(|edge| {
+            let next = if reverse { &edge.from } else { &edge.to };
+            edge.kind.is_dependency() && next != id && self.graph.vertex(next).is_some()
+        })
     }
 
     /// 한 정점의 의존성 간선을 결정적인 순서로 모은다. 취소되면 None이다.
@@ -361,6 +390,11 @@ impl RootSets {
             steps += 1;
             delta = sets.step(&children, delta, steps);
         }
+        // depth에서 멈춘 비트가 이미 기록된 자식에게 아직 새로우면, 그 자식의 루트 집합은 부모의 것을
+        // 다 담지 못한다. 빠졌다고 말하지 않으면 소비자는 "이 루트는 닿지 않는다"로 읽는다.
+        if steps >= depth && sets.would_spread(&children, &delta) {
+            reasons.insert("depth-limit");
+        }
         sets
     }
 
@@ -420,6 +454,18 @@ impl RootSets {
             }
         }
         next
+    }
+
+    /// 델타에 자식이 아직 받지 못한 비트가 남았는가.
+    fn would_spread(&self, children: &[Vec<usize>], delta: &BTreeMap<usize, Vec<u64>>) -> bool {
+        delta.iter().any(|(node, incoming)| {
+            children[*node].iter().any(|child| {
+                incoming
+                    .iter()
+                    .zip(&self.bits[*child])
+                    .any(|(value, known)| value & !known != 0)
+            })
+        })
     }
 
     /// 루트 정점 `child`에 다른 루트의 비트가 들어오면 그 걸음과 부모를 기록한다.
@@ -482,7 +528,9 @@ impl RootSets {
 /// 때만 싣는다.
 ///
 /// 거리 순을 먼저 두는 이유: 결과 개수 제한으로 잘려도 가까운 정점이 남고, 루트가 아닌
-/// 정점의 via는 항상 루트이거나 목록 안의 더 가까운 정점이다.
+/// 정점의 via는 항상 루트이거나 목록 안의 더 가까운 정점이다. 같은 거리의 id는 UTF-16 코드 단위로
+/// 비교한다 — 소비자(isthmus)가 JavaScript 문자열 순서를 요구하고, U+E000 이상의 글자와 보조 평면
+/// 글자가 섞이면 Rust의 바이트 순서와 달라진다.
 fn collect(
     graph: &Graph,
     explored: Explored,
@@ -522,8 +570,11 @@ fn collect(
         });
     }
     reached.sort_by(|a, b| {
-        (a.neighbor.distance, &a.neighbor.vertex.id)
-            .cmp(&(b.neighbor.distance, &b.neighbor.vertex.id))
+        let (left, right) = (&a.neighbor, &b.neighbor);
+        left.distance.cmp(&right.distance).then_with(|| {
+            let left = left.vertex.id.as_str().encode_utf16();
+            left.cmp(right.vertex.id.as_str().encode_utf16())
+        })
     });
     reached
 }
@@ -916,6 +967,63 @@ mod tests {
     }
 
     /// 같은 정점을 가리키는 루트가 둘이면 두 순번이 모두 실린다.
+    /// t0→t1→t2에서 t0는 t2에 두 걸음이라 depth 1로는 t2의 루트 집합에 들어오지 못한다. t2의 via인
+    /// t1에는 t0가 닿으므로 빠졌다고 알려야 한다. 깊이가 충분하면 알릴 것이 없다.
+    #[test]
+    fn depth가_루트_집합_전파를_끊으면_depth_limit을_알린다() {
+        use EdgeKind::References;
+        let graph = graph(&[("t0", "t1", References), ("t1", "t2", References)]);
+        let run = |names: &[&str], depth| {
+            walk_roots(
+                &graph,
+                &roots(names),
+                depth,
+                usize::MAX,
+                false,
+                Budget::unlimited(),
+                None,
+            )
+        };
+        let cut = run(&["t0", "t1"], 1);
+        assert_eq!(
+            rows(&cut),
+            [row("t1", 1, "t0", &[0]), row("t2", 1, "t1", &[1])]
+        );
+        assert_eq!(cut.truncation_reasons, ["depth-limit"]);
+        assert!(!cut.complete);
+        let whole = run(&["t0", "t1"], 2);
+        assert!(whole.truncation_reasons.is_empty() && !whole.beyond_depth);
+        // 루트가 하나면 depth는 범위일 뿐이다.
+        let single = run(&["t0"], 1);
+        assert!(single.truncation_reasons.is_empty() && single.beyond_depth);
+    }
+
+    #[test]
+    fn 같은_거리는_utf16_순서이고_그_순서로_자른다() {
+        use EdgeKind::References;
+        let graph = graph(&[("\u{e000}", "root", References), ("😀", "root", References)]);
+        let run = |max| {
+            walk_roots(
+                &graph,
+                &roots(&["root"]),
+                1,
+                max,
+                true,
+                Budget::unlimited(),
+                None,
+            )
+        };
+        let names = |report: &MultiRootReport| {
+            report
+                .reached
+                .iter()
+                .map(|vertex| vertex.neighbor.vertex.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&run(2)), ["😀", "\u{e000}"]);
+        assert_eq!(names(&run(1)), ["😀"]);
+    }
+
     #[test]
     fn 중복_루트는_두_순번을_모두_싣는다() {
         let report = dependents(&shop(), &roots(&["products", "products"]), 1);

@@ -4,6 +4,25 @@ use crate::{budget, Neighbor};
 use schemagraph_core::{AnalysisState, Graph, VertexId};
 use std::sync::atomic::AtomicBool;
 
+/// 변경의 정점 id를 읽을 스냅샷.
+///
+/// 같은 id를 두 스냅샷에서 다른 객체가 가질 수 있다(테이블이 생기며 시퀀스 `S.Q`가 `S.Q@sequence`로 옮긴
+/// 경우). id만 넘기면 이전에 그 자리에 있던 객체의 의존자를 영향으로 낸다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Snapshot {
+    Before,
+    After,
+}
+
+impl Snapshot {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Before => "before",
+            Self::After => "after",
+        }
+    }
+}
+
 /// 변경 탐지 계층이 전달하는 사실이며 실제 DB의 안전성 판정은 아니다.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Change {
@@ -11,6 +30,8 @@ pub struct Change {
     pub kind: String,
     pub before: Option<String>,
     pub after: Option<String>,
+    /// `id`가 가리키는 정점을 가진 스냅샷. 이전 스냅샷에도 있던 대상이면 `Before`다.
+    pub snapshot: Snapshot,
 }
 
 impl Change {
@@ -138,6 +159,18 @@ pub fn review_with_cancellation(
                     .is_none_or(|a| a.state != AnalysisState::Complete)
             })
     };
+    // 컬럼은 DEFAULT를 끝까지 읽지 못했을 때만 분석 기록이 있다.
+    let incomplete_columns = [before, after]
+        .iter()
+        .flat_map(|graph| {
+            graph.analysis().iter().filter(|(id, analysis)| {
+                analysis.state != AnalysisState::Complete
+                    && graph
+                        .vertex(id)
+                        .is_some_and(|v| v.kind == schemagraph_core::VertexKind::Column)
+            })
+        })
+        .count();
     let incomplete_indexes = [before, after]
         .iter()
         .filter_map(|graph| graph.schema_metadata())
@@ -150,13 +183,17 @@ pub fn review_with_cancellation(
         .flat_map(|metadata| metadata.foreign_keys.values())
         .filter(|key| !key.complete)
         .count();
-    let analysis_partial =
-        partial(before) || partial(after) || incomplete_indexes > 0 || incomplete_foreign_keys > 0;
+    let analysis_partial = partial(before)
+        || partial(after)
+        || incomplete_columns > 0
+        || incomplete_indexes > 0
+        || incomplete_foreign_keys > 0;
     let mut truncated = total_changes > max_changes;
     let mut visited = 0usize;
     let mut examined_edges = 0usize;
     let mut truncation_reasons = std::collections::BTreeSet::<String>::new();
-    let mut complete = total_changes <= max_changes;
+    // DEFAULT가 부르는 함수를 모르면 그 함수의 변경이 컬럼에 닿는지 끝까지 따라간 것이 아니다.
+    let mut complete = total_changes <= max_changes && incomplete_columns == 0;
     let mut findings = Vec::new();
     for change in changes.into_iter().take(max_changes) {
         if cancelled(cancel) {
@@ -166,11 +203,11 @@ pub fn review_with_cancellation(
             break;
         }
         let finding = {
-            let (graph, basis) = if before.vertex(&change.id).is_some() {
-                (before, "before")
-            } else {
-                (after, "after")
+            let graph = match change.snapshot {
+                Snapshot::Before => before,
+                Snapshot::After => after,
             };
+            let basis = change.snapshot.as_str();
             let (
                 impacted,
                 impact_truncated,
@@ -243,6 +280,11 @@ pub fn review_with_cancellation(
         .collect();
     if analysis_partial {
         limitations.push("one or both snapshots have missing or partial dependency/schema analysis; absence of impact is not proof of safety".into());
+    }
+    if incomplete_columns > 0 {
+        limitations.push(format!(
+            "across both snapshots, {incomplete_columns} column DEFAULT analyses are incomplete"
+        ));
     }
     if incomplete_indexes > 0 || incomplete_foreign_keys > 0 {
         limitations.push(format!("across both snapshots, {incomplete_indexes} index definitions and {incomplete_foreign_keys} foreign-key mappings are incomplete"));
@@ -318,6 +360,7 @@ mod tests {
             kind: "object-removed".into(),
             before: None,
             after: None,
+            snapshot: Snapshot::Before,
         };
         let report = review(&before, &after, vec![change.clone()], vec![], 10, 10);
         assert_eq!(
@@ -357,6 +400,7 @@ mod tests {
             kind: "object-removed".into(),
             before: None,
             after: None,
+            snapshot: Snapshot::Before,
         };
         let report = review_with_cancellation(
             &Graph::new(),

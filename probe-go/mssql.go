@@ -14,6 +14,7 @@ package main
 
 import (
 	"database/sql"
+	"fmt"
 	"sort"
 	"strings"
 )
@@ -53,7 +54,7 @@ func (h *harvester) extractMSSQL() CatalogDocument {
 	for _, schema := range schemas {
 		sd := SchemaDoc{Name: schema, Objects: []ObjectDoc{}, Routines: []RoutineDoc{}}
 		for _, obj := range objects[schema] {
-			k := schema + "." + obj.Name
+			k := catalogName{schema, obj.Name}
 			obj.Columns = columns[k]
 			for i := range obj.Columns {
 				obj.Columns[i].PkPosition = pkPos[k][obj.Columns[i].Name]
@@ -137,7 +138,7 @@ func (h *harvester) mssqlSchema(schema string) SchemaDoc {
 	triggers := h.mssqlTriggers()
 	routines := h.mssqlRoutines()[schema]
 	for i := range objects {
-		key := schema + "." + objects[i].Name
+		key := catalogName{schema, objects[i].Name}
 		objects[i].Columns = columns[key]
 		for j := range objects[i].Columns {
 			objects[i].Columns[j].PkPosition = pkPos[key][objects[i].Columns[j].Name]
@@ -222,8 +223,8 @@ func (h *harvester) mssqlObjects() map[string][]ObjectDoc {
 // mssqlColumns — column_id가 JDBC ORDINAL_POSITION이다.
 // 기본값은 sys.default_constraints.definition(`(0)`처럼 괄호를 포함한 원문)
 // — JDBC COLUMN_DEF와 같은 역할이다.
-func (h *harvester) mssqlColumns() map[string][]ColumnDoc {
-	out := map[string][]ColumnDoc{}
+func (h *harvester) mssqlColumns() map[catalogName][]ColumnDoc {
+	out := map[catalogName][]ColumnDoc{}
 	query, args := h.mssqlScopedQuery(`SELECT s.name, o.name, c.name, t.name, c.is_nullable, dc.definition, c.column_id
 		 FROM sys.columns c
 		 JOIN sys.objects o ON o.object_id = c.object_id
@@ -245,7 +246,7 @@ func (h *harvester) mssqlColumns() map[string][]ColumnDoc {
 			if !h.keepSchema(schema) {
 				return nil
 			}
-			k := schema + "." + obj
+			k := catalogName{schema, obj}
 			out[k] = append(out[k], ColumnDoc{
 				Name: name, DataType: dtype, Nullable: nullable,
 				Default: ns(def), Ordinal: ord,
@@ -258,9 +259,9 @@ func (h *harvester) mssqlColumns() map[string][]ColumnDoc {
 // mssqlPrimaryKeys — key_ordinal이 JDBC KEY_SEQ다. 반환: (컬럼→pkPosition,
 // 객체→pk 제약). 컬럼 순서는 다른 제약과 달리 정점 id에 들어가므로 두 채널을
 // 같이 돌려준다(Oracle collectPrimaryKeys와 같은 형태).
-func (h *harvester) mssqlPrimaryKeys() (map[string]map[string]int, map[string][]ConstraintDoc) {
-	pos := map[string]map[string]int{}
-	cons := map[string][]ConstraintDoc{}
+func (h *harvester) mssqlPrimaryKeys() (map[catalogName]map[string]int, map[catalogName][]ConstraintDoc) {
+	pos := map[catalogName]map[string]int{}
+	cons := map[catalogName][]ConstraintDoc{}
 	query, args := h.mssqlScopedQuery(`SELECT s.name, o.name, kc.name, c.name, ic.key_ordinal
 		 FROM sys.key_constraints kc
 		 JOIN sys.objects o ON o.object_id = kc.parent_object_id
@@ -280,7 +281,7 @@ func (h *harvester) mssqlPrimaryKeys() (map[string]map[string]int, map[string][]
 			if !h.keepSchema(schema) {
 				return nil
 			}
-			k := schema + "." + obj
+			k := catalogName{schema, obj}
 			if pos[k] == nil {
 				pos[k] = map[string]int{}
 			}
@@ -298,8 +299,8 @@ func (h *harvester) mssqlPrimaryKeys() (map[string]map[string]int, map[string][]
 
 // mssqlForeignKeys — constraint_column_id가 JDBC KEY_SEQ다. 참조 스키마는
 // referenced_object_id의 스키마라 크로스 스키마 FK도 원래 소유자를 가리킨다.
-func (h *harvester) mssqlForeignKeys() map[string][]ConstraintDoc {
-	out := map[string][]ConstraintDoc{}
+func (h *harvester) mssqlForeignKeys() map[catalogName][]ConstraintDoc {
+	out := map[catalogName][]ConstraintDoc{}
 	query, args := h.mssqlScopedQuery(`SELECT s.name, o.name, fk.name, fc.name, rs.name, ro.name, rc.name,
 		        fkc.constraint_column_id
 		 FROM sys.foreign_keys fk
@@ -324,7 +325,7 @@ func (h *harvester) mssqlForeignKeys() map[string][]ConstraintDoc {
 			if !h.keepSchema(schema) {
 				return nil
 			}
-			k := schema + "." + obj
+			k := catalogName{schema, obj}
 			n := len(out[k])
 			if n == 0 || out[k][n-1].Name != name {
 				out[k] = append(out[k], ConstraintDoc{
@@ -343,8 +344,8 @@ func (h *harvester) mssqlForeignKeys() map[string][]ConstraintDoc {
 // mssqlIndexes — key_ordinal이 JDBC ORDINAL_POSITION이다. type>0은 힙을
 // 빼고(JDBC의 tableIndexStatistic 스킵과 같은 역할), is_included_column=0은
 // INCLUDE 컬럼을 뺀다 — JDBC getIndexInfo가 돌려주는 건 키 컬럼뿐이다.
-func (h *harvester) mssqlIndexes() map[string][]IndexDoc {
-	out := map[string][]IndexDoc{}
+func (h *harvester) mssqlIndexes() map[catalogName][]IndexDoc {
+	out := map[catalogName][]IndexDoc{}
 	query, args := h.mssqlScopedQuery(`SELECT s.name, o.name, i.name, i.is_unique, c.name, ic.key_ordinal
 		 FROM sys.indexes i
 		 JOIN sys.objects o ON o.object_id = i.object_id
@@ -365,7 +366,7 @@ func (h *harvester) mssqlIndexes() map[string][]IndexDoc {
 			if !h.keepSchema(schema) {
 				return nil
 			}
-			k := schema + "." + obj
+			k := catalogName{schema, obj}
 			n := len(out[k])
 			if n == 0 || out[k][n-1].Name != name {
 				out[k] = append(out[k], IndexDoc{Name: name, Unique: uniq})
@@ -378,29 +379,48 @@ func (h *harvester) mssqlIndexes() map[string][]IndexDoc {
 
 // mssqlViews — sys.sql_modules.definition이 nvarchar(max)라 온전한 원문이다
 // (INFORMATION_SCHEMA.VIEWS는 4000자에서 잘린다 — Kotlin과 같은 이유).
-func (h *harvester) mssqlViews() map[string]string {
-	out := map[string]string{}
+func (h *harvester) mssqlViews() map[catalogName]string {
+	out := map[catalogName]string{}
+	hidden := map[string]int{}
 	query, args := h.mssqlScopedQuery(`SELECT SCHEMA_NAME(o.schema_id), o.name, m.definition
 		 FROM sys.views o
 		 JOIN sys.sql_modules m ON m.object_id = o.object_id`, "SCHEMA_NAME(o.schema_id) = @schema")
 	h.bestEffortArgs("views", query, args,
 		func(rs *sql.Rows) error {
-			var schema, name, def string
+			var schema, name string
+			var def sql.NullString
 			if err := rs.Scan(&schema, &name, &def); err != nil {
 				return err
 			}
 			if !h.keepSchema(schema) {
 				return nil
 			}
-			out[schema+"."+name] = def
+			if !def.Valid {
+				hidden[schema]++
+				return nil
+			}
+			out[catalogName{schema, name}] = def.String
 			return nil
 		})
+	h.reportHiddenDefinitions("view", hidden)
 	return out
 }
 
+// reportHiddenDefinitions — WITH ENCRYPTION 모듈과 VIEW DEFINITION 권한이 없는 모듈은 definition이 NULL이다.
+// 그 객체는 본문 없이 남기고 스키마마다 개수를 센다. NULL을 문자열로 읽으면 첫 행에서 조회가 끝나 뒤의 모듈을
+// 모두 잃는다.
+func (h *harvester) reportHiddenDefinitions(label string, hidden map[string]int) {
+	for schema, count := range hidden {
+		h.limitations = append(h.limitations, fmt.Sprintf(
+			"%s: %d %s definitions were unavailable (definition is NULL; the module is encrypted or VIEW DEFINITION is missing); their dependencies are unknown",
+			schema, count, label))
+	}
+}
+
 // mssqlTriggers — parent_class=1은 테이블/뷰 트리거만(0은 DDL 트리거).
-func (h *harvester) mssqlTriggers() map[string][]TriggerDoc {
-	out := map[string][]TriggerDoc{}
+func (h *harvester) mssqlTriggers() map[catalogName][]TriggerDoc {
+	out := map[catalogName][]TriggerDoc{}
+	hidden := map[string]int{}
 	query, args := h.mssqlScopedQuery(`SELECT SCHEMA_NAME(p.schema_id), p.name, t.name, m.definition
 		 FROM sys.triggers t
 		 JOIN sys.objects p ON p.object_id = t.parent_id
@@ -408,17 +428,22 @@ func (h *harvester) mssqlTriggers() map[string][]TriggerDoc {
 		 WHERE t.parent_class = 1`, "SCHEMA_NAME(p.schema_id) = @schema")
 	h.bestEffortArgs("triggers", query, args,
 		func(rs *sql.Rows) error {
-			var schema, obj, name, def string
+			var schema, obj, name string
+			var def sql.NullString
 			if err := rs.Scan(&schema, &obj, &name, &def); err != nil {
 				return err
 			}
 			if !h.keepSchema(schema) {
 				return nil
 			}
-			k := schema + "." + obj
-			out[k] = append(out[k], TriggerDoc{Name: name, Body: &def})
+			if !def.Valid {
+				hidden[schema]++
+			}
+			k := catalogName{schema, obj}
+			out[k] = append(out[k], TriggerDoc{Name: name, Body: ns(def)})
 			return nil
 		})
+	h.reportHiddenDefinitions("trigger", hidden)
 	return out
 }
 
@@ -427,18 +452,23 @@ func (h *harvester) mssqlTriggers() map[string][]TriggerDoc {
 // language는 "sql" — 엔진이 MsSqlDialect로 파싱한다.
 func (h *harvester) mssqlRoutines() map[string][]RoutineDoc {
 	bodies := map[string][]RoutineDoc{}
+	hidden := map[string]int{}
 	query, args := h.mssqlScopedQuery(`SELECT SCHEMA_NAME(o.schema_id), o.name, o.type, m.definition
 		 FROM sys.objects o
 		 JOIN sys.sql_modules m ON m.object_id = o.object_id
 		 WHERE o.type IN ('P','FN','IF','TF')`, "SCHEMA_NAME(o.schema_id) = @schema")
 	h.bestEffortArgs("routines", query, args,
 		func(rs *sql.Rows) error {
-			var schema, name, typ, def string
+			var schema, name, typ string
+			var def sql.NullString
 			if err := rs.Scan(&schema, &name, &typ, &def); err != nil {
 				return err
 			}
 			if !h.keepSchema(schema) {
 				return nil
+			}
+			if !def.Valid {
+				hidden[schema]++
 			}
 			lang := "sql"
 			kind := "function"
@@ -446,12 +476,14 @@ func (h *harvester) mssqlRoutines() map[string][]RoutineDoc {
 				kind = "procedure"
 			}
 			bodies[schema] = append(bodies[schema], RoutineDoc{
-				Name: name, Kind: kind, Language: &lang, Body: &def,
+				Name: name, Kind: kind, Language: &lang, Body: ns(def),
 			})
 			return nil
 		})
 
-	params := map[string]string{}
+	h.reportHiddenDefinitions("routine", hidden)
+
+	params := map[catalogName]string{}
 	query, args = h.mssqlScopedQuery(`SELECT SCHEMA_NAME(o.schema_id), o.name, TYPE_NAME(p.user_type_id)
 		 FROM sys.parameters p
 		 JOIN sys.objects o ON o.object_id = p.object_id
@@ -466,7 +498,7 @@ func (h *harvester) mssqlRoutines() map[string][]RoutineDoc {
 			if !h.keepSchema(schema) {
 				return nil
 			}
-			k := schema + "." + name
+			k := catalogName{schema, name}
 			if cur := params[k]; cur != "" {
 				params[k] = cur + ", " + strings.ToLower(dtype)
 			} else {
@@ -477,7 +509,7 @@ func (h *harvester) mssqlRoutines() map[string][]RoutineDoc {
 
 	for schema, rts := range bodies {
 		for i := range rts {
-			if s := params[schema+"."+rts[i].Name]; s != "" {
+			if s := params[catalogName{schema, rts[i].Name}]; s != "" {
 				rts[i].Signature = &s
 			}
 		}

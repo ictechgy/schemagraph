@@ -12,8 +12,12 @@
 //! 이항 연산자는 문장 전체 합이 아니라 그런 경계로 끊긴 구간마다 세고, 괄호·CASE 안
 //! 피연산자의 사슬은 바깥 구간에 더해 가장 긴 경로를 잰다.
 
+use std::borrow::Cow;
+
+use crate::comments::Lexis;
+use crate::identifiers::SqlTrim;
 use sqlparser::ast::{Expr, Statement};
-use sqlparser::dialect::Dialect;
+use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError, ParserOptions};
 use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, Word};
@@ -47,6 +51,29 @@ pub(crate) fn parse_sql(dialect: &dyn Dialect, sql: &str) -> Result<Vec<Statemen
     match prefix.unparsed {
         None => Ok(prefix.statements),
         Some(unparsed) => Err(unparsed.error),
+    }
+}
+
+/// sqlparser가 읽지 못하는 표기를 줄·글자 위치가 같은 텍스트로 바꾼다.
+///
+/// MySQL의 `--⇥주석`과 주석·이스케이프는 `mysql_text`가, 표준 `NEXT VALUE FOR`는 `sequences`가 바꾼다. 다른
+/// 방언의 주석 경계는 `comments`가 맞춘다 — sqlparser의 줄 주석은 PostgreSQL에서도 LF에서만 끝난다.
+fn prepare<'a>(dialect: &dyn Dialect, sql: &'a str) -> Cow<'a, str> {
+    let text = if dialect.is::<MySqlDialect>() {
+        crate::mysql_text::normalize(sql).text
+    } else {
+        // 닫히지 않은 주석은 고쳐 읽지 않고 sqlparser가 오류로 알리게 둔다.
+        match crate::comments::flatten(
+            sql,
+            Lexis::of(dialect, crate::constant_sql::TextDialect::Other),
+        ) {
+            (_, true) => Cow::Borrowed(sql),
+            (text, false) => text,
+        }
+    };
+    match crate::sequences::rewrite_next_value(&text) {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(rewritten) => Cow::Owned(rewritten),
     }
 }
 
@@ -87,7 +114,8 @@ pub(crate) fn parse_sql_prefix(
 ) -> Result<StatementPrefix, ParserError> {
     // Parser::parse_sql(try_with_sql)과 같은 토큰화 옵션이다. 토큰을 한 번만 만들어
     // 세기와 파싱에 함께 쓴다.
-    let tokens = Tokenizer::new(dialect, sql)
+    let prepared = prepare(dialect, sql);
+    let tokens = Tokenizer::new(dialect, &prepared)
         .with_unescape(ParserOptions::new().unescape)
         .tokenize_with_location()?;
     check_chain_lengths(&tokens)?;
@@ -151,8 +179,39 @@ fn end_keyword_offset(sql: &str, location: Location) -> Option<usize> {
 }
 
 /// DEFAULT를 문장으로 포장하지 않고 하나의 식으로만 읽는다. 뒤의 SQL은 허용하지 않는다.
+///
+/// sqlparser 0.58은 PostgreSQL 호출의 `VARIADIC` 인자를 읽지 못한다. 그대로 읽기에 실패했을 때만 이름 붙은 인자로
+/// 바꿔 다시 읽는다. 이름은 원문에 나올 수 없는 [`VARIADIC_MARKER`](crate::builtins::VARIADIC_MARKER)다.
 pub(crate) fn parse_expression(dialect: &dyn Dialect, sql: &str) -> Result<Expr, ParserError> {
-    let tokens = Tokenizer::new(dialect, sql)
+    let prepared = prepare(dialect, sql);
+    parse_prepared_expression(dialect, &prepared).or_else(|error| {
+        match mark_variadic_arguments(dialect, &prepared) {
+            Some(marked) => parse_prepared_expression(dialect, &marked),
+            None => Err(error),
+        }
+    })
+}
+
+/// 호출 인자 앞의 `VARIADIC`을 표식 이름의 인자로 바꾼다. 그런 인자가 없으면 None이다.
+fn mark_variadic_arguments(dialect: &dyn Dialect, sql: &str) -> Option<String> {
+    if !dialect.is::<PostgreSqlDialect>() {
+        return None;
+    }
+    let mut marked = String::new();
+    let mut copied = 0;
+    for start in crate::find_all_keywords(sql, "VARIADIC") {
+        if !sql[..start].sql_trim_end().ends_with(['(', ',']) {
+            continue;
+        }
+        marked.push_str(&sql[copied..start]);
+        marked.push_str(&format!("\"{}\" => ", crate::builtins::VARIADIC_MARKER));
+        copied = start + "VARIADIC".len();
+    }
+    (copied > 0).then(|| marked + &sql[copied..])
+}
+
+fn parse_prepared_expression(dialect: &dyn Dialect, prepared: &str) -> Result<Expr, ParserError> {
+    let tokens = Tokenizer::new(dialect, prepared)
         .with_unescape(ParserOptions::new().unescape)
         .tokenize_with_location()?;
     check_chain_lengths(&tokens)?;

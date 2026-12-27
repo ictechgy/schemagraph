@@ -12,9 +12,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
- * SQLite 제약 수집이 sqlite-jdbc의 getPrimaryKeys·getImportedKeys를 부르지 않으면서 그
- * 메타데이터와 같은 문서를 내는지 본다. 드라이버는 호출마다 sqlite_schema 전체를 훑고 FK
- * 행마다 한 번 더 훑어, 테이블 수의 제곱으로 느려진다(PERFORMANCE.md의 JDBC SQLite 절).
+ * SQLite 제약 수집이 sqlite-jdbc의 getPrimaryKeys·getImportedKeys를 부르지 않는지 본다. 드라이버는 호출마다
+ * sqlite_schema 전체를 훑고 FK 행마다 한 번 더 훑어, 테이블 수의 제곱으로 느려진다(PERFORMANCE.md의 JDBC
+ * SQLite 절). PK는 드라이버와 같은 문서를, FK는 foreign_key_list의 사실을 그대로 내야 한다.
  */
 class SQLiteConstraintsTest {
     /**
@@ -52,13 +52,8 @@ class SQLiteConstraintsTest {
         }
     }
 
-    /**
-     * 드라이버와 대조할 스키마 하나. [driverPath]는 드라이버가 예외를 던져 메타데이터를 그대로 불러야 하는 호출이다.
-     * [encoding]은 스크립트를 적용한 뒤의 `PRAGMA encoding` 값이다 — 인코딩이 안 바뀌면 정렬 사례가 UTF-8과 같아져 헛돈다.
-     */
-    private class KeyCase(
-        val label: String, val script: String, val driverPath: Set<String> = emptySet(), val encoding: String = "UTF-8",
-    )
+    /** 드라이버와 대조할 스키마 하나. [driverPath]는 드라이버가 예외를 던져 메타데이터를 그대로 불러야 하는 호출이다. */
+    private class KeyCase(val label: String, val script: String, val driverPath: Set<String> = emptySet())
 
     /** 앞 테이블을 참조하는 테이블 [count]개 — 이름 있는 FK, 이름 없는 FK, 컬럼 생략 참조를 섞는다. */
     private fun chain(count: Int): String = buildString {
@@ -73,7 +68,7 @@ class SQLiteConstraintsTest {
         }
     }
 
-    /** 드라이버의 UNION 결과문은 500항까지만 된다(번들 SQLite MAX_COMPOUND_SELECT). */
+    /** 드라이버의 PK 결과문(UNION)은 500항까지만 된다(번들 SQLite MAX_COMPOUND_SELECT). */
     private fun wide(): String = buildString {
         appendLine("CREATE TABLE p (id INTEGER PRIMARY KEY);")
         for (count in listOf(500, 501)) {
@@ -82,22 +77,6 @@ class SQLiteConstraintsTest {
             appendLine("CREATE TABLE pk$count ($keys, PRIMARY KEY ($keys));")
         }
     }
-
-    /**
-     * ORDER BY PKTABLE_NAME은 DB 인코딩 바이트의 BINARY 비교다 — UTF-16LE는 코드 포인트 순서와 다르고,
-     * BMP 밖 글자(😀)는 UTF-8에서 전각 ｚ 뒤지만 Java String 비교(UTF-16 코드 단위)에서는 앞이다.
-     */
-    private fun encoded(encoding: String?): String = listOfNotNull(
-        encoding?.let { "PRAGMA encoding = '$it';" },
-        """CREATE TABLE "é" (id INTEGER PRIMARY KEY);""",
-        """CREATE TABLE "ā" (id INTEGER PRIMARY KEY);""",
-        "CREATE TABLE z (id INTEGER PRIMARY KEY);",
-        """CREATE TABLE "😀" (id INTEGER PRIMARY KEY);""",
-        """CREATE TABLE "ｚ" (id INTEGER PRIMARY KEY);""",
-        """CREATE TABLE multi (a INTEGER REFERENCES "ā"(id), b INTEGER REFERENCES "é"(id), """ +
-            """c INTEGER REFERENCES z(id), d INTEGER REFERENCES "ā"(id), """ +
-            """e INTEGER REFERENCES "😀"(id), f INTEGER REFERENCES "ｚ"(id));""",
-    ).joinToString("\n")
 
     private val cases = listOf(
         KeyCase("named and unnamed keys", """
@@ -143,8 +122,6 @@ class SQLiteConstraintsTest {
             CREATE TABLE ITEMS (ID INTEGER PRIMARY KEY, P INTEGER, CONSTRAINT FK_ITEMS FOREIGN KEY (P) REFERENCES PARENT(ID));
             CREATE TABLE INDEXED (ID INTEGER PRIMARY KEY, CONSTRAINT FK_INDEXED FOREIGN KEY (ID) REFERENCES PARENT);
         """.trimIndent()),
-        // 드라이버 getImportedKeys는 결과문의 FKTABLE_NAME을 escape 없이 넣는다 — 작은따옴표가 든 이름은
-        // 문이 깨지고(o'neil, it's), 짝이 맞으면 다른 문자열이 된다(a''b). 그 테이블의 FK는 드라이버에 맡긴다.
         KeyCase("single quotes in names", """
             CREATE TABLE "o'neil" (id INTEGER, code TEXT, CONSTRAINT "pk'quoted" PRIMARY KEY (id));
             CREATE TABLE "it's" (a INTEGER REFERENCES "o'neil"(id), b INTEGER REFERENCES "o'neil", c TEXT,
@@ -153,7 +130,7 @@ class SQLiteConstraintsTest {
             CREATE TABLE quoted_target (r INTEGER REFERENCES "o'neil"(id), s INTEGER REFERENCES "o'neil", t INTEGER REFERENCES "a''b");
             CREATE TABLE plain ("col'q" INTEGER PRIMARY KEY);
             CREATE TABLE to_plain (z INTEGER REFERENCES plain);
-        """.trimIndent(), setOf("getImportedKeys:o'neil", "getImportedKeys:it's", "getImportedKeys:a''b")),
+        """.trimIndent()),
         KeyCase("virtual tables and their shadow tables", """
             CREATE VIRTUAL TABLE docs USING fts5(body);
             CREATE VIRTUAL TABLE rt USING rtree(id, min_x, max_x);
@@ -202,11 +179,8 @@ class SQLiteConstraintsTest {
             CREATE TABLE empty_pk (a TEXT, b TEXT, CHECK (a <> 'PRIMARY KEY (,)'));
             CREATE TABLE odd_ref_a (a INTEGER REFERENCES sqlite_master(rowid));
             CREATE TABLE odd_ref_b (b INTEGER REFERENCES SQLITE_MASTER);
-        """.trimIndent(), setOf(
-            "getPrimaryKeys: ", "getImportedKeys: ", "getImportedKeys:to_nopk", "getImportedKeys:to_missing",
-            "getPrimaryKeys:empty_pk", "getImportedKeys:odd_ref_b",
-        )),
-        KeyCase("wide keys", wide(), setOf("getImportedKeys:w501", "getPrimaryKeys:pk501")),
+        """.trimIndent(), setOf("getPrimaryKeys: ", "getPrimaryKeys:empty_pk")),
+        KeyCase("wide keys", wide(), setOf("getPrimaryKeys:pk501")),
         KeyCase("attached and temporary schemas", """
             ATTACH ':memory:' AS aux;
             CREATE TABLE aux.only_aux (id INTEGER PRIMARY KEY, k TEXT);
@@ -217,10 +191,7 @@ class SQLiteConstraintsTest {
             CREATE TEMP TABLE shadow_target (id INTEGER PRIMARY KEY);
             CREATE TABLE shadowed (id INTEGER PRIMARY KEY, w INTEGER REFERENCES refs_aux(a));
             CREATE TEMP TABLE shadowed (id INTEGER, t INTEGER REFERENCES shadow_target(id));
-        """.trimIndent(), setOf("getImportedKeys:refs_aux_implicit")),
-        KeyCase("UTF-8 ordering", encoded(null)),
-        KeyCase("UTF-16le ordering", encoded("UTF-16le"), encoding = "UTF-16le"),
-        KeyCase("UTF-16be ordering", encoded("UTF-16be"), encoding = "UTF-16be"),
+        """.trimIndent()),
     )
 
     /** 저장소 fixture도 같은 대조를 거친다 — 교차 생산자 패리티가 쓰는 이름 있는 제약 fixture를 포함한다. */
@@ -249,16 +220,12 @@ class SQLiteConstraintsTest {
     /** 같은 연결에서 옮긴 경로와 드라이버 경로의 JSON·NDJSON 문서, 드라이버 호출 범위를 대조한다. */
     private fun compare(case: KeyCase): List<String> = DriverManager.getConnection("jdbc:sqlite::memory:").use { real ->
         real.createStatement().use { it.executeUpdate(case.script) }
-        val encoding = real.createStatement().use { statement ->
-            statement.executeQuery("PRAGMA encoding").use { rows -> rows.next(); rows.getString(1) }
-        }
         val replicated = RecordingConnection(real)
         val driver = RecordingConnection(real, driverVersion = "driver-path")
         val actual = Extractor(replicated.connection, "sqlite", emptyList()).extract()
         val expected = Extractor(driver.connection, "sqlite", emptyList()).extract()
         val calls = replicated.keyMetadataCalls.toSet()
         buildList {
-            if (encoding != case.encoding) add("${case.label}: database encoding $encoding expected ${case.encoding}")
             if (actual.schemas.none { it.objects.isNotEmpty() }) add("${case.label}: no objects were collected")
             addAll(differences(case.label, actual, expected))
             if (calls != case.driverPath) add("${case.label}: driver key metadata ${calls.sorted()} expected ${case.driverPath.sorted()}")
@@ -281,6 +248,159 @@ class SQLiteConstraintsTest {
         }
     }
 
+    /** [script]를 적용한 DB에서 [table]의 FK를 "이름(컬럼)->대상(대상 컬럼)" 꼴로 읽는다. */
+    private fun foreignKeys(script: String, table: String): List<String> =
+        DriverManager.getConnection("jdbc:sqlite::memory:").use { real ->
+            real.createStatement().use { it.executeUpdate(script) }
+            val document = Extractor(real, "sqlite", emptyList()).extract()
+            assertTrue(document.limitations.none { "getImportedKeys" in it }, "${document.limitations}")
+            document.schemas.single().objects.first { it.name == table }.constraints.filter { it.kind == "fk" }.map {
+                "${it.name}${it.columns}->${it.referenced?.table}${it.referenced?.columns}"
+            }
+        }
+
+    @Test
+    fun compositeKeysToOneParentKeepTheirOwnColumns() {
+        val parent = "CREATE TABLE p (z, a, PRIMARY KEY (a, z));"
+        // id는 마지막 선언이 0이다. 생략한 대상은 ""로 남아 엔진이 대상 PK의 키 순서로 푼다.
+        val expected = mapOf(
+            "CREATE TABLE c (x, y, u, v, FOREIGN KEY (x, y) REFERENCES p(a, z), FOREIGN KEY (u, v) REFERENCES p(a, z));" to
+                listOf("c_fk_0[u, v]->p[a, z]", "c_fk_1[x, y]->p[a, z]"),
+            "CREATE TABLE c (x, y, u, v, FOREIGN KEY (x, y) REFERENCES p, FOREIGN KEY (u, v) REFERENCES p);" to
+                listOf("c_fk_0[u, v]->p[, ]", "c_fk_1[x, y]->p[, ]"),
+            "CREATE TABLE c (x, y, u, v, FOREIGN KEY (x, y) REFERENCES p, FOREIGN KEY (u, v) REFERENCES p(z, a));" to
+                listOf("c_fk_0[u, v]->p[z, a]", "c_fk_1[x, y]->p[, ]"),
+        )
+        for ((child, keys) in expected) assertEquals(keys, foreignKeys(parent + child, "c"), child)
+    }
+
+    @Test
+    fun declaredNamesStayWithTheKeyThatHasTheirColumns() {
+        val script = cases.first().script
+        assertEquals(
+            listOf("first_fk[a]->parent[id]", "misaligned_fk_0[c]->parent[id]", "misaligned_fk_1[b]->q[a]"),
+            foreignKeys(script, "misaligned"),
+        )
+        // 이름이 겹친 제약이 둘 다 `same`이면 문서에서 하나가 다른 하나를 덮는다.
+        assertEquals(listOf("same[a]->parent[id]", "same_names_fk_0[b]->q[a]"), foreignKeys(script, "same_names"))
+    }
+
+    @Test
+    fun keysTheDriverCannotDescribeAreRead() {
+        val script = """CREATE TABLE "it's" (id INTEGER PRIMARY KEY); CREATE TABLE c (a REFERENCES "it's", b REFERENCES gone);"""
+        assertEquals(listOf("c_fk_0[b]->gone[]", "c_fk_1[a]->it's[]"), foreignKeys(script, "c"))
+    }
+
+    @Test
+    fun namesFollowTheParentAndDeclarationOrderWhenKeysShareColumns() {
+        val parents = "CREATE TABLE p (a INTEGER PRIMARY KEY, b UNIQUE); CREATE TABLE q (a INTEGER PRIMARY KEY); "
+        val declarations = listOf(
+            "FOREIGN KEY(x) REFERENCES p(a), CONSTRAINT c_q_fk FOREIGN KEY(x) REFERENCES q(a)" to
+                listOf("c_fk_1[x]->p[a]", "c_q_fk[x]->q[a]"),
+            "CONSTRAINT c_p_fk FOREIGN KEY(x) REFERENCES p(a), FOREIGN KEY(x) REFERENCES q(a)" to
+                listOf("c_fk_0[x]->q[a]", "c_p_fk[x]->p[a]"),
+            // 대상 컬럼만 다르거나 생략한 참조도 다른 FK다.
+            "FOREIGN KEY(x) REFERENCES p, CONSTRAINT by_b FOREIGN KEY(X) REFERENCES \"P\" (B)" to
+                listOf("by_b[x]->P[B]", "c_fk_1[x]->p[]"),
+            // 셋이 모두 같으면 선언 순서로 가른다.
+            "FOREIGN KEY(x) REFERENCES p(a), CONSTRAINT twin FOREIGN KEY(x) REFERENCES p(a)" to
+                listOf("c_fk_1[x]->p[a]", "twin[x]->p[a]"),
+            // 주석 속 선언은 이름을 가져가지 않고, 토큰 사이의 주석은 이름을 끊지 않는다.
+            "/* CONSTRAINT ghost FOREIGN KEY(x) REFERENCES p(a) */ FOREIGN KEY(x) REFERENCES p(a), -- it's\n" +
+                "CONSTRAINT kept FOREIGN KEY(x) /* to */ REFERENCES q(a)" to
+                listOf("c_fk_1[x]->p[a]", "kept[x]->q[a]"),
+        )
+        for ((keys, expected) in declarations) {
+            assertEquals(expected, foreignKeys("${parents}CREATE TABLE c (x INTEGER, $keys);", "c"), keys)
+        }
+    }
+
+    /** 문자열이나 인용 이름 속의 선언 문구는 진짜 선언의 FK를 차지하지 않는다. */
+    @Test
+    fun quotedTextIsNotADeclaration() {
+        val parents = "CREATE TABLE p (a INTEGER PRIMARY KEY); "
+        val decoys = listOf(
+            "hint TEXT DEFAULT 'FOREIGN KEY(x) REFERENCES p(a)'",
+            "hint TEXT DEFAULT 'it''s CONSTRAINT ghost FOREIGN KEY(x) REFERENCES p(a)'",
+            "hint TEXT CHECK (hint <> 'FOREIGN KEY(x) REFERENCES p(a)')",
+            "\"FOREIGN KEY(x) REFERENCES p(a)\" TEXT",
+            "`CONSTRAINT ghost FOREIGN KEY(x) REFERENCES p(a)` TEXT",
+            "[FOREIGN KEY(x) REFERENCES p(a)] TEXT",
+        )
+        for (decoy in decoys) {
+            for (name in listOf("real_a", "real_b")) {
+                val script = "${parents}CREATE TABLE c (x INTEGER, $decoy, CONSTRAINT $name FOREIGN KEY(x) REFERENCES p(a));"
+                assertEquals(listOf("$name[x]->p[a]"), foreignKeys(script, "c"), decoy)
+            }
+        }
+        // 진짜 CONSTRAINT 키워드 뒤의 인용 이름도 통째로 이름 하나다.
+        for (ghost in listOf(
+            "\"ghost FOREIGN KEY(x) REFERENCES p(a)\"", "\"g\"\"h FOREIGN KEY(x) REFERENCES p(a)\"",
+            "`ghost FOREIGN KEY(x) REFERENCES p(a)`", "[ghost FOREIGN KEY(x) REFERENCES p(a)]",
+            "'ghost FOREIGN KEY(x) REFERENCES p(a)'",
+        )) {
+            for (name in listOf("ghost_a", "ghost_b")) {
+                val script = "${parents}CREATE TABLE c (x INTEGER, CONSTRAINT $ghost CHECK(x>0), CONSTRAINT $name FOREIGN KEY(x) REFERENCES p(a));"
+                assertEquals(listOf("$name[x]->p[a]"), foreignKeys(script, "c"), ghost)
+            }
+        }
+        // 컬럼과 대상은 공백·쉼표·괄호까지 그대로 읽는다. 드라이버가 읽지 않는 제약 이름은 이름 없는 FK로 둔다.
+        val odd = """CREATE TABLE "p,(q" ("a,b" INTEGER PRIMARY KEY); CREATE TABLE c ("x)y" INTEGER,
+            CONSTRAINT "my ""fk"" FOREIGN KEY" FOREIGN KEY("x)y") REFERENCES "p,(q"("a,b"),
+            CONSTRAINT"real"/* c */FOREIGN/**/KEY("x)y")REFERENCES"p,(q"("a,b"));"""
+        assertEquals(listOf("c_fk_1[x)y]->p,(q[a,b]", "real[x)y]->p,(q[a,b]"), foreignKeys(odd, "c"))
+        // 선언 자체의 이름과 컬럼은 인용할 수 있다.
+        val quoted = "CREATE TABLE c (\"x\" INTEGER DEFAULT '(', CONSTRAINT \"real\" FOREIGN KEY(\"x\") REFERENCES [p](`a`));"
+        assertEquals(listOf("real[x]->p[a]"), foreignKeys(parents + quoted, "c"))
+    }
+
+    /** SQLite는 Unicode 공백을 이름의 글자로 읽는다. ASCII 공백만 토큰을 가른다. */
+    @Test
+    fun unicodeSpacesBelongToTheName() {
+        for (space in listOf("\u2003", "\u00a0", "\u3000", "\u2028")) {
+            for (name in listOf("real_a", "real_b")) {
+                val script = "CREATE TABLE p$space (${space}a INTEGER PRIMARY KEY); " +
+                    "CREATE TABLE c (${space}x INTEGER, y INTEGER, " +
+                    "CONSTRAINT $name FOREIGN KEY(\t\r\n\u000c${space}x ) REFERENCES p$space( ${space}a\t));"
+                assertEquals(listOf("$name[${space}x]->p$space[${space}a]"), foreignKeys(script, "c"))
+            }
+        }
+    }
+
+    @Test
+    fun syntheticNamesNeverReuseADeclaredName() {
+        fun script(parent: String) = """
+            CREATE TABLE p (z INTEGER, a INTEGER, PRIMARY KEY (a, z));
+            CREATE TABLE q (z INTEGER, a INTEGER, PRIMARY KEY (a, z));
+            CREATE TABLE r (z INTEGER, a INTEGER, PRIMARY KEY (a, z));
+            CREATE TABLE c (x INTEGER, y INTEGER, u INTEGER, v INTEGER,
+              CONSTRAINT c_fk_0 FOREIGN KEY(x, y) REFERENCES q, FOREIGN KEY(u, v) REFERENCES $parent);
+        """
+        // 대상을 바꿔도 두 키의 이름은 서로 다르고 그대로다. 그래야 비교가 바뀐 키를 찾는다.
+        for (parent in listOf("p", "r")) {
+            assertEquals(listOf("c_fk_0[x, y]->q[, ]", "c_fk_1[u, v]->$parent[, ]"), foreignKeys(script(parent), "c"))
+        }
+        // 다른 이름 없는 키가 쓰는 번호와 PK 이름도 피한다.
+        assertEquals(
+            mapOf(0 to "t_fk_4", 1 to "t_fk_1", 2 to "t_fk_5"),
+            syntheticForeignKeyNames("t", listOf(0, 1, 2), setOf("t_fk_0", "t_fk_2", "t_fk_3")),
+        )
+        assertEquals(mapOf(0 to "t_fk_0", 1 to "t_fk_1"), syntheticForeignKeyNames("t", listOf(0, 1), setOf("t_pk")))
+    }
+
+    @Test
+    fun unnamedDriverRowsAreSplitOnlyWhenKeySeqProvesTheBoundary() {
+        fun row(seq: Int, column: String) = ImportedKeyRow(null, seq, column, null, "p", "id")
+        fun split(vararg rows: Pair<Int, String>): List<List<String>>? =
+            splitUnnamedKeys(rows.map { (seq, column) -> row(seq, column) })?.map { key -> key.map { it.column } }
+
+        assertEquals(listOf(listOf("x", "y")), split(1 to "x", 2 to "y"))
+        assertEquals(listOf(listOf("x"), listOf("u")), split(1 to "x", 1 to "u"))
+        assertEquals(listOf(listOf("x", "y"), listOf("u", "v")), split(1 to "x", 2 to "y", 1 to "u", 2 to "v"))
+        // KEY_SEQ로 정렬된 행은 어느 컬럼끼리 짝인지 알려 주지 않는다.
+        assertEquals(null, split(1 to "x", 1 to "u", 2 to "y", 2 to "v"))
+    }
+
     @Test
     fun replicatedKeysMatchDriverMetadata() {
         val mismatches = (cases + fixtureCases()).flatMap(::compare)
@@ -288,12 +408,12 @@ class SQLiteConstraintsTest {
     }
 
     @Test
-    fun replicatedKeysFollowTheDriverUnderTheTurkishLocale() {
+    fun keysDoNotDependOnTheDefaultLocale() {
         val original = Locale.getDefault()
         val mismatches: List<String>
         val names: List<String>
         try {
-            // 드라이버는 FK 이름을 붙일 때 테이블 이름을 기본 로캘로 소문자화한다(ITEMS → ıtems).
+            // 드라이버는 FK 이름을 붙일 때 테이블 이름을 기본 로캘로 소문자화해(ITEMS → ıtems) 이름을 잃는다.
             // 넓은 표 사례는 이름이 ASCII 소문자라 로캘과 무관해 뺀다.
             Locale.setDefault(Locale.forLanguageTag("tr-TR"))
             mismatches = cases.filter { it.label != "wide keys" }.flatMap(::compare)
@@ -306,6 +426,6 @@ class SQLiteConstraintsTest {
             Locale.setDefault(original)
         }
         assertTrue(mismatches.isEmpty(), mismatches.joinToString("\n"))
-        assertEquals(listOf("ITEMS_fk_0", "ITEMS_pk"), names)
+        assertEquals(listOf("FK_ITEMS", "ITEMS_pk"), names)
     }
 }

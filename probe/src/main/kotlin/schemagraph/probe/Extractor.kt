@@ -130,6 +130,22 @@ internal fun readImportedKeyRow(rs: ResultSet): ImportedKeyRow {
     )
 }
 
+/**
+ * 같은 테이블을 가리키는 이름 없는 FK 행을 KEY_SEQ로 FK마다 나눈다. 나눌 근거가 없으면 null이다.
+ *
+ * KEY_SEQ가 처음 값으로 되돌아가면 드라이버가 FK 단위로 행을 준 것이라 그 자리에서 끊는다. JDBC 규약대로
+ * KEY_SEQ로 정렬해 주면(1, 1, 2, 2) 어느 2가 어느 1의 짝인지 알 수 없다. 짐작해 잇지 않는다.
+ */
+internal fun splitUnnamedKeys(rows: List<ImportedKeyRow>): List<List<ImportedKeyRow>>? {
+    val first = rows.minOf { it.keySeq }
+    if (rows.count { it.keySeq == first } == 1) return listOf(rows)
+    val listedByKey = rows.zipWithNext().any { (left, right) -> right.keySeq < left.keySeq }
+    if (!listedByKey && rows.any { it.keySeq != first }) return null
+    return buildList<MutableList<ImportedKeyRow>> {
+        for (row in rows) if (isEmpty() || row.keySeq == first) add(mutableListOf(row)) else last() += row
+    }
+}
+
 /** MySQL·MariaDB의 테이블 이름 대소문자 규칙 원값 조회다. */
 internal const val LOWER_CASE_TABLE_NAMES_SQL = "SELECT CAST(@@lower_case_table_names AS SIGNED)"
 
@@ -151,6 +167,11 @@ class Extractor(
 
     /** 원문 렌더링에 수집 세션의 기본 스키마가 섞이지 않게 한다. */
     private fun prepareSession() {
+        // 읽을 수 없는 파일(손상, SQLite가 아님, 잠김)에서는 메타데이터 조회가 모두 실패한다. 그 실패를 limitation으로만
+        // 남기면 빈 문서가 종료 코드 0으로 나오므로, 객체 목록을 읽지 못하면 예외를 그대로 올려 수집을 끝낸다.
+        if (dialect == "sqlite") {
+            conn.createStatement().use { it.executeQuery("SELECT name FROM sqlite_master LIMIT 1").use { rs -> rs.next() } }
+        }
         runCatching { conn.isReadOnly = true }.onFailure {
             limitations += "read-only session hint was unavailable; only catalog queries were issued"
         }
@@ -184,7 +205,8 @@ class Extractor(
 
     private fun collectionContext(complete: Boolean) = CollectionContext(
         sourceId = sourceId,
-        database = runCatching { conn.catalog }.getOrNull(),
+        // sqlite-jdbc는 catalog를 주지 않는다. 읽는 DB는 연결한 파일의 main 하나다(Go 프로브와 같다).
+        database = if (dialect == "sqlite") "main" else runCatching { conn.catalog }.getOrNull(),
         schemaFilter = schemaFilter.distinct().sorted().takeIf { it.isNotEmpty() },
         catalogComplete = complete && sessionComplete,
         lowerCaseTableNames = lowerCaseTableNames,
@@ -298,7 +320,7 @@ class Extractor(
             // 질의하면 불필요한 카탈로그 작업이나 방언별 오류를 일으킨다.
             val columns = if (raw.kind == "sequence") emptyList() else columnsOf(raw, batch)
             val (constraints, pkPos) = if (raw.kind == "sequence")
-                emptyList<ConstraintDoc>() to emptyMap<String, Int>() else constraintsOf(raw, batch)
+                emptyList<ConstraintDoc>() to emptyMap<String, Int>() else constraintsOf(raw, columns, batch)
             ObjectDoc(
                 name = raw.name,
                 kind = raw.kind,
@@ -317,6 +339,12 @@ class Extractor(
                 usage = usage.tables[schema to raw.name],
             )
         }.sortedBy { it.name }
+        if (dialect == "oracle") {
+            // 전역 임시 테이블처럼 객체 목록에 없는 대상의 트리거다.
+            val names = objects.map { it.name }.toSet()
+            val orphans = bodies.triggers.filterKeys { it.first == schema && it.second !in names }.values.sumOf { it.size }
+            if (orphans > 0) limitations += "$schema: $orphans triggers target tables missing from the scanned catalog and were not collected"
+        }
         if (dialect == "postgres") checkPostgresVisibility(conn, schema, objects, limitations)
         val routines = routinesOf(schema, bodies, usage)
         if (objects.isEmpty() && routines.isEmpty()) return null
@@ -408,42 +436,79 @@ class Extractor(
     private fun columnsOf(obj: RawObject, batch: PostgresSchemaMetadata?): List<ColumnDoc> = runCatching {
         if (dialect == "sqlite") return@runCatching sqliteCatalogColumns(conn, obj.schema, obj.name)
         if (batch != null) return@runCatching batch.columnsOf(obj.name)
-        meta.getColumns(obj.catalog, obj.schemaName, obj.name, null).use { rs ->
-            buildList { while (rs.next()) add(readColumnDoc(rs)) }
-        }
+        val schema = obj.schemaName?.let(::literalPattern)
+        val table = literalPattern(obj.name)
+        val rows = jdbcColumns(obj, schema, table)
+        // 이스케이프 문자를 알려 주고도 해석하지 않는 드라이버에서는 이름이 맞는 행이 없다. 원래 이름으로 한 번 더 묻는다.
+        if (rows.isEmpty() && (schema != obj.schemaName || table != obj.name)) jdbcColumns(obj, obj.schemaName, obj.name) else rows
     }.getOrElse {
         limitations += "${obj.schema}.${obj.name}: getColumns failed: ${it.message}"
         emptyList()
     }
 
-    /** SQLite PK·FK를 드라이버 메타데이터 없이 같은 행으로 만드는 경로(SQLiteConstraints.kt).
+    /** getColumns의 스키마·테이블 인자는 LIKE 패턴이라 `A_B`가 `A1B`의 컬럼까지 가져온다. 이름이 정확히 같은 행만 쓴다. */
+    private fun jdbcColumns(obj: RawObject, schema: String?, table: String): List<ColumnDoc> =
+        meta.getColumns(obj.catalog, schema, table, null).use { rs ->
+            buildList {
+                while (rs.next()) {
+                    val rowSchema = rs.strOrNull("TABLE_SCHEM")
+                    val sameSchema = rowSchema == null || obj.schemaName == null || rowSchema == obj.schemaName
+                    if (sameSchema && rs.getString("TABLE_NAME") == obj.name) add(readColumnDoc(rs))
+                }
+            }
+        }
+
+    /** 드라이버가 패턴 인자에 쓰는 이스케이프 문자. 지원하지 않으면 빈 문자열이다. */
+    private val searchEscape: String by lazy { runCatching { meta.searchStringEscape }.getOrNull().orEmpty() }
+
+    /** 이름의 `_`·`%`와 이스케이프 문자를 글자 그대로 찾는 패턴으로 바꾼다. */
+    private fun literalPattern(name: String): String =
+        if (searchEscape.isEmpty()) name
+        else name.replace(searchEscape, searchEscape + searchEscape).replace("_", searchEscape + "_").replace("%", "$searchEscape%")
+
+    /** SQLite PK·FK를 드라이버 메타데이터 없이 읽는 경로(SQLiteConstraints.kt).
      *  sqlite-jdbc는 호출마다 sqlite_schema 전체를 훑어, 테이블마다 부르면 수집이 O(N²)이다. */
     private val sqliteKeys: SQLiteKeyReader? by lazy {
-        if (dialect == "sqlite" && replicatesSqliteDriver(meta)) SQLiteKeyReader(conn) else null
+        if (dialect == "sqlite") SQLiteKeyReader(conn) else null
     }
 
-    /** 드라이버는 catalog·schema 인자를 PKTABLE_CAT·SCHEM으로 그대로 돌려준다 — 둘 다 없을 때만 옮긴 행이 같다. */
-    private fun sqliteKeysFor(obj: RawObject): SQLiteKeyReader? =
-        sqliteKeys?.takeIf { obj.catalog == null && obj.schemaName == null }
+    private val replicatesSqliteKeys: Boolean by lazy { replicatesSqliteDriver(meta) }
 
-    private fun constraintsOf(obj: RawObject, batch: PostgresSchemaMetadata?): Pair<List<ConstraintDoc>, Map<String, Int>> {
+    /** PK 규칙은 옮긴 드라이버 버전이고 catalog·schema 인자가 없을 때만 드라이버와 같다. */
+    private fun sqlitePrimaryKeysFor(obj: RawObject): SQLiteKeyReader? =
+        sqliteKeys?.takeIf { replicatesSqliteKeys && obj.catalog == null && obj.schemaName == null }
+
+    private fun constraintsOf(obj: RawObject, columns: List<ColumnDoc>, batch: PostgresSchemaMetadata?): Pair<List<ConstraintDoc>, Map<String, Int>> {
         val out = mutableListOf<ConstraintDoc>()
         val pkPos = mutableMapOf<String, Int>()
         runCatching {
-            val rows = sqliteKeysFor(obj)?.primaryKeyRows(obj.name)
+            val rows = sqlitePrimaryKeysFor(obj)?.primaryKeyRows(obj.name)
                 ?: batch?.primaryKeysOf(obj.name)
                 ?: meta.getPrimaryKeys(obj.catalog, obj.schemaName, obj.name).use { rs -> readPrimaryKeyRows(rs) }
-            addPrimaryKey(obj, rows, out, pkPos)
+            addPrimaryKey(obj, if (dialect == "sqlite") catalogKeyOrder(rows, columns) else rows, out, pkPos)
         }.onFailure { limitations += "${obj.schema}.${obj.name}: getPrimaryKeys failed: ${it.message}" }
 
         runCatching {
-            val rows = sqliteKeysFor(obj)?.importedKeyRows(obj.name)
-                ?: batch?.importedKeysOf(obj.name)
-                ?: meta.getImportedKeys(obj.catalog, obj.schemaName, obj.name).use { rs -> readImportedKeyRows(rs) }
-            addForeignKeys(obj, rows, out)
+            val sqlite = sqliteKeys
+            if (sqlite != null) {
+                addSqliteForeignKeys(obj, sqlite.foreignKeys(obj.schema, obj.name), out)
+            } else {
+                val rows = batch?.importedKeysOf(obj.name)
+                    ?: meta.getImportedKeys(obj.catalog, obj.schemaName, obj.name).use { rs -> readImportedKeyRows(rs) }
+                addForeignKeys(obj, rows, out)
+            }
         }.onFailure { limitations += "${obj.schema}.${obj.name}: getImportedKeys failed: ${it.message}" }
 
         return out.sortedBy { it.name } to pkPos
+    }
+
+    /**
+     * sqlite-jdbc는 PK 컬럼을 DDL 정규식으로 잘라 `PRIMARY KEY(id DESC)`의 컬럼을 `id DESC`로 준다. 그 이름은 어느 컬럼과도
+     * 맞지 않아 PK 위치가 사라진다. 컬럼과 순서는 table_xinfo의 pk 값을 쓰고, 카탈로그에 없는 제약 이름만 드라이버에서 받는다.
+     */
+    private fun catalogKeyOrder(rows: PrimaryKeyRows, columns: List<ColumnDoc>): PrimaryKeyRows {
+        val keyed = columns.filter { it.pkPosition > 0 }.map { it.pkPosition to it.name }
+        return if (keyed.isEmpty()) rows else PrimaryKeyRows(keyed, rows.name)
     }
 
     /** getPrimaryKeys 결과를 읽는다. PK_NAME은 첫 non-null 값만 쓴다. */
@@ -464,24 +529,50 @@ class Extractor(
     private fun readImportedKeyRows(rs: ResultSet): List<ImportedKeyRow> =
         buildList { while (rs.next()) add(readImportedKeyRow(rs)) }
 
-    /** FK 행을 이름(없으면 대상 테이블)으로 묶어 제약을 만든다. 이름 없는 묶음은 행 순서대로 `{table}_fk_{n}`이다. */
-    private fun addForeignKeys(obj: RawObject, rows: List<ImportedKeyRow>, out: MutableList<ConstraintDoc>) {
-        // sqlite-jdbc 등은 FK_NAME이 빈 문자열이고, 같은 대상으로 가는 단일 컬럼 FK들은 KEY_SEQ도
-        // 같아 행만으로는 FK를 구분할 수 없다 — 같은 대상 테이블로 가는 컬럼들을 한 FK로 묶는 게
-        // 다중 컬럼 FK 복원에도 최선이다.
-        val groups = linkedMapOf<String, MutableList<ImportedKeyRow>>()
-        for (row in rows) groups.getOrPut(row.name ?: "${obj.name}@${row.referencedTable}") { mutableListOf() } += row
-        var unnamed = 0
-        for ((_, group) in groups) {
-            val ordered = group.sortedBy { it.keySeq }
+    /** SQLite FK. 이름이 없으면 네이티브 reader·Go 프로브와 같은 `{table}_fk_{id}`다([syntheticForeignKeyNames]). */
+    private fun addSqliteForeignKeys(obj: RawObject, keys: List<SQLiteForeignKey>, out: MutableList<ConstraintDoc>) {
+        val declared = (out.map { it.name } + keys.mapNotNull { it.name }).toSet()
+        val synthetic = syntheticForeignKeyNames(obj.name, keys.filter { it.name == null }.map { it.id }, declared)
+        for (key in keys) {
             out += ConstraintDoc(
-                name = ordered.first().name ?: "${obj.name}_fk_${unnamed++}",
+                name = key.name ?: synthetic.getValue(key.id),
                 kind = "fk",
-                columns = ordered.map { it.column },
+                columns = key.columns,
+                referenced = ReferencedDoc(schema = null, table = key.table, columns = key.referenced),
+            )
+        }
+    }
+
+    /** FK 행을 이름(없으면 대상 테이블과 KEY_SEQ)으로 묶어 제약을 만든다. 이름 없는 묶음은 행 순서대로 `{table}_fk_{n}`이다. */
+    private fun addForeignKeys(obj: RawObject, rows: List<ImportedKeyRow>, out: MutableList<ConstraintDoc>) {
+        val groups = linkedMapOf<Pair<String?, String>, MutableList<ImportedKeyRow>>()
+        for (row in rows) {
+            val identity = if (row.name != null) row.name to "" else null to "${row.referencedSchema}@${row.referencedTable}"
+            groups.getOrPut(identity) { mutableListOf() } += row
+        }
+        val collected = mutableListOf<List<ImportedKeyRow>>()
+        for ((identity, group) in groups) {
+            val keys = if (identity.first != null) listOf(group) else splitUnnamedKeys(group)
+            if (keys == null) {
+                limitations += "${obj.schema}.${obj.name}: foreign keys to ${group.first().referencedTable} were not collected; " +
+                    "the driver gives no constraint name and interleaves ${group.size} rows of several keys"
+                continue
+            }
+            keys.mapTo(collected) { key -> key.sortedBy { it.keySeq } }
+        }
+        val declared = (out.map { it.name } + collected.mapNotNull { it.first().name }).toSet()
+        val synthetic = syntheticForeignKeyNames(
+            obj.name, collected.filter { it.first().name == null }.indices.toList(), declared)
+        var unnamed = 0
+        for (key in collected) {
+            out += ConstraintDoc(
+                name = key.first().name ?: synthetic.getValue(unnamed++),
+                kind = "fk",
+                columns = key.map { it.column },
                 referenced = ReferencedDoc(
-                    schema = ordered.first().referencedSchema,
-                    table = ordered.first().referencedTable,
-                    columns = ordered.map { it.referencedColumn },
+                    schema = key.first().referencedSchema,
+                    table = key.first().referencedTable,
+                    columns = key.map { it.referencedColumn },
                 ),
             )
         }
@@ -578,12 +669,32 @@ class Extractor(
                     "SELECT OWNER, MVIEW_NAME, QUERY FROM ALL_MVIEWS WHERE OWNER = ?", schema) { rs ->
                     views[rs.getString(1) to rs.getString(2)] = rs.getString(3) ?: return@bestEffort
                 }
+                // 트리거 소유자는 테이블 소유자와 다를 수 있어 테이블 소유자로 묶는다. 문서에는 트리거 소유자를 실을
+                // 자리가 없고 본문의 한정하지 않은 이름은 트리거 소유자 스키마에서 풀리므로, 소유자가 다르면 본문 없이
+                // 대상만 남긴다. 스키마·DB 트리거는 TABLE_NAME이 NULL이고 붙일 테이블이 없다. Go collectTriggers와 같다.
+                var foreignTriggers = 0
+                var untargetedTriggers = 0
                 bestEffort("triggers",
-                    "SELECT OWNER, TABLE_NAME, TRIGGER_NAME, TRIGGER_BODY FROM ALL_TRIGGERS " +
-                        "WHERE OWNER = ?", schema) { rs ->
-                    val key = rs.getString(1) to rs.getString(2)
-                    triggers.getOrPut(key) { mutableListOf() } +=
-                        TriggerDoc(rs.getString(3), rs.getString(4))
+                    "SELECT OWNER, TABLE_OWNER, TABLE_NAME, TRIGGER_NAME, TRIGGER_BODY FROM ALL_TRIGGERS " +
+                        "WHERE (TABLE_OWNER = ? OR (OWNER = ? AND TABLE_NAME IS NULL))", schema, schema) { rs ->
+                    val owner = rs.getString(1)
+                    val tableOwner = rs.getString(2)
+                    val table = rs.getString(3)
+                    if (tableOwner == null || table == null) {
+                        if (owner == schema) untargetedTriggers++
+                        return@bestEffort
+                    }
+                    val foreign = owner != tableOwner
+                    if (foreign) foreignTriggers++
+                    triggers.getOrPut(tableOwner to table) { mutableListOf() } +=
+                        TriggerDoc(rs.getString(4), if (foreign) null else rs.getString(5))
+                }
+                if (foreignTriggers > 0) {
+                    limitations += "$schema: $foreignTriggers triggers are owned by another schema; their bodies are " +
+                        "omitted because unqualified names resolve in the trigger owner's schema"
+                }
+                if (untargetedTriggers > 0) {
+                    limitations += "$schema: $untargetedTriggers schema or database triggers have no table and were not collected"
                 }
                 // routine — ALL_OBJECTS가 kind를, ALL_SOURCE가 LINE순 몸체를 준다.
                 // PACKAGE는 스펙과 BODY를 따로 보관한다 — 멤버 몸체는 BODY
@@ -821,6 +932,8 @@ class Extractor(
                         ),
                     )
                 }
+            } else if (dialect == "mysql" || dialect == "mariadb") {
+                collectMySQLRoutines(schema, routines)
             } else {
                 bestEffort("routines",
                     "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, SPECIFIC_NAME, ROUTINE_TYPE, " +
@@ -843,7 +956,7 @@ class Extractor(
                 }
                 bestEffort("routine parameters",
                     "SELECT SPECIFIC_SCHEMA, SPECIFIC_NAME, DATA_TYPE, ORDINAL_POSITION " +
-                        "FROM INFORMATION_SCHEMA.PARAMETERS WHERE PARAMETER_MODE = 'IN' " +
+                        "FROM INFORMATION_SCHEMA.PARAMETERS WHERE ORDINAL_POSITION > 0 " +
                         "AND SPECIFIC_SCHEMA = ? " +
                         "ORDER BY ORDINAL_POSITION", schema) { rs ->
                     val key = rs.getString(1) to rs.getString(2)
@@ -864,6 +977,36 @@ class Extractor(
         return BodyHarvest(views, triggers, routines, params)
     }
 
+    /**
+     * MySQL·MariaDB의 저장 루틴이다. function과 procedure는 이름 공간이 따로라 이름이 같은 둘이 함께 있을 수 있다. 인자를
+     * SPECIFIC_NAME만으로 묶으면 서로의 인자가 섞이므로 ROUTINE_TYPE까지 맞춘다. OUT·INOUT 인자도 시그니처에 든다
+     * (ordinal 0은 반환값). 언어 열은 MariaDB에서 비어 있고 저장 루틴은 SQL뿐이라 "sql"로 둔다. 형은 길이까지 담은
+     * DTD_IDENTIFIER를 쉼표로만 이어, 네이티브 reader·Go 프로브와 같은 시그니처가 되게 한다.
+     */
+    private fun collectMySQLRoutines(schema: String, routines: MutableList<Triple<String, String, RoutineDoc>>) {
+        val signatures = mutableMapOf<Pair<String, String>, String>()
+        bestEffort("routine parameters",
+            "SELECT ROUTINE_TYPE, SPECIFIC_NAME, DTD_IDENTIFIER FROM INFORMATION_SCHEMA.PARAMETERS " +
+                "WHERE SPECIFIC_SCHEMA = ? AND ORDINAL_POSITION > 0 " +
+                "ORDER BY ROUTINE_TYPE, SPECIFIC_NAME, ORDINAL_POSITION", schema) { rs ->
+            val type = rs.getString(3) ?: return@bestEffort
+            signatures.merge(rs.getString(1) to rs.getString(2), type) { a, b -> "$a,$b" }
+        }
+        bestEffort("routines",
+            "SELECT ROUTINE_NAME, ROUTINE_TYPE, ROUTINE_DEFINITION FROM INFORMATION_SCHEMA.ROUTINES " +
+                "WHERE ROUTINE_SCHEMA = ?", schema) { rs ->
+            val name = rs.getString(1)
+            val type = rs.getString(2) ?: return@bestEffort
+            routines += Triple(schema, name, RoutineDoc(
+                name = name,
+                kind = if (type == "PROCEDURE") "procedure" else "function",
+                language = "sql",
+                body = rs.getString(3),
+                signature = signatures[type to name],
+            ))
+        }
+    }
+
     /** getFunctions/getProcedures가 주는 (스키마, 이름, kind) — 몸체 없는
      *  메타 행이라 한 번만 긁어 스키마별로 재사용한다.
      *
@@ -871,6 +1014,8 @@ class Extractor(
      *  무의미한 limitation만 남으므로 아예 건너뛴다. MSSQL도 건너뛴다 —
      *  getFunctions가 프로시저까지 함수로 돌려주고 이름에 ;N 접미사를 붙여
      *  sys.objects 수확과 충돌·오분류만 만든다(kind는 sys.objects가 권위).
+     *  MySQL·MariaDB도 건너뛴다 — information_schema가 권위이고, Connector/J의 getProcedures는
+     *  함수까지 돌려주어 없는 프로시저를 만든다.
      *  Oracle도 건너뛴다 — ALL_OBJECTS+ALL_SOURCE가 kind·몸체를 권위 있게
      *  주는데, getProcedures는 패키지 routine까지 섞어 귀속을 흐린다. */
     private data class MetaRoutine(val schema: String, val name: String, val kind: String)
@@ -882,7 +1027,8 @@ class Extractor(
                 !isSystem(it) && (schemaFilter.isEmpty() || it in schemaFilter)
             }
         if (dialect != "sqlite" && dialect != "sqlserver" && dialect != "oracle" &&
-            dialect != "db2" && dialect != "informix" && dialect != "postgres") {
+            dialect != "db2" && dialect != "informix" && dialect != "postgres" &&
+            dialect != "mysql" && dialect != "mariadb") {
             runCatching {
                 meta.getFunctions(null, null, null).use { rs ->
                     while (rs.next()) {
@@ -906,7 +1052,10 @@ class Extractor(
     /** 스키마 하나의 routine — 메타 행과 몸체 수확분을 키로 병합하고
      *  usage를 귀속한다(오버로드는 funcname만으로 구분 못 해 미수집). */
     private fun routinesOf(schema: String, bodies: BodyHarvest, usage: UsageHarvest): List<RoutineDoc> {
-        val byKey = linkedMapOf<Pair<String, String>, RoutineDoc>()
+        // MySQL은 이름이 같은 function과 procedure를 허용하고 specific_name도 같아 종류까지 키에 넣는다. 다른 방언의
+        // 메타 행은 종류를 틀리게 알려 줄 수 있어(getProcedures가 함수까지 주는 드라이버) 이름으로만 합친다.
+        val kindMatters = dialect == "mysql" || dialect == "mariadb"
+        val byKey = linkedMapOf<Triple<String, String?, String>, RoutineDoc>()
 
         fun merge(name: String, kind: String, language: String?, body: String?, specific: String?,
                   signature: String? = null, memberOf: String? = null) {
@@ -915,13 +1064,14 @@ class Extractor(
             val normName = if (dialect == "sqlserver") name.substringBefore(';') else name
             // 키는 specific_name 우선 — 오버로드는 ROUTINE_NAME이 같아도 다르다.
             // meta 행이 먼저 이름키로 들어갔으면 특정키로 옮겨 흡수한다.
-            val key = schema to (specific ?: normName)
+            val keyKind = kind.takeIf { kindMatters }
+            val key = Triple(schema, keyKind, specific ?: normName)
+            val nameKey = Triple(schema, keyKind, normName)
             // 멤버 행의 키는 `pkg.m` 형태라 이름키 흡수를 하면 같은 이름의
             // 독립 routine이 통째로 멤버 문서에 흡수된다 — 멤버는 흡수 안 한다.
-            val stale = if (memberOf == null && key != schema to normName)
-                byKey.remove(schema to normName) else null
+            val stale = if (memberOf == null && key != nameKey) byKey.remove(nameKey) else null
             val prior = byKey[key] ?: stale
-            val sig = bodies.routineParams[key] ?: bodies.routineParams[schema to normName]
+            val sig = bodies.routineParams[schema to (specific ?: normName)] ?: bodies.routineParams[schema to normName]
             byKey[key] = RoutineDoc(
                 name = normName,
                 kind = prior?.kind ?: kind,
@@ -957,7 +1107,7 @@ class Extractor(
         }
         return rts.map { rt ->
             rt.copy(usage = usage.functions[schema to rt.name].takeIf { nameCounts[rt.name] == 1 })
-        }.sortedWith(compareBy({ it.name }, { it.signature ?: "" }))
+        }.sortedWith(compareBy({ it.name }, { it.signature ?: "" }, { it.kind }))
     }
 
     // ---- 사용 통계: 방언별 통계 뷰, 없는 방언은 빈 수확(0이 아니라 미수집) ----
@@ -1044,7 +1194,7 @@ class Extractor(
                     }
                 }
             }
-            "mysql" -> {
+            "mysql", "mariadb" -> {
                 // MariaDB는 performance_schema=OFF가 기본값 — sys 통계 뷰는
                 // 쿼리는 되지만 0행이라, 꺼져 있으면 그 이유를 limitation으로
                 // 남기고 수확을 건너뛴다(0행을 "관측된 0"으로 오독하지 않기 위해).

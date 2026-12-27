@@ -6,10 +6,13 @@ package main
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
+
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 type sqliteObject struct {
@@ -32,6 +35,44 @@ func (h *harvester) extractSQLite() CatalogDocument {
 	sort.Slice(doc.Schemas, func(i, j int) bool { return doc.Schemas[i].Name < doc.Schemas[j].Name })
 	doc.Limitations = append(doc.Limitations, h.limitations...)
 	return doc
+}
+
+// unreadableDatabase — SQLite 파일 자체를 읽을 수 없는 오류면 failure에 남기고 true를 돌려준다. 이런 파일에서는
+// 뒤 질의도 모두 실패하는데, limitation으로만 남기면 빈 문서가 종료 코드 0으로 나와 스키마가 모두 삭제된 것처럼
+// 비교된다. 객체 목록(database_list, sqlite_master)은 하나라도 못 읽으면 무엇이 빠졌는지 알 수 없으므로 오류
+// 종류와 관계없이 끝낸다. 뷰 하나의 PRAGMA 실패 같은 나머지 오류는 그 객체의 limitation으로 남는다.
+func (h *harvester) unreadableDatabase(label string, err error) bool {
+	if err == nil || h.dialect != "sqlite" {
+		return false
+	}
+	if !sqliteRequiredLabels[label] && !sqliteFileError(err) {
+		return false
+	}
+	h.catalogIncomplete = true
+	h.failure = fmt.Errorf("%s could not be read: %w; check that the file is an intact SQLite database and is not locked", label, err)
+	return true
+}
+
+// 객체 목록을 읽는 조회의 이름표다.
+const (
+	sqliteSchemasLabel  = "sqlite schemas"
+	sqliteObjectsLabel  = "sqlite objects"
+	sqliteTriggersLabel = "sqlite triggers"
+)
+
+var sqliteRequiredLabels = map[string]bool{sqliteSchemasLabel: true, sqliteObjectsLabel: true, sqliteTriggersLabel: true}
+
+// sqliteFileError — 질의가 아니라 파일의 문제인 오류인지 본다. 확장 코드는 아래 8비트가 기본 코드다.
+func sqliteFileError(err error) bool {
+	var coded interface{ Code() int }
+	if !errors.As(err, &coded) {
+		return false
+	}
+	switch coded.Code() & 0xff {
+	case sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB:
+		return true
+	}
+	return false
 }
 
 func (h *harvester) sqliteSchema(schema string) SchemaDoc {
@@ -72,7 +113,7 @@ func (h *harvester) streamSQLite(stream *ndjsonStreamWriter) error {
 // 요청한 이름이 attached 목록에 없으면(--schema 오타 포함) 미완전으로 신고한다.
 func (h *harvester) sqliteSchemas() []string {
 	set := map[string]bool{}
-	h.bestEffort("sqlite schemas", "PRAGMA database_list", func(rows *sql.Rows) error {
+	h.bestEffort(sqliteSchemasLabel, "PRAGMA database_list", func(rows *sql.Rows) error {
 		v, err := sqliteRow(rows)
 		if err != nil {
 			return err
@@ -101,7 +142,7 @@ func (h *harvester) sqliteObjects(schema string) []sqliteObject {
 	// 한 글자 와일드카드라 `sqlitex_users` 같은 사용자 객체까지 걸러서 직접 비교한다.
 	query := fmt.Sprintf(`SELECT name, type, sql, tbl_name FROM %s.sqlite_master
                          WHERE %s ORDER BY name`, sqliteQuoteIdent(schema), sqliteUserObjectPredicate)
-	h.bestEffort("sqlite objects", query, func(rows *sql.Rows) error {
+	h.bestEffort(sqliteObjectsLabel, query, func(rows *sql.Rows) error {
 		v, err := sqliteRow(rows)
 		if err != nil {
 			return err
@@ -299,7 +340,7 @@ func (h *harvester) sqliteTriggers(schema string, objects []ObjectDoc) {
 	}
 	query := fmt.Sprintf(`SELECT name, tbl_name, sql FROM %s.sqlite_master
                          WHERE type = 'trigger' AND %s ORDER BY name`, sqliteQuoteIdent(schema), sqliteUserObjectPredicate)
-	h.bestEffort("sqlite triggers", query, func(rows *sql.Rows) error {
+	h.bestEffort(sqliteTriggersLabel, query, func(rows *sql.Rows) error {
 		v, err := sqliteRow(rows)
 		if err != nil {
 			return err

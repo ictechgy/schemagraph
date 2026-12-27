@@ -18,7 +18,7 @@ ACTION_ENGINE = RUNNER.parents[1] / 'engine'
 TOOL_STUB = '''#!{python}
 import json, os, pathlib, shutil, sys
 tool, args = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
-with open(os.environ['SG_TEST_TOOLS'], 'a') as out: out.write(json.dumps({{'tool': tool, 'cwd': os.getcwd(), 'args': args}})+'\\n')
+with open(os.environ['SG_TEST_TOOLS'], 'a') as out: out.write(json.dumps({{'tool': tool, 'cwd': os.getcwd(), 'args': args, 'stdin': sys.stdin.read()}})+'\\n')
 if tool == 'cargo' and args[:1] == ['--version']: print(os.environ['SG_TEST_CARGO_VERSION'])
 elif tool == 'cargo':
     args = args[1:] if args[0].startswith('+') else args
@@ -47,6 +47,7 @@ import json, os, pathlib, sys, time
 args = sys.argv[1:]
 assert args[0] == 'review'
 with open(os.environ['SG_TEST_CALLS'], 'a') as out: out.write(json.dumps(args)+'\\n')
+with open(os.environ['SG_TEST_CALLS']+'.stdin', 'a') as out: out.write(sys.stdin.read())
 if os.environ.get('SG_TEST_PID'): pathlib.Path(os.environ['SG_TEST_PID']).write_text(str(os.getpid()))
 mode = args[args.index('--format')+1]
 if os.environ.get('SG_TEST_SLEEP'): time.sleep(3)
@@ -67,10 +68,10 @@ raise SystemExit(int(os.environ.get('SG_TEST_EXIT', '0')))
                     'SG_TEST_EXIT', 'SG_TEST_SLEEP', 'SG_TEST_CHANGE'):
             self.env.pop(key, None)
 
-    def run_action(self, **values):
+    def run_action(self, stdin=None, **values):
         # composite 단계는 working-directory 없이 GITHUB_WORKSPACE를 cwd로 실행된다.
         return subprocess.run([sys.executable, str(RUNNER)], env={**self.env, **values},
-                              cwd=self.workspace, capture_output=True, text=True, timeout=20)
+                              cwd=self.workspace, input=stdin, capture_output=True, text=True, timeout=20)
 
     def outputs(self):
         return dict(line.split('=', 1) for line in (self.root/'outputs').read_text().splitlines())
@@ -122,6 +123,14 @@ raise SystemExit(int(os.environ.get('SG_TEST_EXIT', '0')))
         self.assert_tools_ran_in_action_source(['cargo', 'cargo'])
         build = self.tool_calls()[-1]['args']
         self.assertTrue(Path(build[build.index('--target-dir')+1]).is_relative_to(self.workspace/'reports/review'))
+
+    def test_children_do_not_read_the_step_stdin(self):
+        # 러너가 stdin을 열어 둔 채면 입력을 읽는 자식이 제한 시간까지 멈추고, 내용이 있으면 결과가 달라진다.
+        self.use_source_build()
+        result = self.run_action(stdin='text from the workflow step\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root/'calls.stdin').read_text(), '')
+        self.assertEqual([call['stdin'] for call in self.tool_calls()], ['', ''])
 
     def test_reports_and_strict_decision_are_preserved_with_literal_paths(self):
         result = self.run_action(SG_TEST_EXIT='1')

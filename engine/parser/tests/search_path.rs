@@ -165,7 +165,7 @@ fn declared_search_path_resolves_unqualified_names_in_path_order() {
 }
 
 #[test]
-fn routines_without_a_declared_search_path_keep_their_own_schema() {
+fn routines_without_a_declared_search_path_do_not_pick_among_schemas() {
     let sql = definition("count_items", "sql", "", "SELECT count(*) FROM items");
     // 몸체 안의 SET search_path 문자열은 routine 설정이 아니다.
     let plpgsql = definition(
@@ -180,24 +180,24 @@ fn routines_without_a_declared_search_path_keep_their_own_schema() {
         // pg_get_functiondef가 아닌 몸체 원문만 실린 문서도 그대로다.
         routine("bare", "sql", "SELECT count(*) FROM items"),
     ]);
-    assert!(has_edge(
-        &graph,
-        "public.count_items",
-        "public.items",
-        EdgeKind::Reads
-    ));
-    assert!(has_edge(
-        &graph,
-        "public.copy_items",
-        "public.items",
-        EdgeKind::Writes
-    ));
-    assert!(has_edge(
-        &graph,
-        "public.bare",
-        "public.items",
-        EdgeKind::Reads
-    ));
+    // 호출 세션의 경로가 app.items와 public.items 중 하나를 고른다. PostgreSQL에는 소유 스키마를
+    // 먼저 보는 규칙이 없으므로 간선 대신 두 후보를 싣는다.
+    for owner in ["public.count_items", "public.copy_items", "public.bare"] {
+        let id = VertexId::from_raw(owner);
+        assert!(graph.outgoing(&id).is_empty(), "{owner}");
+        assert_eq!(state(&graph, owner), AnalysisState::Partial, "{owner}");
+        let candidates: Vec<_> = graph.analysis()[&id]
+            .diagnostics
+            .iter()
+            .flat_map(|diagnostic| &diagnostic.candidates)
+            .map(|candidate| candidate.as_str())
+            .collect();
+        assert_eq!(candidates, ["app.items", "public.items"], "{owner}");
+    }
+    // 이름을 담은 스키마가 하나면 소유 스키마가 아니어도 그 관계를 가리킨다.
+    let single = analyze_with(vec![routine("f", "sql", "SELECT id FROM orders")], vec![]);
+    assert!(has_edge(&single, "app.f", "public.orders", EdgeKind::Reads));
+    assert_eq!(state(&single, "app.f"), AnalysisState::Complete);
     assert!(!graph
         .edges()
         .iter()

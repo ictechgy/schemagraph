@@ -726,6 +726,86 @@ pub fn read_bounded_regular_file(path: &Path, limit: u64) -> io::Result<(Vec<u8>
     read_regular(fs::File::from(file), limit).map_err(|failure| failure.into_io_error(limit))
 }
 
+/// 되감거나 다시 열어야 하는 입력을 상한과 함께 정규 파일로만 연다. 링크는 따라간다.
+///
+/// FIFO·장치는 다시 읽을 수 없고 열기만 해도 끝없이 기다릴 수 있어 거절한다. 상한은 여는 시점의 크기와 실제로 읽은 바이트 양쪽에 건다 — 읽는 동안
+/// 자라는 파일이 조용히 잘린 정상 입력으로 보이지 않게 넘으면 오류다.
+pub fn open_regular_file(path: &Path, limit: u64) -> io::Result<BoundedFile> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        fs::File::from(open(path, flags, Mode::empty())?)
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file (directories, FIFOs, and devices are not read)",
+        ));
+    }
+    if metadata.len() > limit {
+        return Err(too_large(limit));
+    }
+    Ok(BoundedFile {
+        file,
+        limit,
+        position: 0,
+    })
+}
+
+/// 한 번만 읽는 입력을 상한과 함께 연다. 셸의 `<(…)`나 FIFO로 넘긴 그래프도 받는다.
+///
+/// 쓰는 쪽을 기다리는 것은 사용자가 그 경로를 직접 준 결과라 막지 않는다. 길이를 미리 알 수 없는 입력도
+/// 읽은 바이트가 상한을 넘으면 오류다.
+pub fn open_bounded_stream(path: &Path, limit: u64) -> io::Result<BoundedFile> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.is_file() && metadata.len() > limit {
+        return Err(too_large(limit));
+    }
+    Ok(BoundedFile {
+        file,
+        limit,
+        position: 0,
+    })
+}
+
+fn too_large(limit: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("file exceeds {limit} bytes"),
+    )
+}
+
+/// [`open_regular_file`]과 [`open_bounded_stream`]이 연 입력. 상한을 넘겨 읽으면 오류를 낸다.
+#[derive(Debug)]
+pub struct BoundedFile {
+    file: fs::File,
+    limit: u64,
+    position: u64,
+}
+
+impl io::Read for BoundedFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.file.read(buffer)?;
+        self.position = self.position.saturating_add(count as u64);
+        if self.position > self.limit {
+            return Err(too_large(self.limit));
+        }
+        Ok(count)
+    }
+}
+
+impl io::Seek for BoundedFile {
+    fn seek(&mut self, target: io::SeekFrom) -> io::Result<u64> {
+        self.position = self.file.seek(target)?;
+        Ok(self.position)
+    }
+}
+
 /// 이 빌드에는 no-follow 파일 디스크립터 API가 없어 정규 파일임을 보장할 수 없다.
 #[cfg(not(unix))]
 pub fn read_bounded_regular_file(_path: &Path, _limit: u64) -> io::Result<(Vec<u8>, fs::Metadata)> {
@@ -741,7 +821,8 @@ fn read_bounded(path: &Path, limit: u64, label: &str) -> Result<Vec<u8>, String>
 
     let file = open(
         path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        // FIFO를 열 때 쓰는 쪽을 기다리며 멈추지 않게 한다. 정규 파일인지는 연 fd로 확인한다.
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
         Mode::empty(),
     )
     .map_err(|error| io_error(&format!("securely open {label}"), path, error.into()))?;
@@ -1675,6 +1756,71 @@ mod tests {
             conflict(&sourced, &ordered),
             "imported routine 'r' conflicts with an existing query source"
         );
+    }
+
+    /// 이름이 FIFO인 manifest를 열 때 쓰는 쪽을 기다리며 멈추면 이 테스트가 끝나지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_input_is_rejected_without_blocking() {
+        let directory = tempdir().unwrap();
+        let fifo = directory.path().join("manifest.json");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        let error = read_bounded_file(&fifo, 1024, "dbt manifest").unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+        let error = open_regular_file(&fifo, 1024).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// 그래프는 한 번만 읽으므로 파이프로 받을 수 있지만, 파이프도 상한을 넘기지는 못한다.
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_stream_reads_a_fifo_up_to_the_limit() {
+        use std::io::{Read, Write};
+
+        let directory = tempdir().unwrap();
+        let fifo = directory.path().join("graph.json");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        for (limit, accepted) in [(4, true), (3, false)] {
+            let target = fifo.clone();
+            // 읽는 쪽이 열기 전에 쓰는 쪽이 닫으면 macOS의 읽기 열기는 다음 쓰는 쪽을 기다리며 돌아오지 않는다.
+            let (opened, wait) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let mut file = fs::OpenOptions::new().write(true).open(target)?;
+                file.write_all(b"1234")?;
+                wait.recv().map_err(io::Error::other)
+            });
+            let mut stream = open_bounded_stream(&fifo, limit).unwrap();
+            opened.send(()).unwrap();
+            let mut text = String::new();
+            let read = stream.read_to_string(&mut text);
+            writer.join().unwrap().unwrap();
+            assert_eq!(read.is_ok(), accepted, "{limit}: {read:?}");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_reader_fails_when_the_file_outgrows_the_limit() {
+        use std::io::{Read, Seek, Write};
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("graph.json");
+        fs::write(&path, "1234").unwrap();
+        let mut file = open_regular_file(&path, 4).unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        file.rewind().unwrap();
+        file.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "12341234");
+        // 연 뒤에 자란 파일도 잘린 정상 입력으로 보이지 않는다.
+        let mut appended = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        appended.write_all(b"5").unwrap();
+        file.rewind().unwrap();
+        let error = file.read_to_string(&mut text).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let error = open_regular_file(&path, 4).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[cfg(unix)]

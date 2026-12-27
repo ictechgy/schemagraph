@@ -55,8 +55,18 @@ pub fn document_from_value(value: Value) -> Result<CatalogDocument, String> {
 /// NDJSON은 헤더와 본문을 따로 읽으므로 필드 변환과 최종 진단 집계를 분리한다.
 pub(crate) fn decode_document(mut value: Value) -> Result<CatalogDocument, String> {
     let version = wire_version(&value)?;
-    if version == 1 && required_features(&value).contains("external-queries-v1") {
-        return Err("external query records require catalog v2 and external-queries-v1".into());
+    if version == 1 {
+        if required_features(&value).contains("external-queries-v1") {
+            return Err("external query records require catalog v2 and external-queries-v1".into());
+        }
+        // v1에는 이 협상이 없다(schemas/catalog-v1.schema.json). 무시하면 "모르면 읽지 말라"는 생산자의
+        // 요구가 사라지고, 아는 이름만 받아 주면 스키마와 엔진의 답이 달라진다.
+        if value.get("required_features").is_some() {
+            return Err(
+                "catalog v1 does not define 'required_features'; emit version 2 to declare features"
+                    .into(),
+            );
+        }
     }
     if version == 2 {
         validate_v2(&value)?;
@@ -69,7 +79,23 @@ pub(crate) fn decode_document(mut value: Value) -> Result<CatalogDocument, Strin
         map.insert("reader".into(), reader);
         map.insert("version".into(), json!(DOCUMENT_VERSION));
     }
-    serde_json::from_value(value).map_err(|error| format!("invalid catalog fields: {error}"))
+    let doc: CatalogDocument = serde_json::from_value(value)
+        .map_err(|error| format!("invalid catalog fields: {error}"))?;
+    if let Some(context) = &doc.context {
+        validate_context(context)?;
+    }
+    Ok(doc)
+}
+
+/// JSON의 context와 NDJSON의 헤더·마지막 레코드의 context가 함께 지키는 값 범위다.
+pub(crate) fn validate_context(context: &crate::document::CollectionContext) -> Result<(), String> {
+    // 서버가 내는 값은 0·1·2뿐이다. 다른 값을 "0이 아니면 접는다"로 읽으면 근거 없는 규칙이 된다.
+    match context.lower_case_table_names {
+        Some(value) if value > 2 => Err(format!(
+            "context.lower_case_table_names is {value}; MySQL and MariaDB report 0, 1 or 2"
+        )),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn finish_document(
@@ -96,9 +122,22 @@ pub(crate) fn finish_document(
     doc
 }
 
+/// 식별자가 겹쳐 두 문서 사이에서 어느 것이 바뀌었는지 가릴 수 없는 항목 수.
+///
+/// 비교가 0건이어도 바뀐 것이 없다는 뜻이 아니므로 review가 불완전한 결과로 알린다.
+pub fn duplicate_identities(doc: &CatalogDocument) -> usize {
+    duplicate_counts(doc).into_values().sum()
+}
+
 /// 같은 식별자의 반복을 버전과 무관하게 세어 그래프 병합이 손실 없이 보이지 않게 한다.
 /// 기존 v1 생산자의 입력은 계속 받되 소비자가 중복의 영향을 알 수 있게 한다.
 fn duplicate_record_notes(doc: &CatalogDocument) -> Vec<String> {
+    duplicate_counts(doc).into_iter().filter(|(_, count)| *count > 0).map(|(kind, count)| {
+        format!("catalog contains {count} duplicate {kind} identities; repeated records may be merged; emit unique records")
+    }).collect()
+}
+
+fn duplicate_counts(doc: &CatalogDocument) -> std::collections::BTreeMap<&'static str, usize> {
     let mut counts = std::collections::BTreeMap::from([
         (
             "schema",
@@ -123,24 +162,26 @@ fn duplicate_record_notes(doc: &CatalogDocument) -> Vec<String> {
                 (
                     &routine.name,
                     &routine.kind,
-                    routine.signature.as_deref().unwrap_or(""),
+                    schemagraph_core::normalized_signature(routine.signature.as_deref()),
                     &routine.member_of,
                 )
             }));
         for object in &schema.objects {
             *counts.entry("column").or_default() +=
                 duplicate_count(object.columns.iter().map(|column| &column.name));
-            *counts.entry("constraint").or_default() +=
-                duplicate_count(object.constraints.iter().map(|constraint| &constraint.name));
+            *counts.entry("constraint").or_default() += duplicate_count(
+                object
+                    .constraints
+                    .iter()
+                    .map(crate::document::ConstraintDoc::identity),
+            );
             *counts.entry("index").or_default() +=
                 duplicate_count(object.indexes.iter().map(|index| &index.name));
             *counts.entry("trigger").or_default() +=
                 duplicate_count(object.triggers.iter().map(|trigger| &trigger.name));
         }
     }
-    counts.into_iter().filter(|(_, count)| *count > 0).map(|(kind, count)| {
-        format!("catalog contains {count} duplicate {kind} identities; repeated records may be merged; emit unique records")
-    }).collect()
+    counts
 }
 
 fn duplicate_count<T: Ord>(identities: impl IntoIterator<Item = T>) -> usize {
@@ -162,10 +203,23 @@ fn validate_v2(value: &Value) -> Result<(), String> {
     {
         return Err("catalog v2 requires a nonempty 'producer.name'".into());
     }
+    let declared = declared_features(value)?;
+    for needed in required_features(value) {
+        if !declared.contains(needed) {
+            return Err(format!(
+                "catalog v2 uses '{needed}' without declaring it in required_features"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 문서가 선언한 필수 기능. 이 엔진이 모르는 이름이 하나라도 있으면 읽지 않는다.
+fn declared_features(value: &Value) -> Result<BTreeSet<String>, String> {
     let features = value
         .get("required_features")
         .and_then(Value::as_array)
-        .ok_or("catalog v2 requires 'required_features' as an array of feature names")?;
+        .ok_or("catalog 'required_features' must be an array of feature names; v2 requires it")?;
     let mut declared = BTreeSet::new();
     for feature in features {
         let name = feature
@@ -176,14 +230,7 @@ fn validate_v2(value: &Value) -> Result<(), String> {
         }
         declared.insert(name.to_owned());
     }
-    for needed in required_features(value) {
-        if !declared.contains(needed) {
-            return Err(format!(
-                "catalog v2 uses '{needed}' without declaring it in required_features"
-            ));
-        }
-    }
-    Ok(())
+    Ok(declared)
 }
 
 /// 기능을 쓰는 레코드만 확인해 미지 필드의 내용을 알려진 의미로 오인하지 않는다.
@@ -431,6 +478,59 @@ mod tests {
                 document_from_value(document_to_value(&from_json, version).unwrap()).unwrap(),
                 from_json
             );
+        }
+    }
+
+    #[test]
+    fn constraints_of_different_kinds_may_share_a_name() {
+        let read = |kinds: [&str; 2]| {
+            let constraints =
+                kinds.map(|kind| json!({"name": "dup", "kind": kind, "columns": ["a"]}));
+            let table = json!({"name":"t", "kind":"table", "columns":[], "constraints":constraints,
+                "indexes":[], "triggers":[]});
+            let schemas = json!([{"name":"main", "objects":[table], "routines":[]}]);
+            let doc = document_from_value(document_with(json!({ "schemas": schemas }))).unwrap();
+            assert_eq!(doc.schemas[0].objects[0].constraints.len(), 2);
+            doc.limitations
+        };
+        assert!(read(["unique", "fk"]).is_empty());
+        assert!(!read(["fk", "fk"]).is_empty());
+    }
+
+    fn document_with(extra: Value) -> Value {
+        let mut value = json!({
+            "version": 1, "dialect": "mysql", "reader": "t", "schemas": [], "limitations": []
+        });
+        for (key, field) in extra.as_object().expect("test fields are an object") {
+            value[key] = field.clone();
+        }
+        value
+    }
+
+    #[test]
+    fn v1_documents_cannot_declare_required_features() {
+        // 아는 이름이나 빈 목록도 v1에는 없는 키다. schemas/catalog-v1.schema.json과 답이 같아야 한다.
+        for features in [
+            json!(["future-v9"]),
+            json!(["usage-v1"]),
+            json!([]),
+            json!("usage-v1"),
+            json!(null),
+        ] {
+            let value = document_with(json!({ "required_features": features }));
+            let error = document_from_value(value).unwrap_err();
+            assert!(error.contains("required_features"), "{error}");
+        }
+        assert!(document_from_value(document_with(json!({}))).is_ok());
+    }
+
+    #[test]
+    fn lower_case_table_names_accepts_only_server_values() {
+        for (value, accepted) in [(0, true), (1, true), (2, true), (3, false), (255, false)] {
+            let context = json!({"source_id": "x", "catalog_complete": true,
+                "lower_case_table_names": value});
+            let result = document_from_value(document_with(json!({"context": context})));
+            assert_eq!(result.is_ok(), accepted, "{value}: {result:?}");
         }
     }
 }

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"sort"
 	"strings"
@@ -119,6 +120,10 @@ func (h *harvester) streamNDJSON(w io.Writer, version int) error {
 			return err
 		}
 	}
+	// 트레일러가 없는 스트림은 소비자가 끊긴 문서로 거절하고, 파일 출력은 이전 스냅샷을 그대로 둔다.
+	if h.failure != nil {
+		return h.failure
+	}
 	if err := stream.footer(sortedDistinct(h.limitations), h.collectionContext(true)); err != nil {
 		return err
 	}
@@ -201,7 +206,7 @@ func (h *harvester) oracleSchema(schema string) SchemaDoc {
 	views := h.collectViews()
 	triggers := h.collectTriggers()
 	for i := range objects {
-		key := schema + "." + objects[i].Name
+		key := catalogName{schema, objects[i].Name}
 		if body, ok := views[key]; ok {
 			objects[i].Body = &body
 		}
@@ -209,6 +214,15 @@ func (h *harvester) oracleSchema(schema string) SchemaDoc {
 		if objects[i].Triggers == nil {
 			objects[i].Triggers = []TriggerDoc{}
 		}
+		delete(triggers, key)
+	}
+	// 전역 임시 테이블처럼 객체 목록에 없는 대상의 트리거다.
+	orphans := 0
+	for _, unmatched := range triggers {
+		orphans += len(unmatched)
+	}
+	if orphans > 0 {
+		h.markIncomplete(fmt.Sprintf("%s: %d triggers target tables missing from the scanned catalog and were not collected", schema, orphans))
 	}
 	routines := h.collectRoutines()[schema]
 	sd := SchemaDoc{Name: schema, Objects: objects, Routines: routines}

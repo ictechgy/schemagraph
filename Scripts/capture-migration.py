@@ -54,7 +54,7 @@ def apply_sql(database, sql):
 
 def run_engine(engine, arguments, allowed=(0,)):
     """Use argv without a shell and preserve non-success as a capture failure."""
-    result = subprocess.run([str(engine), *map(str, arguments)], capture_output=True,
+    result = subprocess.run([str(engine), *map(str, arguments)], stdin=subprocess.DEVNULL, capture_output=True,
                             text=True, encoding='utf-8', timeout=120, check=False)
     if result.returncode not in allowed:
         raise RuntimeError(f'schemagraph {arguments[0]} failed with exit {result.returncode}: {result.stderr[:2000]}')

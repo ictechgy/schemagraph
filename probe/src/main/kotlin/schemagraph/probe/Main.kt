@@ -203,10 +203,13 @@ private const val REDACTED = "<redacted>"
 /** jdbc:와 subprotocol만 안내에 싣는다 — 이 모양이 아니면 원문 일부일 수 있어 싣지 않는다. */
 private val SUBPROTOCOL = Regex("[A-Za-z][A-Za-z0-9+._-]{0,63}")
 
-/** 드라이버가 URL 일부만 되풀이한 모양: //user:pw@, user/pw@(Oracle thin), (…)password=값. */
-private val URL_USERINFO = Regex("//[^/@\\s]+@")
+/** 드라이버가 URL 일부만 되풀이한 모양: //user:pw@, user/pw@(Oracle thin), (…)password=값. Go credentialPatterns와 같은 규칙이다. */
+private val URL_USERINFO = Regex("//[^/\\s\"']*@")
 private val SLASH_CREDENTIALS = Regex("[^\\s/:@;=]+/[^\\s/@]*@")
-private val PASSWORD_VALUE = Regex("(?i)(password\\s*=\\s*)[^;&\\s]*")
+private val PASSWORD_VALUE = Regex(
+    "(?i)((?:(?:password|passwd|pwd|secret)[\"']?\\s*[=:]|token[\"']?\\s*=|token[\"']\\s*:)\\s*)" +
+        "(\"[^\"]*\"|'[^']*'|[^;&\\s,)\"']+)",
+)
 
 /**
  * 연결·추출 실패를 사용자에게 보일 문구로 바꾼다. DriverManager는 받아 주는 드라이버가 없으면

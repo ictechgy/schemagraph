@@ -137,15 +137,30 @@ fn review_postgres_sequence_builtins_are_not_missing_user_functions() {
         ] {
             let mut orders = table("orders", &["id"]);
             orders["columns"][0]["default"] = json!(expression);
-            let graph = analyze(dialect, vec![orders], vec![]);
-            assert!(
-                !graph
-                    .limitations()
+            let mut sequence = table("order_seq", &[]);
+            sequence["kind"] = json!("sequence");
+            let graph = analyze(dialect, vec![orders.clone(), sequence], vec![]);
+            let limited = |graph: &Graph, word: &str| {
+                let notes = graph.limitations();
+                notes
                     .iter()
-                    .any(|note| note.contains("DEFAULT")),
+                    .any(|note| note.contains("DEFAULT") && note.contains(word))
+            };
+            assert!(
+                !limited(&graph, ""),
                 "{dialect}: {expression}: {:?}",
                 graph.limitations()
             );
+            let names_sequence = expression != "lastval()";
+            assert_eq!(
+                has_edge(&graph, "s.orders.id", "s.order_seq", EdgeKind::UsesSequence),
+                names_sequence,
+                "{dialect}: {expression}"
+            );
+            // 시퀀스가 카탈로그에 없으면 없는 함수가 아니라 없는 시퀀스라고 말한다.
+            let missing = analyze(dialect, vec![orders], vec![]);
+            assert!(!limited(&missing, "function"));
+            assert_eq!(limited(&missing, "sequence s.order_seq"), names_sequence);
         }
     }
 }
@@ -205,6 +220,15 @@ fn feedback_default_expression_does_not_guess_overloads_or_accept_trailing_sql()
         .edges()
         .iter()
         .any(|edge| edge.kind == EdgeKind::DependsOn));
+    // `dead`가 실제로 불릴 수 있는 오버로드를 후보로 내지 않게 하는 근거다.
+    let analysis = &graph.analysis()[&vertex("s.orders.ambiguous")];
+    assert_eq!(analysis.state, AnalysisState::Partial);
+    let candidates: Vec<_> = analysis.diagnostics[0]
+        .candidates
+        .iter()
+        .map(|id| id.as_str())
+        .collect();
+    assert_eq!(candidates, ["s.next_id(integer)", "s.next_id(text)"]);
     assert!(graph
         .limitations()
         .iter()

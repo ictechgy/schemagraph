@@ -124,9 +124,9 @@ class PostgresSchemaMetadataTest {
     @Test
     fun schemaWideColumnsAreSplitByExactTableName() {
         h2("CREATE SCHEMA SGFIX", "CREATE TABLE SGFIX.A_B (ONLY_IN_A_B INT)", "CREATE TABLE SGFIX.A1B (ONLY_IN_A1B INT)").use { conn ->
-            // getColumns의 테이블 인자는 LIKE 패턴이라, 객체마다 물으면 A_B가 A1B의 컬럼까지 잡는다.
+            // getColumns의 테이블 인자는 LIKE 패턴이지만, 객체마다 묻는 경로도 A1B의 컬럼을 A_B에 넣지 않는다.
             val perObject = objectsOf(collect(ScriptedConnection(conn)))
-            assertEquals(setOf("ONLY_IN_A_B", "ONLY_IN_A1B"), perObject.getValue("A_B").columns.map { it.name }.toSet())
+            assertEquals(listOf("ONLY_IN_A_B"), perObject.getValue("A_B").columns.map { it.name })
             val schemaWide = objectsOf(collect(pgjdbcLike(conn)))
             assertEquals(listOf("ONLY_IN_A_B"), schemaWide.getValue("A_B").columns.map { it.name })
             assertEquals(listOf("ONLY_IN_A1B"), schemaWide.getValue("A1B").columns.map { it.name })

@@ -77,6 +77,25 @@ impl VertexKind {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VertexId(Arc<str>);
 
+/// 시그니처가 매개변수가 없다고 적었는가. 문서는 인자 없는 목록을 `""`로도 `"()"`로도 적는다.
+pub fn is_empty_signature(signature: &str) -> bool {
+    let signature = signature.trim();
+    signature
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or(signature)
+        .trim()
+        .is_empty()
+}
+
+/// 매개변수가 없는 시그니처(`""`·`" "`·`"()"`)를 생략한 것과 같게 본다.
+///
+/// 정점 id, 중복 판정, diff의 짝짓기, review 지문이 모두 이 규칙을 쓴다. 한 곳만 다르면 같은 routine이 다른
+/// 대상으로 갈리거나 다른 routine이 한 대상으로 합쳐진다.
+pub fn normalized_signature(signature: Option<&str>) -> Option<&str> {
+    signature.filter(|signature| !is_empty_signature(signature))
+}
+
 impl VertexId {
     /// 이름 컴포넌트에서 id 구분자로 쓰이는 문자를 percent-escape한다.
     ///
@@ -101,7 +120,7 @@ impl VertexId {
 
     fn routine_component(name: &str, signature: Option<&str>) -> String {
         let name = Self::component(name);
-        match signature.filter(|signature| !signature.is_empty()) {
+        match normalized_signature(signature) {
             Some(signature) => format!("{name}({})", Self::component(signature)),
             None => name,
         }
@@ -257,6 +276,9 @@ pub struct Evidence {
     pub detail: String,
 }
 
+/// 컬럼 DEFAULT가 부르는 대상을 하나로 고르지 못했다는 진단의 코드.
+pub const DEFAULT_PARTIAL_CODE: &str = "SG_DEFAULT_PARTIAL";
+
 /// 방향 간선 하나.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edge {
@@ -264,6 +286,27 @@ pub struct Edge {
     pub to: VertexId,
     pub kind: EdgeKind,
     pub evidence: Vec<Evidence>,
+}
+
+impl Edge {
+    /// 뷰가 자기 트리거를 발화하는 관계인가. 객체 레벨 투영에서만 자기 루프가 된다.
+    ///
+    /// 그 뷰를 살아 있게 하는 근거지만, 트리거와 뷰 사이의 간선 하나를 접은 것이라 순환이나 규칙 위반은 아니다.
+    pub fn is_own_trigger(&self) -> bool {
+        self.kind == EdgeKind::Fires && self.from == self.to
+    }
+
+    /// 컬럼 DEFAULT가 부르는 함수와의 관계인가.
+    ///
+    /// 객체 레벨로 투영하면 출발점이 컬럼에서 객체로 바뀌어 id로는 알 수 없다. 식을 읽어 만드는 `DependsOn`은
+    /// DEFAULT뿐이고, 서버 카탈로그가 알려 준 의존은 층이 다르다. 근거 문구는 이름을 그대로 담으므로 보지 않는다.
+    pub fn is_column_default(&self) -> bool {
+        self.kind == EdgeKind::DependsOn
+            && self
+                .evidence
+                .iter()
+                .any(|evidence| evidence.layer == EvidenceLayer::BodyParse)
+    }
 }
 
 /// 정점.
@@ -531,7 +574,8 @@ impl Graph {
     ///
     /// Member → Object → Schema로 부모를 따라 올라간다. 사상 결과
     /// 양 끝이 같은 간선(자기 루프)과, 그 레벨보다 위에 조상이 없는 정점
-    /// (Member 레벨에서 object 등)은 사라진다. `limitations`는 그대로 계승한다.
+    /// (Member 레벨에서 object 등)은 사라진다. 뷰의 트리거가 뷰에 거는 `Fires`만 뷰의 자기 간선으로
+    /// 남는다(`Edge::is_own_trigger`). `limitations`는 그대로 계승한다.
     pub fn project(&self, level: Level) -> Graph {
         let mut ancestors = Ancestors::new(self, level);
         let mut projected = Graph::new();
@@ -556,7 +600,12 @@ impl Graph {
             // 투영으로 붕괴된 간선(from≠to였는데 같은 조상에 수렴)은 버린다.
             // 단, 원래부터 자기 루프였던 간선(자기 참조 FK 등)은 진짜 순환이라
             // 유지한다 — 둘을 구분하지 않으면 자기 루프 순환이 사라진다.
-            if from == to && edge.from != edge.to {
+            // 뷰의 `Fires`도 남긴다. 트리거는 누가 부르지 않아도 실행되므로, 트리거 정점과 함께 이 사실까지
+            // 지우면 `dead`가 트리거로 쓰이는 뷰와 그 트리거가 부르는 함수를 후보로 낸다.
+            if from == to
+                && edge.from != edge.to
+                && !(edge.kind == EdgeKind::Fires && self.vertices[&to].kind == VertexKind::View)
+            {
                 return None;
             }
             Some(Edge {
@@ -608,6 +657,9 @@ impl Graph {
                 projected.set_analysis(id.clone(), analysis);
             }
         }
+        if level == Level::Object {
+            self.lift_candidates(&mut ancestors, &mut projected);
+        }
         for ((from, to, kind), origins) in &self.origins {
             let (Some(from), Some(to)) = (ancestors.of(from), ancestors.of(to)) else {
                 continue;
@@ -622,6 +674,56 @@ impl Graph {
             }
         }
         projected
+    }
+
+    /// 투영이 지운 멤버의 후보 진단을 그 객체의 분석에 합친다.
+    ///
+    /// 컬럼 간선은 객체 간선으로 올라가는데 컬럼 DEFAULT의 후보만 사라지면, 투영한 그래프의 `dead`가 쓰이는 함수를
+    /// 의존자 없는 정점으로 낸다. 후보가 없는 진단은 그 멤버에 대한 설명이라 옮기지 않는다.
+    ///
+    /// 객체마다 모아 한 번만 싣는다. 컬럼마다 다시 정렬하고 검증하면 넓은 테이블에서 제곱이 된다.
+    fn lift_candidates(&self, ancestors: &mut Ancestors<'_>, projected: &mut Graph) {
+        let mut merged: BTreeMap<VertexId, ObjectAnalysis> = BTreeMap::new();
+        for (id, analysis) in &self.analysis {
+            let Some(owner) = ancestors.of(id).filter(|owner| owner != id) else {
+                continue;
+            };
+            let lifted: Vec<Diagnostic> = analysis
+                .diagnostics
+                .iter()
+                .filter_map(|diagnostic| {
+                    let mut diagnostic = diagnostic.clone();
+                    diagnostic.candidates = diagnostic
+                        .candidates
+                        .iter()
+                        .filter_map(|candidate| ancestors.of(candidate))
+                        .filter(|candidate| *candidate != owner)
+                        .collect();
+                    (!diagnostic.candidates.is_empty()).then_some(diagnostic)
+                })
+                .collect();
+            if lifted.is_empty() {
+                continue;
+            }
+            let owned = merged.entry(owner).or_insert_with_key(|owner| {
+                projected
+                    .analysis
+                    .get(owner)
+                    .cloned()
+                    .unwrap_or_else(|| ObjectAnalysis {
+                        state: analysis.state,
+                        scope: analysis.scope.clone(),
+                        body_hash: None,
+                        diagnostics: Vec::new(),
+                        source: None,
+                    })
+            });
+            owned.state = owned.state.max(analysis.state);
+            owned.diagnostics.extend(lifted);
+        }
+        for (owner, analysis) in merged {
+            projected.set_analysis(owner, analysis);
+        }
     }
 
     /// 의존성 간선만으로 계산한 강연결 요소(Tarjan). 크기 1짜리도 돌려주므로
@@ -919,6 +1021,17 @@ mod tests {
                 outgoing.chain(incoming).collect::<Vec<_>>()
             })
             .collect()
+    }
+
+    #[test]
+    fn 공백뿐인_시그니처는_생략한_것과_같은_id다() {
+        let id = |signature| VertexId::routine("s", None, "f", signature);
+        for blank in ["", " ", "\t\n"] {
+            assert_eq!(normalized_signature(Some(blank)), None);
+            assert_eq!(id(Some(blank)), id(None));
+        }
+        assert_eq!(normalized_signature(Some(" text")), Some(" text"));
+        assert_ne!(id(Some("text")), id(None));
     }
 
     #[test]
@@ -1379,6 +1492,79 @@ mod tests {
         let raw = VertexId::from_raw("s.literal.name");
         assert_eq!(raw.as_str(), "s.literal.name");
         assert_eq!(raw.parent().unwrap().as_str(), "s.literal");
+    }
+
+    #[test]
+    fn 투영은_뷰의_트리거_발화만_자기_간선으로_남긴다() {
+        for (kind, kept) in [(VertexKind::View, true), (VertexKind::Table, false)] {
+            let mut graph = Graph::new();
+            let owner = VertexId::object("s", "v");
+            let trigger = VertexId::member("s", "v", "t");
+            graph.add_vertex(Vertex {
+                kind,
+                ..table("s", "v")
+            });
+            graph.add_vertex(Vertex {
+                id: trigger.clone(),
+                kind: VertexKind::Trigger,
+                name: "t".into(),
+                schema: "s".into(),
+            });
+            graph.add_edge(Edge {
+                from: trigger,
+                to: owner,
+                kind: EdgeKind::Fires,
+                evidence: vec![],
+            });
+            let projected = graph.project(Level::Object);
+            let edges = projected.edges();
+            assert_eq!(edges.len(), usize::from(kept), "{kind:?}");
+            assert!(edges.iter().all(|edge| edge.is_own_trigger()));
+            assert!(graph.project(Level::Schema).edges().is_empty());
+        }
+    }
+
+    #[test]
+    fn 넓은_테이블의_컬럼_후보를_한_번에_합친다() {
+        // 컬럼마다 누적 목록을 복제하고 정렬하면 2억 번 넘게 복제한다.
+        const COLUMNS: usize = 20_000;
+        let mut graph = Graph::new();
+        graph.add_vertex(table("s", "a"));
+        graph.add_vertex(table("s", "b"));
+        let target = VertexId::object("s", "b");
+        for index in 0..COLUMNS {
+            let name = format!("c{index:05}");
+            let id = VertexId::member("s", "a", &name);
+            graph.add_vertex(Vertex {
+                id: id.clone(),
+                kind: VertexKind::Column,
+                name: name.as_str().into(),
+                schema: "s".into(),
+            });
+            let state = match index {
+                7 => AnalysisState::Unsupported,
+                _ => AnalysisState::Partial,
+            };
+            // 이웃한 두 컬럼의 진단은 같다. 합친 목록에는 한 번만 남는다.
+            let message = format!("gap {:05}", index / 2);
+            let diagnostic =
+                Diagnostic::new("X", message, None).with_candidates(vec![target.clone()]);
+            graph.set_analysis(
+                id,
+                ObjectAnalysis {
+                    state,
+                    scope: "default".into(),
+                    body_hash: None,
+                    diagnostics: vec![diagnostic],
+                    source: None,
+                },
+            );
+        }
+        let projected = graph.project(Level::Object);
+        let merged = &projected.analysis()[&VertexId::object("s", "a")];
+        assert_eq!(merged.state, AnalysisState::Unsupported);
+        assert_eq!(merged.diagnostics.len(), COLUMNS / 2);
+        assert!(merged.diagnostics.is_sorted());
     }
 
     #[test]
