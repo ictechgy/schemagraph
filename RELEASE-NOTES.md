@@ -1,5 +1,7 @@
 # Unreleased
 
+# schemagraph 0.10.0 - 2026-12-27
+
 - SQL and procedural bodies no longer report `complete` for work the analyzer did not see:
   - A variable written by `SELECT … INTO`, `RETURNING … INTO` or an `OUT` argument loses its known text, so later dynamic SQL built from it is counted instead of folded into a stale statement.
   - Explicit cursor queries, SQLite trigger `WHEN` conditions and table functions in `FROM` are read as dependencies.
