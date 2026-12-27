@@ -3,7 +3,6 @@ package schemagraph.probe
 import java.sql.Connection
 import java.sql.DatabaseMetaData
 import java.sql.SQLException
-import java.util.TreeMap
 import java.util.regex.Pattern
 
 // sqlite-jdbc의 getPrimaryKeys·getImportedKeys는 호출마다 sqlite_schema 전체를 lower(name)으로
@@ -32,14 +31,21 @@ private val PK_UNNAMED = Pattern.compile(
 private val PK_NAMED = Pattern.compile(
     ".*CONSTRAINT\\s*(.*?)\\s*PRIMARY\\s+KEY\\s*\\((.*?)\\).*", Pattern.CASE_INSENSITIVE or Pattern.DOTALL)
 
+/** [ScannedDdl.masked]에서 이름 하나. 인용한 이름은 같은 따옴표가 이어진 한 덩어리다. */
+private const val QUOTED_NAME = "\"+|`+|\\[+|'+"
+private const val BARE_NAME = "[^\\s(),;\"'`\\[]++"
+
 /**
- * 테이블 수준 FK 선언. 이름을 읽는 범위는 sqlite-jdbc와 같고(ImportedKeyFinder.FK_NAMED_PATTERN), 이름이 없거나
- * 그 범위 밖인 선언도 순서를 맞추기 위해 찾는다. 대상 컬럼 목록은 생략할 수 있다.
+ * 테이블 수준 FK 선언. 인용한 텍스트를 가린 DDL에 맞춰, 키워드가 인용이나 주석 밖에 있을 때만 일치한다.
+ * 이름이 없거나 [DRIVER_NAME] 밖인 선언도 순서를 맞추기 위해 찾는다. 대상 컬럼 목록은 생략할 수 있다.
  */
 private val FK_DECLARATION = Pattern.compile(
-    "(?<![A-Za-z\\d_$])(?:CONSTRAINT\\s*\"?([A-Za-z_][A-Za-z\\d_]*)?\"?\\s*)?FOREIGN\\s+KEY\\s*\\((.*?)\\)" +
-        "\\s*REFERENCES\\s*(\"[^\"]*\"|`[^`]*`|\\[[^\\]]*\\]|[^\\s(),;]+)(?:\\s*\\((.*?)\\))?",
-    Pattern.CASE_INSENSITIVE or Pattern.DOTALL)
+    "(?<![\\p{L}\\p{N}_$])(?:CONSTRAINT(?:\\s*($QUOTED_NAME)\\s*|\\s+($BARE_NAME)\\s+))?FOREIGN\\s+KEY\\s*\\(([^()]*)\\)" +
+        "\\s*REFERENCES(?:\\s*($QUOTED_NAME)|\\s+($BARE_NAME))(?:\\s*\\(([^()]*)\\))?",
+    Pattern.CASE_INSENSITIVE)
+
+/** 제약 이름으로 싣는 범위 — sqlite-jdbc의 ImportedKeyFinder.FK_NAMED_PATTERN과 같다. 밖이면 이름 없는 FK로 둔다. */
+private val DRIVER_NAME = Regex("[A-Za-z_][A-Za-z\\d_]*")
 
 /** Java String.split(",")와 같은 분할(끝의 빈 조각은 버린다). Kotlin split은 빈 조각을 남긴다. */
 private val COMMA = Pattern.compile(",")
@@ -225,35 +231,36 @@ private fun foreignKeyNames(sql: String, keys: Map<Int, List<ForeignKeyPart>>): 
 
 private fun declaredForeignKeys(sql: String): List<DeclaredForeignKey> = buildList {
     val ddl = ScannedDdl(sql)
-    val matcher = FK_DECLARATION.matcher(ddl.text)
-    var from = 0
-    while (from <= ddl.text.length && matcher.find(from)) {
-        // `DEFAULT 'FOREIGN KEY(x) REFERENCES p(a)'`는 문자열이다. 선언으로 읽으면 진짜 선언의 FK를 차지한다.
-        val quotedEnd = ddl.quotedEnd(matcher.start())
-        if (quotedEnd != null) {
-            from = quotedEnd
-            continue
-        }
-        from = matcher.end()
-        val referenced = matcher.group(4)?.let(::splitColumns).orEmpty()
+    val matcher = FK_DECLARATION.matcher(ddl.masked)
+    fun name(quoted: Int, bare: Int): String? {
+        val group = if (matcher.start(quoted) >= 0) quoted else bare
+        return if (matcher.start(group) < 0) null else ddl.name(matcher.start(group), matcher.end(group))
+    }
+    while (matcher.find()) {
         add(DeclaredForeignKey(
-            matcher.group(1), splitColumns(matcher.group(2)), unquoteIdentifier(matcher.group(3)), referenced))
+            name(1, 2)?.takeIf { DRIVER_NAME.matches(it) && !ddl.usesOtherQuote(matcher.start(1)) },
+            ddl.names(matcher.start(3), matcher.end(3)),
+            name(4, 5).orEmpty(),
+            if (matcher.start(6) < 0) emptyList() else ddl.names(matcher.start(6), matcher.end(6)),
+        ))
     }
 }
 
 /**
- * 주석을 빈칸으로 바꾼 DDL. 주석 속 선언은 FK가 아니고, 토큰 사이의 주석은 선언을 끊지 않는다.
+ * 토큰 경계를 찾은 DDL. 주석은 빈칸으로 바꾼다 — 주석 속 선언은 FK가 아니고, 토큰 사이의 주석은 선언을 끊지 않는다.
  *
- * 문자열과 인용 이름은 지우지 않고 자리만 기억한다. 선언의 컬럼과 대상 이름도 인용할 수 있어 지우면 읽지 못한다.
+ * `CONSTRAINT "ghost FOREIGN KEY(x) REFERENCES p(a)" CHECK(x>0)`처럼 문자열과 인용 이름에도 키워드·괄호·쉼표가
+ * 들어간다. 그 글자를 선언으로 읽으면 진짜 선언의 FK를 차지하므로, 자리가 같은 [masked]에서만 구문을 찾는다.
  */
 private class ScannedDdl(sql: String) {
-    val text: String
+    private val text: String
 
-    /** [text]에서 인용한 구간의 시작 → 끝(포함하지 않음). 두 겹 따옴표(`''`)는 붙어 있는 두 구간이 된다. */
-    private val quoted = TreeMap<Int, Int>()
+    /** 인용한 구간의 모든 글자를 여는 따옴표로 바꾼 [text]. 두 겹 따옴표(`""`)로 이어진 이름도 한 덩어리가 된다. */
+    val masked: String
 
     init {
-        val output = StringBuilder(sql.length)
+        val plain = StringBuilder(sql.length)
+        val mask = StringBuilder(sql.length)
         var index = 0
         while (index < sql.length) {
             val char = sql[index]
@@ -265,18 +272,41 @@ private class ScannedDdl(sql: String) {
                 else -> index + 1
             }.let { if (it < 0) sql.length else it }
             if (end - index > 1 && char in "-/") {
-                output.append(' ')
+                plain.append(' ')
+                mask.append(' ')
             } else {
-                if (char in "'\"`[") quoted[output.length] = output.length + (end - index)
-                output.append(sql, index, end)
+                plain.append(sql, index, end)
+                if (char in "'\"`[") repeat(end - index) { mask.append(char) } else mask.append(char)
             }
             index = end
         }
-        text = output.toString()
+        text = plain.toString()
+        masked = mask.toString()
     }
 
-    /** [position]이 인용한 구간 안이면 그 구간의 끝이다. */
-    fun quotedEnd(position: Int): Int? = quoted.floorEntry(position)?.value?.takeIf { position < it }
+    /** 원문 구간의 이름 하나. SQLite처럼 인용을 벗기고 두 겹 따옴표를 하나로 읽는다. */
+    fun name(start: Int, end: Int): String {
+        val token = text.substring(start, end).trim()
+        val quote = token.firstOrNull() ?: return token
+        val close = if (quote == '[') ']' else quote
+        if (quote !in "'\"`[" || token.length < 2 || token.last() != close) return token
+        val inner = token.substring(1, token.length - 1)
+        return if (quote == '[') inner else inner.replace("$quote$quote", "$quote")
+    }
+
+    /** [start]의 이름이 드라이버가 읽지 않는 따옴표(백틱, 대괄호, 작은따옴표)로 시작하는가. 음수면 인용하지 않은 이름이다. */
+    fun usesOtherQuote(start: Int): Boolean = start >= 0 && masked[start] != '"'
+
+    /** 괄호 안 이름 목록. 인용한 이름 속의 쉼표는 구분자가 아니다. */
+    fun names(start: Int, end: Int): List<String> = buildList {
+        var from = start
+        for (index in start..end) {
+            if (index == end || masked[index] == ',') {
+                add(name(from, index))
+                from = index + 1
+            }
+        }
+    }
 }
 
 /**

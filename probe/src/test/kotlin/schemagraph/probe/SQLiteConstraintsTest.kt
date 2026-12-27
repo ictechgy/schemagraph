@@ -333,6 +333,22 @@ class SQLiteConstraintsTest {
                 assertEquals(listOf("$name[x]->p[a]"), foreignKeys(script, "c"), decoy)
             }
         }
+        // 진짜 CONSTRAINT 키워드 뒤의 인용 이름도 통째로 이름 하나다.
+        for (ghost in listOf(
+            "\"ghost FOREIGN KEY(x) REFERENCES p(a)\"", "\"g\"\"h FOREIGN KEY(x) REFERENCES p(a)\"",
+            "`ghost FOREIGN KEY(x) REFERENCES p(a)`", "[ghost FOREIGN KEY(x) REFERENCES p(a)]",
+            "'ghost FOREIGN KEY(x) REFERENCES p(a)'",
+        )) {
+            for (name in listOf("ghost_a", "ghost_b")) {
+                val script = "${parents}CREATE TABLE c (x INTEGER, CONSTRAINT $ghost CHECK(x>0), CONSTRAINT $name FOREIGN KEY(x) REFERENCES p(a));"
+                assertEquals(listOf("$name[x]->p[a]"), foreignKeys(script, "c"), ghost)
+            }
+        }
+        // 컬럼과 대상은 공백·쉼표·괄호까지 그대로 읽는다. 드라이버가 읽지 않는 제약 이름은 이름 없는 FK로 둔다.
+        val odd = """CREATE TABLE "p,(q" ("a,b" INTEGER PRIMARY KEY); CREATE TABLE c ("x)y" INTEGER,
+            CONSTRAINT "my ""fk"" FOREIGN KEY" FOREIGN KEY("x)y") REFERENCES "p,(q"("a,b"),
+            CONSTRAINT"real"/* c */FOREIGN/**/KEY("x)y")REFERENCES"p,(q"("a,b"));"""
+        assertEquals(listOf("c_fk_1[x)y]->p,(q[a,b]", "real[x)y]->p,(q[a,b]"), foreignKeys(odd, "c"))
         // 선언 자체의 이름과 컬럼은 인용할 수 있다.
         val quoted = "CREATE TABLE c (\"x\" INTEGER DEFAULT '(', CONSTRAINT \"real\" FOREIGN KEY(\"x\") REFERENCES [p](`a`));"
         assertEquals(listOf("real[x]->p[a]"), foreignKeys(parents + quoted, "c"))
