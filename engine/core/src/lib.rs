@@ -77,6 +77,14 @@ impl VertexKind {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VertexId(Arc<str>);
 
+/// 빈 문자열이나 공백뿐인 시그니처를 생략한 것과 같게 본다.
+///
+/// 정점 id, 중복 판정, diff의 짝짓기, review 지문이 모두 이 규칙을 쓴다. 한 곳만 다르면 같은 routine이 다른
+/// 대상으로 갈리거나 다른 routine이 한 대상으로 합쳐진다.
+pub fn normalized_signature(signature: Option<&str>) -> Option<&str> {
+    signature.filter(|signature| !signature.trim().is_empty())
+}
+
 impl VertexId {
     /// 이름 컴포넌트에서 id 구분자로 쓰이는 문자를 percent-escape한다.
     ///
@@ -101,7 +109,7 @@ impl VertexId {
 
     fn routine_component(name: &str, signature: Option<&str>) -> String {
         let name = Self::component(name);
-        match signature.filter(|signature| !signature.is_empty()) {
+        match normalized_signature(signature) {
             Some(signature) => format!("{name}({})", Self::component(signature)),
             None => name,
         }
@@ -919,6 +927,17 @@ mod tests {
                 outgoing.chain(incoming).collect::<Vec<_>>()
             })
             .collect()
+    }
+
+    #[test]
+    fn 공백뿐인_시그니처는_생략한_것과_같은_id다() {
+        let id = |signature| VertexId::routine("s", None, "f", signature);
+        for blank in ["", " ", "\t\n"] {
+            assert_eq!(normalized_signature(Some(blank)), None);
+            assert_eq!(id(Some(blank)), id(None));
+        }
+        assert_eq!(normalized_signature(Some(" text")), Some(" text"));
+        assert_ne!(id(Some("text")), id(None));
     }
 
     #[test]

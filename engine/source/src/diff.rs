@@ -365,14 +365,11 @@ fn routine_id(schema: &str, r: &RoutineDoc) -> String {
     .to_owned()
 }
 
-/// 비교에 쓰는 시그니처. 빈 문자열은 시그니처를 싣지 않은 것과 같다 — 정점 id와 중복 판정도 그렇게 본다.
+/// 비교에 쓰는 시그니처. 비었거나 공백뿐인 문자열은 시그니처를 싣지 않은 것과 같다 — 정점 id와 중복 판정도 그렇게 본다.
 ///
 /// 구별하면 그대로인 프로시저가 짝을 잃고, 같은 이름의 지워진 함수와 id로 짝지어져 삭제로 보고된다.
 pub fn normalized_signature(routine: &RoutineDoc) -> Option<&str> {
-    routine
-        .signature
-        .as_deref()
-        .filter(|signature| !signature.trim().is_empty())
+    schemagraph_core::normalized_signature(routine.signature.as_deref())
 }
 
 /// routine의 식별자 — 스키마, 소속 패키지, 이름, 시그니처, 종류.

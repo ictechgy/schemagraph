@@ -2,9 +2,10 @@
 
 use anyhow::{bail, Context, Result};
 use schemagraph_analysis::review::{Change, Snapshot};
-use schemagraph_core::{EdgeKind, Graph, VertexId, VertexKind};
+use schemagraph_core::{Graph, VertexId, VertexKind};
 use schemagraph_source::{
     self as source,
+    dependencies::ReferenceIndex,
     diff::{DocumentDiff, DocumentItem, IdentifiedItem},
 };
 use serde_json::{json, Value};
@@ -39,24 +40,15 @@ fn root_id(graph: &Graph, id: &str, kind: Option<&str>) -> Option<VertexId> {
         .map(|v| v.id.clone())
 }
 
-fn column_id(graph: &Graph, id: &str, name: &str) -> Option<VertexId> {
-    let parent = root_id(graph, id, None)?;
-    let matches: Vec<_> = graph
-        .outgoing(&parent)
-        .iter()
-        .filter(|e| e.kind == EdgeKind::Contains)
-        .filter_map(|e| graph.vertex(&e.to))
-        .filter(|v| v.kind == VertexKind::Column && v.name == name)
-        .collect();
-    (matches.len() == 1).then(|| matches[0].id.clone())
-}
-
 struct Changes<'a> {
     before: &'a Graph,
     after: &'a Graph,
     /// 두 문서의 항목 색인. 변경마다 소유 객체의 정체를 지문에 적는 데 쓴다.
     old: Structures<'a>,
     new: Structures<'a>,
+    /// 두 그래프의 이름 색인. 변경 행이 많아도 행마다 스키마나 컬럼 전체를 훑지 않게 그래프마다 하나를 쓴다.
+    before_references: ReferenceIndex<'a>,
+    after_references: ReferenceIndex<'a>,
     items: Vec<Change>,
     /// `Change`의 before/after가 비어도 구조 변경의 실제 대상을 fingerprint에
     /// 포함하기 위한 diff subset이다. usage·captured_at은 이 값에 넣지 않는다.
@@ -94,7 +86,26 @@ impl<'a> Target<'a> {
     }
 }
 
-impl Changes<'_> {
+impl<'a> Changes<'a> {
+    /// 두 스냅샷의 (문서, 그래프)로 빈 변경 목록을 만든다. 색인은 처음 찾을 때 채운다.
+    fn new(
+        (old, before): (&'a source::CatalogDocument, &'a Graph),
+        (new, after): (&'a source::CatalogDocument, &'a Graph),
+        notes: Vec<String>,
+    ) -> Self {
+        Self {
+            before,
+            after,
+            old: Structures::new(old),
+            new: Structures::new(new),
+            before_references: ReferenceIndex::new(before),
+            after_references: ReferenceIndex::new(after),
+            items: Vec::new(),
+            details: BTreeMap::new(),
+            notes,
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "변경 기록의 선택적 상세 필드를 한 지점에서 직렬화한다"
@@ -109,14 +120,16 @@ impl Changes<'_> {
         after: Option<String>,
         detail: Value,
     ) {
-        let resolve = |graph, id: Option<&str>| match (id, member) {
-            (Some(id), Some(name)) => column_id(graph, id, name),
-            (Some(id), None) => root_id(graph, id, object_kind),
-            (None, _) => None,
+        let resolve = |graph, references: &mut ReferenceIndex<'_>, id: Option<&str>| match member {
+            Some(name) => references.member(&root_id(graph, id?, None)?, name),
+            None => root_id(graph, id?, object_kind),
         };
-        let resolved = resolve(self.before, target.before)
+        let resolved = resolve(self.before, &mut self.before_references, target.before)
             .map(|id| (id, Snapshot::Before))
-            .or_else(|| resolve(self.after, target.after).map(|id| (id, Snapshot::After)));
+            .or_else(|| {
+                resolve(self.after, &mut self.after_references, target.after)
+                    .map(|id| (id, Snapshot::After))
+            });
         match resolved {
             Some((id, snapshot)) => {
                 let change = Change {
@@ -372,9 +385,6 @@ impl Changes<'_> {
         // 변경이 속한 정점과 스냅샷 → 소유 객체의 (이전 id, 새 id), 추가된 행, 사라진 행.
         type Rows = ((Option<String>, Option<String>), Vec<Value>, Vec<Value>);
         let mut dependency_details: BTreeMap<(VertexId, Snapshot), Rows> = BTreeMap::new();
-        // 바뀐 행이 많아도 행마다 스키마 전체를 훑지 않게 그래프마다 색인 하나를 쓴다.
-        let mut before_references = source::dependencies::ReferenceIndex::new(self.before);
-        let mut after_references = source::dependencies::ReferenceIndex::new(self.after);
         // 의존 행이 바뀌지 않았으면 두 문서를 다시 짝짓지 않는다.
         let changed = !diff.dependencies.added.is_empty() || !diff.dependencies.removed.is_empty();
         let old_ids = if changed {
@@ -390,38 +400,43 @@ impl Changes<'_> {
         ] {
             for dependency in dependencies {
                 let member = dependency.source.member.as_deref();
-                let object = source::document::CatalogObjectRef {
-                    member: None,
-                    ..dependency.source.clone()
-                };
                 // 행이 실제로 있는 문서에서 원천을 먼저 확정한다. 시그니처를 생략한 참조는 오버로드가 달라진
                 // 다른 문서에서 다른 함수로 풀리거나 모호하다. 그 뒤 diff의 대응으로 이전 정점을 찾는다.
                 let owners = if added {
-                    after_references.resolve(new, &object).map(|id| {
-                        let old = old_ids.get(id.as_str()).filter(|old| {
-                            let kind =
-                                |graph: &Graph, id: &VertexId| graph.vertex(id).map(|v| v.kind);
-                            // 같은 id를 다른 종류의 객체가 이어받았으면 새 객체로 본다.
-                            kind(self.before, &VertexId::from_raw(old)) == kind(self.after, &id)
-                        });
-                        (old.cloned(), Some(id.as_str().to_owned()))
-                    })
+                    self.after_references
+                        .resolve_object(new, &dependency.source)
+                        .map(|id| {
+                            let old = old_ids.get(id.as_str()).filter(|old| {
+                                let kind =
+                                    |graph: &Graph, id: &VertexId| graph.vertex(id).map(|v| v.kind);
+                                // 같은 id를 다른 종류의 객체가 이어받았으면 새 객체로 본다.
+                                kind(self.before, &VertexId::from_raw(old)) == kind(self.after, &id)
+                            });
+                            (old.cloned(), Some(id.as_str().to_owned()))
+                        })
                 } else {
-                    before_references.resolve(old, &object).map(|id| {
-                        let id = id.as_str().to_owned();
-                        let new = new_ids.get(&id).map(|new| (*new).clone());
-                        (Some(id), new)
-                    })
+                    self.before_references
+                        .resolve_object(old, &dependency.source)
+                        .map(|id| {
+                            let id = id.as_str().to_owned();
+                            let new = new_ids.get(&id).map(|new| (*new).clone());
+                            (Some(id), new)
+                        })
                 };
-                let vertex = |graph: &Graph, id: &Option<String>| match (id, member) {
-                    (Some(id), Some(member)) => column_id(graph, id, member),
-                    (Some(id), None) => Some(VertexId::from_raw(id)),
-                    (None, _) => None,
+                let vertex = |references: &mut ReferenceIndex<'_>, id: &Option<String>| {
+                    let id = VertexId::from_raw(id.as_ref()?);
+                    match member {
+                        Some(member) => references.member(&id, member),
+                        None => Some(id),
+                    }
                 };
                 let target = owners.and_then(|owners| {
-                    vertex(self.before, &owners.0)
+                    vertex(&mut self.before_references, &owners.0)
                         .map(|id| (id, Snapshot::Before))
-                        .or_else(|| vertex(self.after, &owners.1).map(|id| (id, Snapshot::After)))
+                        .or_else(|| {
+                            vertex(&mut self.after_references, &owners.1)
+                                .map(|id| (id, Snapshot::After))
+                        })
                         .map(|key| (key, owners))
                 });
                 if let Some((key, owners)) = target {
@@ -429,7 +444,12 @@ impl Changes<'_> {
                         .entry(key)
                         .or_insert_with(|| (owners, Vec::new(), Vec::new()));
                     let values = if added { &mut rows.1 } else { &mut rows.2 };
-                    values.push(serde_json::to_value(dependency)?);
+                    let (structures, references) = if added {
+                        (&self.new, &mut self.after_references)
+                    } else {
+                        (&self.old, &mut self.before_references)
+                    };
+                    values.push(dependency_detail(dependency, structures, references)?);
                 } else {
                     self.notes.push(format!("changed catalog dependency source '{}.{}' could not be resolved to a graph vertex",dependency.source.schema,dependency.source.name));
                 }
@@ -470,6 +490,31 @@ impl Changes<'_> {
             detail,
         );
     }
+}
+
+/// 의존 행과 그 행이 있는 문서에서 푼 대상의 정체.
+///
+/// 행은 대상의 시그니처나 종류를 생략할 수 있다. 원문만 담으면 `f(integer)`를 가리킨 행의 승인이 다른 문서에서
+/// `f(text)`를 가리키는 같은 철자의 행까지 덮는다. 풀리지 않은 대상은 null이고 비교는 불완전하다고 보고된다.
+fn dependency_detail(
+    dependency: &source::document::CatalogDependency,
+    structures: &Structures<'_>,
+    references: &mut ReferenceIndex<'_>,
+) -> Result<Value> {
+    let target = &dependency.target;
+    let resolved = references
+        .resolve_object(structures.document, target)
+        .filter(|id| match &target.member {
+            Some(member) => references.member(id, member).is_some(),
+            None => true,
+        })
+        .map(|id| json!({"object": structures.owner(id.as_str()), "member": target.member}));
+    let mut row = dependency.clone();
+    for end in [&mut row.source, &mut row.target] {
+        end.signature =
+            schemagraph_core::normalized_signature(end.signature.as_deref()).map(str::to_owned);
+    }
+    Ok(json!({"row": serde_json::to_value(row)?, "target": resolved}))
 }
 
 fn index_detail(index: &source::document::IndexDoc) -> Value {
@@ -590,7 +635,7 @@ impl<'a> Structures<'a> {
                 "id": id,
                 "kind": routine.kind,
                 "language": routine.language,
-                "signature": routine.signature,
+                "signature": source::diff::normalized_signature(routine),
                 "memberOf": routine.member_of,
                 "source": routine.source,
                 "bodyHash": body_hash(graph, id, Some(&routine.kind)),
@@ -704,7 +749,7 @@ pub(crate) fn run_with_options(options: ReviewOptions<'_>) -> Result<i32> {
     let diff = source::diff::diff_documents(&old, &new);
     let mut notes = source::context::comparison_notes(&old, &new);
     for (label, document, graph) in [("before", &old, &before), ("after", &new, &after)] {
-        let mut references = source::dependencies::ReferenceIndex::new(graph);
+        let mut references = ReferenceIndex::new(graph);
         let missing = document
             .dependencies
             .iter()
@@ -717,15 +762,7 @@ pub(crate) fn run_with_options(options: ReviewOptions<'_>) -> Result<i32> {
             notes.push(format!("{label} snapshot has {missing} catalog dependency records with uncollected or ambiguous endpoints"));
         }
     }
-    let mut changes = Changes {
-        before: &before,
-        after: &after,
-        old: Structures::new(&old),
-        new: Structures::new(&new),
-        items: vec![],
-        details: BTreeMap::new(),
-        notes,
-    };
+    let mut changes = Changes::new((&old, &before), (&new, &after), notes);
     changes.collect(&diff)?;
     let all_changes = changes.items.clone();
     let details = changes.details.clone();
@@ -1003,15 +1040,7 @@ mod tests {
         for (old, new) in [(&empty, &full), (&full, &empty)] {
             let before = super::super::analyze_document(old, false);
             let after = super::super::analyze_document(new, false);
-            let mut changes = Changes {
-                before: &before,
-                after: &after,
-                old: Structures::new(old),
-                new: Structures::new(new),
-                items: vec![],
-                details: BTreeMap::new(),
-                notes: vec![],
-            };
+            let mut changes = Changes::new((old, &before), (new, &after), vec![]);
             work::take_visited();
             changes
                 .collect(&source::diff::diff_documents(old, new))
@@ -1036,15 +1065,7 @@ mod tests {
         new.dependencies.push(serde_json::from_value(serde_json::json!({"source":{"schema":"app","name":"f","signature":"integer","kind":"function"},"target":{"schema":"app","name":"t","kind":"table"},"catalog":"pg_depend","dependency_type":"n"})).unwrap());
         let before = super::super::analyze_document(&old, false);
         let after = super::super::analyze_document(&new, false);
-        let mut changes = Changes {
-            before: &before,
-            after: &after,
-            old: Structures::new(&old),
-            new: Structures::new(&new),
-            items: vec![],
-            details: BTreeMap::new(),
-            notes: vec![],
-        };
+        let mut changes = Changes::new((&old, &before), (&new, &after), vec![]);
         changes
             .collect(&source::diff::diff_documents(&old, &new))
             .unwrap();
@@ -1076,15 +1097,7 @@ mod tests {
         .unwrap();
         let before = super::super::analyze_document(&old, false);
         let after = super::super::analyze_document(&new, false);
-        let mut changes = Changes {
-            before: &before,
-            after: &after,
-            old: Structures::new(&old),
-            new: Structures::new(&new),
-            items: vec![],
-            details: BTreeMap::new(),
-            notes: vec![],
-        };
+        let mut changes = Changes::new((&old, &before), (&new, &after), vec![]);
         changes
             .collect(&source::diff::diff_documents(&old, &new))
             .unwrap();
@@ -1137,15 +1150,7 @@ mod tests {
         let review = |old: &source::CatalogDocument, new: &source::CatalogDocument| {
             let before = super::super::analyze_document(old, false);
             let after = super::super::analyze_document(new, false);
-            let mut changes = Changes {
-                before: &before,
-                after: &after,
-                old: Structures::new(old),
-                new: Structures::new(new),
-                items: vec![],
-                details: BTreeMap::new(),
-                notes: vec![],
-            };
+            let mut changes = Changes::new((old, &before), (new, &after), vec![]);
             changes
                 .collect(&source::diff::diff_documents(old, new))
                 .unwrap();
@@ -1193,15 +1198,7 @@ mod tests {
         new.dependencies = vec![dependency("t"), dependency("v")];
         let before = super::super::analyze_document(&old, false);
         let after = super::super::analyze_document(&new, false);
-        let mut changes = Changes {
-            before: &before,
-            after: &after,
-            old: Structures::new(&old),
-            new: Structures::new(&new),
-            items: vec![],
-            details: BTreeMap::new(),
-            notes: vec![],
-        };
+        let mut changes = Changes::new((&old, &before), (&new, &after), vec![]);
         changes
             .collect(&source::diff::diff_documents(&old, &new))
             .unwrap();
@@ -1244,15 +1241,7 @@ mod tests {
         .unwrap();
         let before = super::super::analyze_document(&old, false);
         let after = super::super::analyze_document(&new, false);
-        let mut changes = Changes {
-            before: &before,
-            after: &after,
-            old: Structures::new(&old),
-            new: Structures::new(&new),
-            items: vec![],
-            details: BTreeMap::new(),
-            notes: vec![],
-        };
+        let mut changes = Changes::new((&old, &before), (&new, &after), vec![]);
         changes
             .collect(&source::diff::diff_documents(&old, &new))
             .unwrap();
@@ -1292,15 +1281,7 @@ mod tests {
         .unwrap();
         let before = super::super::analyze_document(&old, false);
         let after = super::super::analyze_document(&new, false);
-        let mut changes = Changes {
-            before: &before,
-            after: &after,
-            old: Structures::new(&old),
-            new: Structures::new(&new),
-            items: vec![],
-            details: BTreeMap::new(),
-            notes: vec![],
-        };
+        let mut changes = Changes::new((&old, &before), (&new, &after), vec![]);
         changes
             .collect(&source::diff::diff_documents(&old, &new))
             .unwrap();

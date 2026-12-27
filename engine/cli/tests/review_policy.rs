@@ -874,6 +874,177 @@ fn an_approval_never_crosses_the_kind_of_the_owning_object() {
     }
 }
 
+/// `approved` 비교에서 만든 기준선과 waiver가 각각 `other` 비교를 어떻게 끝내는지 본다.
+fn exits_with_approvals_of(approved: [&Path; 2], other: [&Path; 2]) -> [Option<i32>; 2] {
+    let directory = tempfile::tempdir().unwrap();
+    let baseline = directory.path().join("baseline.json");
+    let policy = directory.path().join("policy.toml");
+    let baseline = baseline.to_str().unwrap();
+    let written = run(approved[0], approved[1], &["--write-baseline", baseline]);
+    assert_eq!(written.status.code(), Some(0), "{written:?}");
+    let approvals: Value = serde_json::from_slice(&fs::read(baseline).unwrap()).unwrap();
+    let mut text = "version = 1\nfail_threshold = \"info\"\n".to_owned();
+    for fingerprint in approvals["fingerprints"].as_array().unwrap() {
+        text.push_str(&format!(
+            "[[waivers]]\nfingerprint = {fingerprint}\nreason = \"reviewed\"\nexpires = \"2099-01-01\"\n"
+        ));
+    }
+    fs::write(&policy, text).unwrap();
+    let policy = policy.to_str().unwrap();
+    [
+        ["--baseline", baseline].as_slice(),
+        &["--policy", policy, "--as-of", "2026-12-27"],
+    ]
+    .map(|options| {
+        let options = [&["--strict", "--require-complete"], options].concat();
+        run(other[0], other[1], &options).status.code()
+    })
+}
+
+/// 같은 철자의 의존 행이라도 실제로 가리키는 대상이 다르면 따로 승인한다. 추가와 삭제 모두 그렇다.
+#[test]
+fn an_approval_never_crosses_the_resolved_dependency_target() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    let write = |name: &str, dialect: &str, target: Value, objects: Vec<Value>, routines: Value| {
+        for (step, dependencies) in [
+            ("without", json!([])),
+            (
+                "with",
+                json!([{
+                    "source": {"schema": "app", "name": "v", "kind": "view"},
+                    "target": target, "catalog": "depend", "dependency_type": "n"
+                }]),
+            ),
+        ] {
+            let path = path(&format!("{name}-{step}"));
+            let mut objects = objects.clone();
+            objects.push(view("v", "SELECT 1 AS id"));
+            with_objects(&path, dialect, objects);
+            edit_document(&path, |doc| {
+                doc["schemas"][0]["routines"] = routines.clone();
+                doc["dependencies"] = dependencies;
+            });
+        }
+    };
+    let bare = |name: &str| json!({"schema": "app", "name": name});
+    let member = json!({"schema": "app", "name": "T", "member": "A"});
+    let function = |kind: &str, signature: Value| json!([{"name": "f", "kind": kind, "signature": signature, "language": "sql", "body": "SELECT 1"}]);
+    for (name, kind, signature) in [
+        ("integer", "function", json!("integer")),
+        ("text", "function", json!("text")),
+        ("none", "function", Value::Null),
+        ("procedure", "procedure", json!("integer")),
+    ] {
+        write(
+            name,
+            "postgres",
+            bare("f"),
+            vec![],
+            function(kind, signature),
+        );
+    }
+    for kind in ["type", "table"] {
+        let objects = vec![object("T", kind, &["A", "B"], vec![])];
+        write(kind, "db2", bare("T"), objects.clone(), json!([]));
+        write(
+            &format!("{kind}-member"),
+            "db2",
+            member.clone(),
+            objects,
+            json!([]),
+        );
+    }
+    for (approved, others) in [
+        ("integer", ["text", "none", "procedure"].as_slice()),
+        ("none", &["integer"]),
+        ("type", &["table"]),
+        ("table", &["type"]),
+        ("type-member", &["table-member"]),
+    ] {
+        for (first, second) in [("without", "with"), ("with", "without")] {
+            let pair = |name: &str| {
+                [
+                    path(&format!("{name}-{first}")),
+                    path(&format!("{name}-{second}")),
+                ]
+            };
+            let own = pair(approved);
+            let own = [own[0].as_path(), own[1].as_path()];
+            assert_eq!(
+                exits_with_approvals_of(own, own),
+                [Some(0); 2],
+                "{approved} {second}"
+            );
+            for name in others {
+                let other = pair(name);
+                assert_eq!(
+                    exits_with_approvals_of(own, [&other[0], &other[1]]),
+                    [Some(1); 2],
+                    "{approved} -> {name} {second}"
+                );
+            }
+        }
+    }
+}
+
+/// 생략한 시그니처와 빈 시그니처, 공백뿐인 시그니처는 추가·삭제·본문 변경의 같은 승인을 쓴다.
+#[test]
+fn a_blank_signature_shares_its_approval_with_an_omitted_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: String| directory.path().join(name);
+    let signatures = [Value::Null, json!(""), json!(" "), json!("\t\n")];
+    for (index, signature) in signatures.iter().enumerate() {
+        for (state, body) in [("gone", None), ("one", Some(1)), ("two", Some(2))] {
+            let path = path(format!("{state}-{index}"));
+            document(&path, "prod", false);
+            edit_document(&path, |doc| {
+                doc["dialect"] = json!("mysql");
+                doc["schemas"][0]["routines"] = body.map_or(json!([]), |body| {
+                    json!([{"name": "x", "kind": "function", "language": "sql", "signature": signature,
+                        "body": format!("SELECT {body}")}])
+                });
+            });
+        }
+    }
+    for (before, after) in [("one", "gone"), ("gone", "one"), ("one", "two")] {
+        let pair = |index: usize| {
+            [
+                path(format!("{before}-{index}")),
+                path(format!("{after}-{index}")),
+            ]
+        };
+        let approved = pair(0);
+        for (index, signature) in signatures.iter().enumerate() {
+            let other = pair(index);
+            assert_eq!(
+                exits_with_approvals_of([&approved[0], &approved[1]], [&other[0], &other[1]]),
+                [Some(0); 2],
+                "{before} -> {after} {signature}"
+            );
+        }
+    }
+    // 공백 시그니처와 생략은 한 식별자다. 둘 다 있으면 어느 것이 바뀌었는지 모르므로 완전한 비교가 아니다.
+    let both = |name: &str, bodies: [u8; 2]| {
+        let path = path(name.to_owned());
+        document(&path, "prod", false);
+        edit_document(&path, |doc| {
+            doc["schemas"][0]["routines"] = json!([
+                {"name": "x", "kind": "function", "language": "sql", "body": format!("SELECT {}", bodies[0])},
+                {"name": "x", "kind": "function", "language": "sql", "signature": " ", "body": format!("SELECT {}", bodies[1])}
+            ]);
+        });
+        path
+    };
+    let output = run(
+        &both("first", [1, 2]),
+        &both("second", [2, 1]),
+        &["--strict", "--require-complete"],
+    );
+    assert_ne!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(json_output(&output)["complete"], json!(false));
+}
+
 /// 시그니처를 생략한 새 의존은 그 행이 있는 문서의 오버로드로 풀고, 이전 문서의 같은 오버로드에서 영향을 찾는다.
 #[test]
 fn a_dependency_without_a_signature_follows_the_overload_it_names() {

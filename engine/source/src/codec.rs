@@ -162,7 +162,7 @@ fn duplicate_counts(doc: &CatalogDocument) -> std::collections::BTreeMap<&'stati
                 (
                     &routine.name,
                     &routine.kind,
-                    routine.signature.as_deref().unwrap_or(""),
+                    schemagraph_core::normalized_signature(routine.signature.as_deref()),
                     &routine.member_of,
                 )
             }));
