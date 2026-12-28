@@ -98,6 +98,8 @@
       "required": ["code", "message"],
       "properties": {
         "candidates": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+        "candidatesTotal": {"type": "integer", "minimum": 1},
+        "candidatesTruncated": {"type": "boolean"},
         "code": {"type": "string"},
         "location": {"anyOf": [{"$ref": "#/$defs/location"}, {"type": "null"}]},
         "message": {"type": "string"}

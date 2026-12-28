@@ -653,6 +653,10 @@ impl Graph {
                         .iter()
                         .filter_map(|candidate| ancestors.of(candidate))
                         .collect();
+                    // 이 레벨에 정점이 없는 후보는 싣지 못한 것도 없다.
+                    if diagnostic.candidates.is_empty() {
+                        diagnostic.omitted_candidates = 0;
+                    }
                 }
                 projected.set_analysis(id.clone(), analysis);
             }

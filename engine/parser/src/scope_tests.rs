@@ -5388,3 +5388,135 @@ fn mysql_and_sqlserver_fold_relation_case_only_with_collected_rules() {
         );
     }
 }
+
+fn chained_joins(count: usize) -> String {
+    let joins: String = (1..count)
+        .map(|i| format!(" JOIN orders o{i} ON o{i}.id = o{}.customer_id", i - 1))
+        .collect();
+    format!("SELECT o0.id FROM orders o0{joins}")
+}
+
+fn chained_ctes(count: usize) -> String {
+    let ctes: String = (1..count)
+        .map(|i| format!(", c{i} AS (SELECT id FROM c{})", i - 1))
+        .collect();
+    format!("WITH c0 AS (SELECT id FROM orders){ctes}")
+}
+
+#[test]
+fn a_long_join_chain_builds_its_scope_once() {
+    for (dialect, sql) in [
+        ("postgres", chained_joins(400)),
+        (
+            "postgres",
+            format!("SELECT o0.id FROM orders o0{}", ", orders".repeat(399)),
+        ),
+    ] {
+        super::scope::SCOPE_ADDS.with(|adds| adds.set(0));
+        let graph = scan_with_dialect(&sql, &["id"], dialect);
+        complete(&graph);
+        assert!(edge(&graph, "s.v", "s.orders.id", EdgeKind::Reads));
+        let adds = super::scope::SCOPE_ADDS.with(std::cell::Cell::get);
+        assert!(adds <= 4 * 400, "{adds}");
+    }
+}
+
+#[test]
+fn join_scopes_still_hide_later_relations_and_keep_lateral_ones() {
+    // ON은 앞선 관계만 본다. LATERAL은 왼쪽 관계를 본다.
+    let graph = scan(
+        "SELECT o.id FROM orders o JOIN customers c ON c.id = later.id JOIN orders later ON later.id = o.id",
+        &["id"],
+    );
+    assert!(has_diagnostic(&graph, "SG_COLUMN_UNRESOLVED"));
+    let graph = scan(
+        "SELECT l.id FROM customers c, orders o JOIN LATERAL (SELECT o.amount + c.id AS id) l ON l.id = c.id",
+        &["id"],
+    );
+    complete(&graph);
+    assert!(edge(&graph, "s.v", "s.orders.amount", EdgeKind::Reads));
+    assert!(edge(&graph, "s.v", "s.customers.id", EdgeKind::Reads));
+}
+
+#[test]
+fn name_resolution_over_the_work_limit_is_partial_and_keeps_relations() {
+    // 두 이름을 찾는 비교가 JOIN 수의 제곱이라 1만 5천 개는 상한을 넘는다.
+    let mut sql = chained_joins(15_000);
+    sql.push_str(" JOIN customers last ON last.id = o0.id");
+    let graph = scan(&sql, &["id"]);
+    assert_eq!(
+        graph.analysis()[&VertexId::from_raw("s.v")].state,
+        AnalysisState::Partial
+    );
+    let limits = graph.analysis()[&VertexId::from_raw("s.v")]
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "SG_SCOPE_LIMIT")
+        .count();
+    assert_eq!(limits, 1);
+    // 상한 뒤에 나온 관계도 읽기로 남는다.
+    assert!(edge(&graph, "s.v", "s.customers", EdgeKind::Reads));
+}
+
+#[test]
+fn ctes_that_double_their_columns_stop_at_the_work_limit() {
+    let doubled: String = (1..40)
+        .map(|i| format!(", c{i} AS (SELECT * FROM c{0} x, c{0} y)", i - 1))
+        .collect();
+    let graph = scan(
+        &format!("WITH c0 AS (SELECT * FROM orders){doubled} SELECT 1 AS id FROM c39"),
+        &["id"],
+    );
+    assert!(has_diagnostic(&graph, "SG_SCOPE_LIMIT"));
+    assert!(edge(&graph, "s.v", "s.orders", EdgeKind::Reads));
+}
+
+#[test]
+fn nested_with_clauses_see_outer_ctes_and_shadow_them() {
+    let graph = scan(
+        &format!("{} SELECT id FROM c199", chained_ctes(200)),
+        &["id"],
+    );
+    complete(&graph);
+    assert!(edge(&graph, "s.v", "s.orders.id", EdgeKind::Reads));
+    // 안쪽 `x`는 바깥 `x`를 가리고, 바깥 `y`는 안쪽에서도 보인다.
+    let graph = scan(
+        "WITH x AS (SELECT id FROM orders), y AS (SELECT name AS id FROM customers) \
+         SELECT id FROM (WITH x AS (SELECT id FROM y) SELECT id FROM x) q",
+        &["id"],
+    );
+    complete(&graph);
+    assert!(edge(
+        &graph,
+        "s.v.id",
+        "s.customers.name",
+        EdgeKind::DerivesFrom
+    ));
+    assert!(!edge(
+        &graph,
+        "s.v.id",
+        "s.orders.id",
+        EdgeKind::DerivesFrom
+    ));
+}
+
+#[test]
+fn routine_cte_names_are_visible_only_after_their_definition() {
+    let body = |with: &str| format!("{with} INSERT INTO audit(id) SELECT id FROM audit_source");
+    // 비재귀 WITH에서 앞 CTE가 적은 `customers`는 뒤 CTE가 아니라 실제 테이블이다.
+    let graph = scan_routine(&body(
+        "WITH audit_source AS (SELECT id FROM customers), customers AS (SELECT id FROM orders)",
+    ));
+    assert!(edge(&graph, "s.mutate", "s.customers", EdgeKind::Reads));
+    let graph = scan_routine(&body(
+        "WITH RECURSIVE audit_source AS (SELECT id FROM customers), customers AS (SELECT id FROM orders)",
+    ));
+    assert!(!edge(&graph, "s.mutate", "s.customers", EdgeKind::Reads));
+    assert!(edge(&graph, "s.mutate", "s.orders", EdgeKind::Reads));
+    let graph = scan_routine(&format!(
+        "{} INSERT INTO audit(id) SELECT id FROM c199",
+        chained_ctes(200)
+    ));
+    assert!(edge(&graph, "s.mutate", "s.orders", EdgeKind::Reads));
+    assert!(edge(&graph, "s.mutate", "s.audit", EdgeKind::Writes));
+}

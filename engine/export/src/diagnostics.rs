@@ -42,6 +42,20 @@ pub struct DiagnosticDoc {
     /// 모호한 참조가 가리킬 수 있는 정점 id. 후보가 없는 진단은 키를 생략해 기존 출력과 같다.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<String>,
+    /// 후보가 상한을 넘어 `candidates`가 일부일 때만 싣는 전체 후보 수.
+    #[serde(
+        default,
+        rename = "candidatesTotal",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub candidates_total: Option<usize>,
+    /// `candidates`가 일부일 때만 참으로 싣는다.
+    #[serde(
+        default,
+        rename = "candidatesTruncated",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub candidates_truncated: bool,
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<LocationDoc>,
@@ -104,6 +118,9 @@ fn analysis_doc(id: &VertexId, a: &ObjectAnalysis) -> AnalysisDoc {
                     .iter()
                     .map(|id| id.as_str().to_owned())
                     .collect(),
+                candidates_total: (d.omitted_candidates > 0)
+                    .then(|| d.candidates.len().saturating_add(d.omitted_candidates)),
+                candidates_truncated: d.omitted_candidates > 0,
                 code: d.code.clone(),
                 location: d.location.as_ref().map(Into::into),
                 message: d.message.clone(),
@@ -165,6 +182,13 @@ pub(crate) fn restore(graph: &mut Graph, analyses: &[AnalysisDoc], origins: &[Or
                             .iter()
                             .map(|id| VertexId::from_raw(id))
                             .collect(),
+                        // 전체 수가 없거나 맞지 않아도 잘렸다는 표시는 지킨다. 버리면 `dead`가 싣지 못한
+                        // 후보를 쓰이지 않는 정점으로 낸다.
+                        omitted_candidates: d
+                            .candidates_total
+                            .unwrap_or_default()
+                            .saturating_sub(d.candidates.len())
+                            .max(usize::from(d.candidates_truncated)),
                     })
                     .collect(),
             },
@@ -258,6 +282,7 @@ mod tests {
                         end_column: 10,
                     }),
                     candidates: Vec::new(),
+                    omitted_candidates: 0,
                 }],
             },
         );
@@ -327,6 +352,51 @@ mod tests {
         );
         let doc: crate::GraphDoc = serde_json::from_str(&json).unwrap();
         assert_eq!(crate::graph_from_doc(&doc).analysis(), graph.analysis());
+    }
+
+    #[test]
+    fn capped_candidates_carry_their_total_through_graph_json() {
+        let mut graph = Graph::new();
+        let ids: Vec<VertexId> = (0..70)
+            .map(|i| {
+                let id = VertexId::from_raw(&format!("s.over(t{i:02})"));
+                graph.add_vertex(Vertex {
+                    id: id.clone(),
+                    kind: VertexKind::Function,
+                    name: "over".into(),
+                    schema: "s".into(),
+                });
+                id
+            })
+            .collect();
+        let diagnostic = Diagnostic::new("SG_BODY_PARTIAL", "ambiguous overload", None);
+        graph.set_analysis(
+            ids[0].clone(),
+            ObjectAnalysis {
+                source: None,
+                state: AnalysisState::Partial,
+                scope: "object-dependencies".into(),
+                body_hash: None,
+                diagnostics: vec![diagnostic.with_candidates(ids)],
+            },
+        );
+        let mut json = serde_json::to_value(crate::graph_to_doc(&graph)).unwrap();
+        let written = &mut json["analysis"][0]["diagnostics"][0];
+        assert_eq!(written["candidates"].as_array().unwrap().len(), 64);
+        assert_eq!(written["candidatesTotal"], 70);
+        assert_eq!(written["candidatesTruncated"], true);
+        // 전체 수가 빠진 파일도 잘렸다는 사실은 잃지 않는다.
+        let mut flag_only = json.clone();
+        flag_only["analysis"][0]["diagnostics"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("candidatesTotal");
+        let doc: crate::GraphDoc = serde_json::from_value(json).unwrap();
+        assert_eq!(crate::graph_from_doc(&doc).analysis(), graph.analysis());
+        let doc: crate::GraphDoc = serde_json::from_value(flag_only).unwrap();
+        let restored = crate::graph_from_doc(&doc);
+        let analysis = restored.analysis().values().next().unwrap();
+        assert_eq!(analysis.diagnostics[0].omitted_candidates, 1);
     }
 
     #[test]

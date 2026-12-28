@@ -256,6 +256,7 @@ pub(crate) fn push_diagnostic(diagnostics: &mut Vec<Diagnostic>, message: &str) 
             message: message.to_owned(),
             location: None,
             candidates: Vec::new(),
+            omitted_candidates: 0,
         });
     }
 }

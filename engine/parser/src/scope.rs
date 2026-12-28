@@ -23,7 +23,37 @@ use sqlparser::dialect::Dialect;
 use crate::cache::CacheContext;
 
 type Sources = BTreeSet<VertexId>;
-type Ctes = BTreeMap<String, Relation>;
+
+/// 이름 해석에 쓰는 이름 비교 수의 상한. 몸체 하나(뷰 정의 하나, routine·trigger의 DML 전체)마다 센다.
+///
+/// 이름 하나를 찾는 일은 그 자리에서 보이는 관계나 컬럼 수에 비례하므로, JOIN을 길게 이은 문장은 비교 수가 관계 수의
+/// 제곱으로 는다. 관계 100개·컬럼 1만 개가 보이는 질의에서 이름 1만 개를 찾아도 이 안에 든다.
+const MAX_NAME_COMPARISONS: usize = 100_000_000;
+
+/// 컬럼 하나를 복제하는 일을 이름 비교 몇 번으로 셀지다. 이름과 출처 집합을 새로 할당한다.
+const COLUMN_COPY_COST: usize = 64;
+
+/// 보이는 CTE다. 안쪽 `WITH`는 바깥 것을 복제하지 않고 가리킨다.
+///
+/// 질의마다 바깥 CTE를 통째로 복제하면 CTE를 길게 이은 문장의 일과 메모리가 CTE 수의 제곱이 된다.
+#[derive(Clone, Default)]
+struct Ctes<'p> {
+    own: BTreeMap<String, Relation>,
+    outer: Option<&'p Ctes<'p>>,
+}
+
+impl Ctes<'_> {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// 가장 안쪽 `WITH`부터 찾는다. 깊이는 질의 중첩 상한(64) 이하다.
+    fn get(&self, key: &str) -> Option<&Relation> {
+        self.own
+            .get(key)
+            .or_else(|| self.outer.and_then(|outer| outer.get(key)))
+    }
+}
 type NamedWindows = BTreeMap<String, NamedWindowExpr>;
 
 #[derive(Clone, Copy)]
@@ -57,8 +87,16 @@ struct Scope {
     named_windows: NamedWindows,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 스코프에 관계를 더한 횟수. 조인마다 스코프를 새로 쌓으면 관계 수의 제곱이 된다.
+    pub(super) static SCOPE_ADDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Scope {
     fn add(&mut self, relation: Relation) {
+        #[cfg(test)]
+        SCOPE_ADDS.with(|adds| adds.set(adds.get() + 1));
         self.columns.extend(relation.columns.clone());
         self.relations.push(relation);
     }
@@ -333,6 +371,10 @@ struct Binder<'a, 'd> {
     diagnostics: Vec<Diagnostic>,
     depth: usize,
     window_expansions: usize,
+    /// 지금까지 이름 해석에 쓴 비교 수(`MAX_NAME_COMPARISONS`).
+    comparisons: usize,
+    /// 예산을 다 써서 컬럼 이름을 더 찾지 않는가.
+    exhausted: bool,
     scalar_symbols: BTreeSet<String>,
     sqlite_trigger: bool,
     pseudo_relations: BTreeMap<String, Relation>,
@@ -1285,7 +1327,35 @@ impl Binder<'_, '_> {
             message,
             location,
             candidates: Vec::new(),
+            omitted_candidates: 0,
         });
+    }
+
+    /// 이름 해석에 드는 일을 예산에서 뺀다. 예산을 다 썼으면 거짓이고, 그 사실은 한 번만 진단으로 남긴다.
+    ///
+    /// 다 쓴 뒤에도 관계와 함수 호출은 계속 모은다 — 컬럼 이름만 찾지 않는다.
+    fn charge(&mut self, comparisons: usize) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        self.comparisons = self.comparisons.saturating_add(comparisons);
+        if self.comparisons > MAX_NAME_COMPARISONS {
+            self.exhausted = true;
+            self.note(
+                "SG_SCOPE_LIMIT",
+                format!(
+                    "column resolution needs more than {MAX_NAME_COMPARISONS} name comparisons; columns after that point were not resolved"
+                ),
+                None,
+            );
+        }
+        !self.exhausted
+    }
+
+    /// 진단이 `before`개였을 때부터 읽은 식에 풀지 못한 이름이 있을 수 있는가. 예산을 다 쓴 뒤에는 이름마다
+    /// 진단을 남기지 않으므로 늘 그렇다.
+    fn unresolved_since(&self, before: usize) -> bool {
+        self.exhausted || self.diagnostics.len() > before
     }
 
     fn read(&mut self, id: VertexId, role: &str, source: Option<SourceLocation>) {
@@ -1308,23 +1378,30 @@ impl Binder<'_, '_> {
             };
         }
         self.depth += 1;
-        let ctes = self.bind_ctes(query.with.as_ref(), inherited, outer.clone());
-        let (result, scope) = self.set(&query.body, &ctes, outer);
+        let bound;
+        let ctes = match &query.with {
+            Some(with) => {
+                bound = self.bind_ctes(with, Some(inherited), outer.clone());
+                &bound
+            }
+            None => inherited,
+        };
+        let (result, scope) = self.set(&query.body, ctes, outer);
         if let Some(order) = &query.order_by {
             self.visit(
                 order,
                 &scope,
-                &ctes,
+                ctes,
                 "ordering",
                 &result.columns,
                 &scope.named_windows,
             );
         }
         if let Some(limit) = &query.limit_clause {
-            self.visit(limit, &scope, &ctes, "limit", &[], &scope.named_windows);
+            self.visit(limit, &scope, ctes, "limit", &[], &scope.named_windows);
         }
         if let Some(fetch) = &query.fetch {
-            self.visit(fetch, &scope, &ctes, "limit", &[], &scope.named_windows);
+            self.visit(fetch, &scope, ctes, "limit", &[], &scope.named_windows);
         }
         if !query.pipe_operators.is_empty() || query.for_clause.is_some() {
             self.note(
@@ -1341,15 +1418,15 @@ impl Binder<'_, '_> {
     ///
     /// 비재귀 CTE는 앞선 형제만 보고, RECURSIVE CTE는 자기 자신을 모르는 관계로 먼저
     /// 등록한다. SELECT와 앞에 WITH가 붙은 DML이 같은 규칙을 쓰도록 한 곳에 둔다.
-    fn bind_ctes(
+    fn bind_ctes<'p>(
         &mut self,
-        with: Option<&sqlparser::ast::With>,
-        inherited: &Ctes,
+        with: &sqlparser::ast::With,
+        inherited: Option<&'p Ctes<'p>>,
         outer: Option<Rc<Scope>>,
-    ) -> Ctes {
-        let mut ctes = inherited.clone();
-        let Some(with) = with else {
-            return ctes;
+    ) -> Ctes<'p> {
+        let mut ctes = Ctes {
+            own: BTreeMap::new(),
+            outer: inherited,
         };
         // 뒤 형제를 볼 수 있는 WITH에서 이름을 먼저 등록하지 않으면, 앞 CTE가 같은 이름의 실제
         // 테이블을 읽은 것으로 확정된다. 아직 해석하지 않은 형제는 모르는 관계다.
@@ -1358,7 +1435,7 @@ impl Binder<'_, '_> {
                 let key = self
                     .catalog
                     .cte_key(&name(self.catalog.dialect, &cte.alias.name));
-                ctes.insert(
+                ctes.own.insert(
                     key,
                     Relation {
                         unknown: true,
@@ -1373,7 +1450,7 @@ impl Binder<'_, '_> {
                 .cte_key(&name(self.catalog.dialect, &cte.alias.name));
             let mut relation = self.query(&cte.query, &ctes, outer.clone());
             self.alias(&mut relation, &cte.alias);
-            ctes.insert(key, relation);
+            ctes.own.insert(key, relation);
         }
         ctes
     }
@@ -1549,7 +1626,7 @@ impl Binder<'_, '_> {
                     columns.push(Column {
                         name: alias,
                         sources,
-                        unknown: self.diagnostics.len() > before,
+                        unknown: self.unresolved_since(before),
                         location: location(expr),
                     });
                 }
@@ -1804,17 +1881,25 @@ impl Binder<'_, '_> {
             outer: scope.outer.clone(),
             ..Scope::default()
         };
-        self.add_factor(&twj.relation, &mut group, ctes, Rc::new(scope.clone()));
-        for join in &twj.joins {
-            let mut lateral_scope = scope.clone();
-            for r in &group.relations {
-                lateral_scope.add(r.clone());
+        // LATERAL과 ON이 보는 스코프는 앞선 관계 전체다. JOIN마다 새로 복제하지 않고 하나를 늘려 간다.
+        let outer = scope.outer.clone();
+        let (relations, columns) = (scope.relations.len(), scope.columns.len());
+        let mut visible = Rc::new(std::mem::take(scope));
+        self.add_factor(&twj.relation, &mut group, ctes, visible.clone());
+        if !twj.joins.is_empty() {
+            for relation in &group.relations {
+                Rc::make_mut(&mut visible).add(relation.clone());
             }
+        }
+        for join in &twj.joins {
             let mut right = Scope {
-                outer: scope.outer.clone(),
+                outer: outer.clone(),
                 ..Scope::default()
             };
-            self.add_factor(&join.relation, &mut right, ctes, Rc::new(lateral_scope));
+            self.add_factor(&join.relation, &mut right, ctes, visible.clone());
+            for relation in &right.relations {
+                Rc::make_mut(&mut visible).add(relation.clone());
+            }
             let constraint = match &join.join_operator {
                 JoinOperator::Join(c)
                 | JoinOperator::Inner(c)
@@ -1838,46 +1923,36 @@ impl Binder<'_, '_> {
                     .iter()
                     .map(|n| self.column_parts(n).join("."))
                     .collect(),
-                Some(JoinConstraint::Natural) => group
-                    .columns
-                    .iter()
-                    .filter(|l| right.columns.iter().any(|r| r.name == l.name))
-                    .map(|c| c.name.clone())
-                    .collect(),
+                Some(JoinConstraint::Natural)
+                    if self.charge(group.columns.len().saturating_mul(right.columns.len())) =>
+                {
+                    group
+                        .columns
+                        .iter()
+                        .filter(|l| right.columns.iter().any(|r| r.name == l.name))
+                        .map(|c| c.name.clone())
+                        .collect()
+                }
                 _ => Vec::new(),
             };
             let preservation = Self::using_preservation(&join.join_operator);
-            if keys.is_empty() {
+            let width = group.columns.len() + right.columns.len();
+            if keys.is_empty() || !self.charge(width.saturating_mul(2 * keys.len())) {
                 group.columns.extend(right.columns);
                 group.relations.extend(right.relations);
             } else {
                 self.using(&mut group, right, &keys, preservation);
             }
             if let Some(JoinConstraint::On(expr)) = constraint {
-                let mut on_scope = scope.clone();
-                for r in &group.relations {
-                    on_scope.add(r.clone());
-                }
-                self.visit(
-                    expr,
-                    &Rc::new(on_scope),
-                    ctes,
-                    "join",
-                    &[],
-                    &BTreeMap::new(),
-                );
+                self.visit(expr, &visible, ctes, "join", &[], &BTreeMap::new());
             }
             if let JoinOperator::AsOf {
                 match_condition, ..
             } = &join.join_operator
             {
-                let mut on_scope = scope.clone();
-                for r in &group.relations {
-                    on_scope.add(r.clone());
-                }
                 self.visit(
                     match_condition,
-                    &Rc::new(on_scope),
+                    &visible,
                     ctes,
                     "join",
                     &[],
@@ -1903,6 +1978,9 @@ impl Binder<'_, '_> {
                 );
             }
         }
+        *scope = Rc::unwrap_or_clone(visible);
+        scope.relations.truncate(relations);
+        scope.columns.truncate(columns);
         scope.columns.extend(group.columns);
         scope.relations.extend(group.relations);
     }
@@ -1970,11 +2048,9 @@ impl Binder<'_, '_> {
         } else {
             let mut columns = merged;
             columns.extend(
-                scope
-                    .columns
-                    .iter()
-                    .filter(|c| !keys.contains(&c.name))
-                    .cloned(),
+                std::mem::take(&mut scope.columns)
+                    .into_iter()
+                    .filter(|c| !keys.contains(&c.name)),
             );
             scope.columns = columns;
         }
@@ -2020,6 +2096,7 @@ impl Binder<'_, '_> {
                 name: table,
                 alias,
                 args,
+                sample,
                 ..
             } if args.is_none()
                 || super::table_function(
@@ -2028,13 +2105,23 @@ impl Binder<'_, '_> {
                 )
                 .is_none() =>
             {
+                // 표본 크기도 식이다(`TABLESAMPLE BERNOULLI (s.f(1))`). 읽지 않으면 부르는 함수가 빠진다.
+                self.visit(sample, &scope, ctes, "limit", &[], &BTreeMap::new());
                 let parts = self.parts(table);
                 let cte = match parts.as_slice() {
                     [name] => ctes.get(&self.catalog.cte_key(name)),
                     _ => None,
                 };
                 let mut result = if let Some(cte) = cte {
-                    cte.clone()
+                    // 앞 CTE를 두 번 읽는 CTE를 이으면 `*`의 컬럼 수가 두 배씩 는다.
+                    if self.charge(cte.columns.len().saturating_mul(COLUMN_COPY_COST)) {
+                        cte.clone()
+                    } else {
+                        Relation {
+                            unknown: true,
+                            ..Relation::default()
+                        }
+                    }
                 } else if self.local_relations.contains_key(&parts) {
                     self.local_relations[&parts].clone()
                 } else {
@@ -2096,12 +2183,46 @@ impl Binder<'_, '_> {
                 if let Some((function, arguments)) = super::table_function(factor, mssql) {
                     self.call(function, arguments, location(factor));
                 }
+                self.table_function_arguments(factor, ctes, &scope);
                 self.note("SG_RELATION_UNSUPPORTED","table function, pivot, or other relation form is not supported for column resolution".into(),location(factor));
                 Relation {
                     unknown: true,
                     ..Relation::default()
                 }
             }
+        }
+    }
+
+    /// FROM 절 함수의 인자 식이 부르는 함수와 읽는 컬럼·하위 질의를 모은다.
+    ///
+    /// 함수가 돌려주는 컬럼은 해석하지 않아도, 인자의 호출은 확실한 의존이다(`generate_series(1, s.f(1))`).
+    fn table_function_arguments(&mut self, factor: &TableFactor, ctes: &Ctes, scope: &Rc<Scope>) {
+        let windows = BTreeMap::new();
+        match factor {
+            TableFactor::Table {
+                args: Some(arguments),
+                sample,
+                ..
+            } => {
+                self.visit(&arguments.args, scope, ctes, "relation", &[], &windows);
+                self.visit(sample, scope, ctes, "limit", &[], &windows);
+            }
+            TableFactor::Function { args, .. } => {
+                self.visit(args, scope, ctes, "relation", &[], &windows);
+            }
+            TableFactor::TableFunction { expr, .. }
+            | TableFactor::JsonTable {
+                json_expr: expr, ..
+            }
+            | TableFactor::OpenJsonTable {
+                json_expr: expr, ..
+            } => {
+                self.visit(expr, scope, ctes, "relation", &[], &windows);
+            }
+            TableFactor::UNNEST { array_exprs, .. } => {
+                self.visit(array_exprs, scope, ctes, "relation", &[], &windows);
+            }
+            _ => {}
         }
     }
 
@@ -2303,6 +2424,14 @@ impl Binder<'_, '_> {
         let qualifier = &parts[..parts.len() - 1];
         let mut current = Some(scope);
         while let Some(scope) = current {
+            let visible = if qualifier.is_empty() {
+                scope.columns.len()
+            } else {
+                scope.relations.len()
+            };
+            if !self.charge(visible) {
+                return Sources::new();
+            }
             let candidates: Vec<_> = if qualifier.is_empty() {
                 scope.columns.iter().filter(|c| &c.name == column).collect()
             } else {
@@ -2444,6 +2573,8 @@ pub(crate) fn apply_dml_column_effects(
             diagnostics: Vec::new(),
             depth: 0,
             window_expansions: 0,
+            comparisons: 0,
+            exhausted: false,
             scalar_symbols: options.scalar_symbols.clone(),
             sqlite_trigger: catalog.dialect == "sqlite"
                 && graph
@@ -2550,7 +2681,7 @@ struct DmlAnalyzer<'a, 'd> {
     locations_trusted: bool,
     /// 지금 분석하는 DML 앞의 `WITH`가 정의한 CTE다. 그 DML의 원천(SELECT·FROM·식)에서만
     /// 보이고, 문장이 끝나면 비운다. 앞에 WITH가 없는 DML에서는 비어 있다.
-    ctes: Ctes,
+    ctes: Ctes<'static>,
 }
 
 impl DmlAnalyzer<'_, '_> {
@@ -2637,9 +2768,10 @@ impl DmlAnalyzer<'_, '_> {
     /// 규칙으로 판정한다 — 실제 테이블이면 평범하게 분석하고, CTE이거나 증명되지 않았으면 대상
     /// 컬럼을 추측하지 않고 객체 단위 적용과 같은 진단으로 부분 분석을 표시한다.
     fn with_statement(&mut self, query: &Query, dml: &Statement) {
-        let ctes = self
-            .binder
-            .bind_ctes(query.with.as_ref(), &Ctes::new(), None);
+        let ctes = match &query.with {
+            Some(with) => self.binder.bind_ctes(with, None, None),
+            None => Ctes::new(),
+        };
         let context = self.binder.catalog.cte_context();
         if let Some((target, candidate, outcome)) = self.dml_target_naming_cte(query, dml) {
             if let Some(message) = context.message(&target, &candidate, outcome) {
@@ -2659,7 +2791,7 @@ impl DmlAnalyzer<'_, '_> {
     /// PostgreSQL·SQLite의 대상은 같은 이름의 CTE가 있어도 실제 테이블이라 CTE를 빼고 찾는다.
     /// 다른 방언은 `with_statement`가 CTE 이름 대상을 미리 걸렀으므로 문장의 CTE를 그대로 둔다
     /// (MySQL의 `UPDATE t JOIN cte …`처럼 대상 옆의 조인이 CTE를 읽는다).
-    fn target_ctes(&self) -> Ctes {
+    fn target_ctes(&self) -> Ctes<'static> {
         if dml_target_ignores_ctes(self.binder.catalog.dialect) {
             Ctes::new()
         } else {
@@ -2952,7 +3084,7 @@ impl DmlAnalyzer<'_, '_> {
             );
             Some(vec![Column {
                 sources,
-                unknown: self.binder.diagnostics.len() > diagnostics_before,
+                unknown: self.binder.unresolved_since(diagnostics_before),
                 location: location(&assignment.value),
                 ..Column::default()
             }])
@@ -3008,7 +3140,7 @@ impl DmlAnalyzer<'_, '_> {
                         );
                         Column {
                             sources,
-                            unknown: self.binder.diagnostics.len() > diagnostics_before,
+                            unknown: self.binder.unresolved_since(diagnostics_before),
                             location: location(expression),
                             ..Column::default()
                         }
@@ -3026,12 +3158,13 @@ impl DmlAnalyzer<'_, '_> {
     }
 
     fn add_update_sources(&mut self, joins: &[sqlparser::ast::Join], scope: &mut Scope) {
+        // `Binder::join`처럼 조인마다 복제하지 않고 스코프 하나를 늘려 간다.
+        let mut visible = Rc::new(std::mem::take(scope));
         for join in joins {
             let right = self
                 .binder
-                .factor(&join.relation, &self.ctes, Rc::new(scope.clone()));
-            let mut combined = scope.clone();
-            combined.add(right.clone());
+                .factor(&join.relation, &self.ctes, visible.clone());
+            Rc::make_mut(&mut visible).add(right);
             match &join.join_operator {
                 sqlparser::ast::JoinOperator::Join(constraint)
                 | sqlparser::ast::JoinOperator::Inner(constraint)
@@ -3041,29 +3174,23 @@ impl DmlAnalyzer<'_, '_> {
                 | sqlparser::ast::JoinOperator::RightOuter(constraint)
                 | sqlparser::ast::JoinOperator::FullOuter(constraint)
                 | sqlparser::ast::JoinOperator::StraightJoin(constraint) => {
-                    self.visit_update_join_constraint(constraint, &combined)
+                    self.visit_update_join_constraint(constraint, &visible)
                 }
                 _ => {}
             }
-            scope.add(right);
         }
+        *scope = Rc::unwrap_or_clone(visible);
     }
 
     fn visit_update_join_constraint(
         &mut self,
         constraint: &sqlparser::ast::JoinConstraint,
-        scope: &Scope,
+        scope: &Rc<Scope>,
     ) {
         match constraint {
             sqlparser::ast::JoinConstraint::On(expression) => {
-                self.binder.visit(
-                    expression,
-                    &Rc::new(scope.clone()),
-                    &self.ctes,
-                    "join",
-                    &[],
-                    &BTreeMap::new(),
-                );
+                self.binder
+                    .visit(expression, scope, &self.ctes, "join", &[], &BTreeMap::new());
             }
             sqlparser::ast::JoinConstraint::Using(columns) => {
                 for column in columns {
@@ -3598,6 +3725,7 @@ impl DmlAnalyzer<'_, '_> {
             message: message.into(),
             location: None,
             candidates: Vec::new(),
+            omitted_candidates: 0,
         });
     }
 
@@ -3676,7 +3804,7 @@ fn promoted_update_target<'a>(
 struct ExprVisitor<'a, 'b, 'c, 'd> {
     binder: &'a mut Binder<'b, 'd>,
     scope: Rc<Scope>,
-    ctes: &'c Ctes,
+    ctes: &'c Ctes<'c>,
     role: &'c str,
     aliases: &'c [Column],
     windows: &'c NamedWindows,
@@ -3910,6 +4038,7 @@ pub(crate) fn enrich_view(
                     message: "view definition was not collected".into(),
                     location: None,
                     candidates: Vec::new(),
+                    omitted_candidates: 0,
                 }],
             },
         );
@@ -3931,6 +4060,8 @@ pub(crate) fn enrich_view(
         diagnostics: Vec::new(),
         depth: 0,
         window_expansions: 0,
+        comparisons: 0,
+        exhausted: false,
         scalar_symbols: BTreeSet::new(),
         sqlite_trigger: false,
         pseudo_relations: BTreeMap::new(),
@@ -4098,6 +4229,7 @@ pub(crate) fn enrich_view(
                 .into(),
             location: None,
             candidates: Vec::new(),
+            omitted_candidates: 0,
         });
     }
     let output_shape_known = !diagnostics.iter().any(|d| {

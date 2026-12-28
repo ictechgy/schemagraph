@@ -35,7 +35,17 @@ pub struct Diagnostic {
     /// 후보가 없는 진단은 비워 둔다. `Graph::set_analysis`가 정렬하고 그 그래프의 정점이
     /// 아닌 id를 버리므로, 정점 id를 바꾸는 변환(병합·투영)은 후보도 같이 옮겨야 한다.
     pub candidates: Vec<VertexId>,
+    /// `candidates`에 싣지 못한 후보 수. 0이면 후보를 모두 실었다.
+    ///
+    /// 싣지 못한 후보도 이름은 실은 후보와 같다(한 호출의 오버로드다). `dead`는 그 이름의 정점을 모두 후보로 본다.
+    pub omitted_candidates: usize,
 }
+
+/// 진단 하나에 싣는 후보 정점 수의 상한.
+///
+/// 후보를 모두 실으면 같은 이름의 오버로드 N개를 부르는 몸체 M개의 진단이 N×M개의 id를 담아, 작은 문서로도 메모리와
+/// graph.json이 GB 단위가 된다. 실제 카탈로그의 오버로드는 많아야 수십 개라 잘리지 않는다.
+pub const MAX_DIAGNOSTIC_CANDIDATES: usize = 64;
 
 impl Diagnostic {
     /// 후보 정점이 없는 진단 — 대부분의 진단은 가리킬 정점이 없다.
@@ -49,15 +59,19 @@ impl Diagnostic {
             message: message.into(),
             location,
             candidates: Vec::new(),
+            omitted_candidates: 0,
         }
     }
 
     /// 모호한 참조의 후보 정점을 정렬·중복 제거해 싣는다. 같은 입력이 늘 같은 출력이
-    /// 되도록 후보 순서를 해석 순서가 아니라 id 순으로 고정한다.
+    /// 되도록 후보 순서를 해석 순서가 아니라 id 순으로 고정한다. `MAX_DIAGNOSTIC_CANDIDATES`를 넘으면 앞에서부터
+    /// 그만큼만 싣고 나머지는 수로 남긴다.
     pub fn with_candidates(mut self, candidates: impl IntoIterator<Item = VertexId>) -> Self {
         let mut candidates: Vec<VertexId> = candidates.into_iter().collect();
         candidates.sort();
         candidates.dedup();
+        self.omitted_candidates = candidates.len().saturating_sub(MAX_DIAGNOSTIC_CANDIDATES);
+        candidates.truncate(MAX_DIAGNOSTIC_CANDIDATES);
         self.candidates = candidates;
         self
     }
