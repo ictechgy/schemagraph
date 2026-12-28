@@ -818,6 +818,7 @@ mod tests {
                     message: "ambiguous column".into(),
                     location: None,
                     candidates: Vec::new(),
+                    omitted_candidates: 0,
                 }],
                 source: None,
             },

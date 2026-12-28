@@ -318,6 +318,27 @@ struct PossibleCalls<'g> {
     /// 컬럼 DEFAULT가 부를 수 있는 정점. 객체 레벨 그래프에서는 진단의 주인이 컬럼이 아니라 객체지만, DEFAULT는 그
     /// 객체가 후보여도 실행되므로 주인의 생존과 상관없이 살아 있다.
     defaults: BTreeSet<&'g VertexId>,
+    /// 진단이 후보를 일부만 실은 호출의 이름 묶음(`Diagnostic::omitted_candidates`).
+    overflow: BTreeMap<String, OverflowGroup<'g>>,
+    /// 호출자 → 후보를 일부만 실은 그 호출들의 이름 묶음.
+    overflow_calls: BTreeMap<&'g VertexId, BTreeSet<String>>,
+}
+
+/// 싣지 못한 후보를 다시 찾는 열쇠다.
+///
+/// 한 진단의 후보는 모두 한 호출의 대상이라 이름이 같다. 스키마와 대소문자 규칙은 진단에 없으므로 둘 다 무시하고
+/// 같은 이름을 모두 후보로 본다 — 쓰이는 routine을 후보로 내는 쪽보다 살리는 쪽이 안전하다.
+fn overflow_key(vertex: &schemagraph_core::Vertex) -> String {
+    vertex.name.to_lowercase()
+}
+
+/// 같은 이름의 정점과 그것을 부를 수 있는 호출자들이다. 호출자마다 정점 목록을 복제하지 않는다.
+#[derive(Default)]
+struct OverflowGroup<'g> {
+    members: Vec<&'g VertexId>,
+    callers: BTreeSet<&'g VertexId>,
+    /// 컬럼 DEFAULT의 호출이 있어 호출자의 생존과 상관없이 살아 있다.
+    default: bool,
 }
 
 impl<'g> PossibleCalls<'g> {
@@ -327,6 +348,8 @@ impl<'g> PossibleCalls<'g> {
             callees: BTreeMap::new(),
             callers: BTreeMap::new(),
             defaults: BTreeSet::new(),
+            overflow: BTreeMap::new(),
+            overflow_calls: BTreeMap::new(),
         };
         for (owner, analysis) in graph.analysis() {
             let candidates = analysis
@@ -349,8 +372,57 @@ impl<'g> PossibleCalls<'g> {
                     possible.defaults.insert(candidate);
                 }
             }
+            for diagnostic in &analysis.diagnostics {
+                possible.note_overflow(graph, owner, diagnostic);
+            }
         }
+        possible.fill_overflow(graph);
         possible
+    }
+
+    /// 후보를 일부만 실은 진단이면 그 이름 묶음에 호출자를 더한다.
+    fn note_overflow(
+        &mut self,
+        graph: &Graph,
+        owner: &'g VertexId,
+        diagnostic: &schemagraph_core::Diagnostic,
+    ) {
+        if diagnostic.omitted_candidates == 0 {
+            return;
+        }
+        for vertex in diagnostic
+            .candidates
+            .iter()
+            .filter_map(|id| graph.vertex(id))
+        {
+            let key = overflow_key(vertex);
+            let group = self.overflow.entry(key.clone()).or_default();
+            group.callers.insert(owner);
+            group.default |= diagnostic.code == DEFAULT_PARTIAL_CODE;
+            self.overflow_calls.entry(owner).or_default().insert(key);
+        }
+    }
+
+    /// 이름 묶음마다 그래프에서 같은 이름의 정점을 찾는다. 묶음이 없으면 그래프를 훑지 않는다.
+    fn fill_overflow(&mut self, graph: &'g Graph) {
+        if self.overflow.is_empty() {
+            return;
+        }
+        for vertex in graph.vertices() {
+            if let Some(group) = self.overflow.get_mut(&overflow_key(vertex)) {
+                group.members.push(&vertex.id);
+            }
+        }
+    }
+
+    /// 자신이 아닌 호출자가 모호한 호출로 이 정점을 가리킬 수 있는가.
+    fn has_possible_caller(&self, graph: &Graph, id: &VertexId) -> bool {
+        self.callers.contains_key(id)
+            || !self.overflow.is_empty()
+                && graph
+                    .vertex(id)
+                    .and_then(|vertex| self.overflow.get(&overflow_key(vertex)))
+                    .is_some_and(|group| group.callers.iter().any(|caller| *caller != id))
     }
 
     /// 확정 간선만으로 구한 후보에서, 살아 있는 호출자가 닿을 수 있는 후보와 그 후보가
@@ -360,6 +432,7 @@ impl<'g> PossibleCalls<'g> {
         let mut queue: VecDeque<&'g VertexId> = self
             .callees
             .keys()
+            .chain(self.overflow_calls.keys())
             .copied()
             .filter(|caller| !reasons.contains_key(*caller))
             .collect();
@@ -368,7 +441,27 @@ impl<'g> PossibleCalls<'g> {
                 queue.push_back(target);
             }
         }
+        // 묶음은 한 번만 되살린다. 호출자마다 다시 훑으면 호출자 수 × 오버로드 수가 된다.
+        let mut revived: BTreeSet<&String> = BTreeSet::new();
+        for (key, group) in self.overflow.iter().filter(|(_, group)| group.default) {
+            revived.insert(key);
+            for target in &group.members {
+                if reasons.remove(*target).is_some() {
+                    queue.push_back(target);
+                }
+            }
+        }
         while let Some(live) = queue.pop_front() {
+            for key in self.overflow_calls.get(live).into_iter().flatten() {
+                if !revived.insert(key) {
+                    continue;
+                }
+                for target in &self.overflow[key].members {
+                    if reasons.remove(*target).is_some() {
+                        queue.push_back(target);
+                    }
+                }
+            }
             let possible = self.callees.get(live).into_iter().flatten().copied();
             for target in dependency_ends(graph.outgoing(live), |edge| &edge.to)
                 .into_iter()
@@ -380,7 +473,7 @@ impl<'g> PossibleCalls<'g> {
             }
         }
         for (id, reason) in reasons.iter_mut() {
-            if *reason == DeadReason::NoDependents && self.callers.contains_key(id) {
+            if *reason == DeadReason::NoDependents && self.has_possible_caller(graph, id) {
                 *reason = DeadReason::AllDependentsDead;
             }
         }
@@ -390,9 +483,11 @@ impl<'g> PossibleCalls<'g> {
     ///
     /// 모호한 시퀀스나 관계도 후보로 남지만 호출이 아니므로 세지 않는다.
     fn limitation(&self, graph: &Graph) -> Option<String> {
-        let routines = self
-            .callers
-            .keys()
+        let overflow = self.overflow.values().flat_map(|group| &group.members);
+        let named: BTreeSet<&VertexId> = self.callers.keys().chain(overflow).copied().collect();
+        let routines = named
+            .into_iter()
+            .filter(|id| self.has_possible_caller(graph, id))
             .filter_map(|id| graph.vertex(id))
             .filter(|vertex| {
                 matches!(
@@ -1638,6 +1733,108 @@ mod tests {
         ambiguous_call(&mut g, &f_text.id, &[&f_int.id, &f_text.id]);
         let report = dead(&g, 256);
         assert!(report.candidates.is_empty(), "{:?}", report.candidates);
+    }
+
+    /// 트리거가 부르는 `entry`가 `over` 오버로드 `count`개 가운데 하나를 부르는 그래프. `live`가 거짓이면 아무도
+    /// `entry`를 부르지 않는다. 이름이 다른 `other`는 늘 후보다.
+    fn overloaded(count: usize, live: bool) -> Graph {
+        let mut g = Graph::new();
+        g.add_vertex(table("s", "t"));
+        let trigger = Vertex {
+            id: VertexId::member("s", "t", "trg"),
+            kind: VertexKind::Trigger,
+            name: "trg".into(),
+            schema: "s".into(),
+        };
+        g.add_vertex(trigger.clone());
+        let entry = function("s", "entry", None);
+        g.add_vertex(entry.clone());
+        g.add_vertex(function("s", "other", None));
+        let overloads: Vec<Vertex> = (0..count)
+            .map(|i| function("s", "over", Some(&format!("t{i:03}"))))
+            .collect();
+        for vertex in &overloads {
+            g.add_vertex(vertex.clone());
+        }
+        if live {
+            g.add_edge(Edge {
+                kind: EdgeKind::Calls,
+                ..dep(&trigger.id, &entry.id)
+            });
+        }
+        let ids: Vec<&VertexId> = overloads.iter().map(|vertex| &vertex.id).collect();
+        ambiguous_call(&mut g, &entry.id, &ids);
+        // 오버로드 하나도 같은 이름을 모호하게 부른다. 그 호출은 묶음을 스스로 살리지 못한다.
+        ambiguous_call(&mut g, ids[0], &ids);
+        g
+    }
+
+    #[test]
+    fn dead는_싣지_못한_모호한_후보도_실은_후보와_같게_판정한다() {
+        let summary = |g: &Graph| {
+            let report = dead(g, 10_000);
+            let count = |reason| {
+                let candidates = report.candidates.iter();
+                candidates
+                    .filter(|candidate| candidate.vertex.name == "over")
+                    .filter(|candidate| candidate.reason == reason)
+                    .count()
+            };
+            assert!(report.candidates.iter().any(|c| c.vertex.name == "other"));
+            let named = report
+                .limitations
+                .iter()
+                .find(|l| l.contains("ambiguous overloaded calls"))
+                .cloned();
+            (
+                count(DeadReason::NoDependents),
+                count(DeadReason::AllDependentsDead),
+                named.unwrap(),
+            )
+        };
+        // 64개까지는 모두 싣고, 그 위는 이름으로 찾는다. 판정은 같아야 한다.
+        for count in [64, 65, 200] {
+            let note = format!("routines named by ambiguous overloaded calls: {count};");
+            for (live, dead_overloads) in [(true, 0), (false, count)] {
+                let g = overloaded(count, live);
+                for graph in [&g, &g.project(schemagraph_core::Level::Object)] {
+                    let (alone, together, limitation) = summary(graph);
+                    assert_eq!((alone, together), (0, dead_overloads), "{count} {live}");
+                    assert!(limitation.starts_with(&note), "{limitation}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dead는_컬럼_기본값이_부를_수_있는_싣지_못한_후보를_늘_살린다() {
+        let mut g = overloaded(200, false);
+        let ids: Vec<VertexId> = g
+            .vertices()
+            .filter(|vertex| vertex.name == "over")
+            .map(|vertex| vertex.id.clone())
+            .collect();
+        g.set_analysis(
+            VertexId::object("s", "t"),
+            schemagraph_core::ObjectAnalysis {
+                state: schemagraph_core::AnalysisState::Partial,
+                scope: "object-dependencies".into(),
+                body_hash: None,
+                diagnostics: vec![schemagraph_core::Diagnostic::new(
+                    DEFAULT_PARTIAL_CODE,
+                    "ambiguous default",
+                    None,
+                )
+                .with_candidates(ids)],
+                source: None,
+            },
+        );
+        let names: Vec<_> = dead(&g, 1_000)
+            .candidates
+            .into_iter()
+            .map(|candidate| candidate.vertex.name)
+            .collect();
+        assert_eq!(names, ["entry", "other"]);
     }
 
     #[test]

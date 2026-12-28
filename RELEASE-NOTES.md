@@ -1,5 +1,14 @@
 # Unreleased
 
+- MySQL, MariaDB and Db2 routine bodies no longer lose statements while reporting `complete`. `review --require-complete` could pass a change that broke such a routine.
+  - `DECLARE` ends at its `;` (so does Informix `DEFINE`). `REPLACE`, labeled `LOOP`, `WHILE … DO`, `REPEAT` and `BEGIN` blocks after it are read. A statement the extractor does not know (`LOAD DATA`, `PREPARE`) makes the body `partial`.
+  - The first statement of a `DECLARE EXIT|CONTINUE|UNDO HANDLER FOR …` is read. A handler whose condition or action cannot be read makes the body `partial`.
+- `UPDATE`, `DELETE` and `MERGE` on an inline view (`UPDATE (SELECT … FROM t) SET …`) record `writes` to the relation when the view has only one. With several, the body is `partial` with `SG_DML_TARGET_SHAPE`.
+- Function calls in T-SQL `PRINT`, in `TABLESAMPLE` and in the arguments of a function in `FROM` (`generate_series(1, s.f(1))`) are recorded, so `dead` no longer reports those functions.
+- Long `JOIN`, `FROM` and `WITH` lists no longer copy every earlier relation at each step. Column resolution stops after 100,000,000 name comparisons per object; the object is then `partial` with `SG_SCOPE_LIMIT`, and relations and calls are still recorded.
+- An ambiguous reference lists at most 64 `candidates`. A longer list is cut and carries `candidatesTotal` and `candidatesTruncated: true`; `dead` keeps the omitted overloads by name. An older engine that reads such a graph file does not know the list was cut, so use this version or later for `dead`.
+- The `--cache-dir` format changed; older entries are ignored and rebuilt.
+
 # schemagraph 0.10.0 - 2026-12-27
 
 - SQL and procedural bodies no longer report `complete` for work the analyzer did not see:

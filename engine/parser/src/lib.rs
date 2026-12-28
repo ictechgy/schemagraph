@@ -1339,6 +1339,7 @@ fn note_unparsed_after_end(parsed: &mut ParsedTrigger, error: &sqlparser::parser
         ),
         location: None,
         candidates: Vec::new(),
+        omitted_candidates: 0,
     });
 }
 
@@ -2277,6 +2278,7 @@ fn note_text_outside_block(parsed: &mut ParsedTrigger) {
         message: "T-SQL body text before the first BEGIN or after the last END was not analyzed; only the statements inside that BEGIN/END block were read".into(),
         location: None,
         candidates: Vec::new(),
+        omitted_candidates: 0,
     });
 }
 
@@ -2793,6 +2795,7 @@ fn parse_procedural_body(
             message: "DML extracted from a control-flow body is analyzed conservatively".into(),
             location: None,
             candidates: Vec::new(),
+            omitted_candidates: 0,
         });
     }
     invalidate_temp_state_if_unsafe(&mut parsed, body, unextracted);
@@ -2811,6 +2814,7 @@ fn note_tracking_limit(parsed: &mut ParsedTrigger, state: &mut ExtractionState) 
             ),
             location: None,
             candidates: Vec::new(),
+            omitted_candidates: 0,
         });
     }
 }
@@ -2910,6 +2914,7 @@ fn collect_extracted_piece(
             ),
             location: None,
             candidates: Vec::new(),
+            omitted_candidates: 0,
         });
         return Vec::new();
     }
@@ -2943,6 +2948,7 @@ fn invalidate_temp_state_if_unsafe(parsed: &mut ParsedTrigger, body: &str, unext
         message: "temporary relation state crosses dynamic, dropped, or unextracted SQL; local lineage omitted".into(),
         location: None,
         candidates: Vec::new(),
+        omitted_candidates: 0,
     });
 }
 
@@ -2967,8 +2973,10 @@ fn extract_procedural_statements(
     let mut in_declare = starts_in_declare;
     // PL/pgSQL 선언부는 `DECLARE`부터 `BEGIN`까지다. 그 사이의 조각은 이름이 무엇이든 선언이다.
     let mut declare_section = false;
+    // MySQL·Db2의 `DECLARE`와 Informix의 `DEFINE`은 `;`로 끝나는 문장 하나다(`declares_by_statement`).
+    let mut declare_statement = false;
     for chunk in split_top_level(body) {
-        if has_no_declaration_section(state) {
+        if has_no_declaration_section(state) || std::mem::take(&mut declare_statement) {
             in_declare = false;
         }
         let mut rest = chunk;
@@ -3008,6 +3016,24 @@ fn extract_procedural_statements(
                     break;
                 }
             }
+            if state.dialect == constant_sql::TextDialect::Other {
+                if let Some(block) = labeled_block(rest) {
+                    in_declare = false;
+                    rest = block;
+                    continue;
+                }
+                if let Some(action) = handler_action(rest) {
+                    // 핸들러의 동작은 선언이 아니라 실행하는 문장이다. 조건이 맞을 때만 돌므로 분기처럼 다룬다.
+                    state.invalidate_control_flow();
+                    in_declare = false;
+                    let Some(action) = action else {
+                        unextracted += 1;
+                        break;
+                    };
+                    rest = action;
+                    continue;
+                }
+            }
             let (word, wlen) = head_word(rest);
             // 선언한 이름(`print integer := f(1)`)은 아래 문장 머리와 같은 단어일 수 있어 먼저 읽는다.
             let declares = match state.dialect {
@@ -3034,6 +3060,7 @@ fn extract_procedural_statements(
                     in_declare =
                         word.eq_ignore_ascii_case("DECLARE") || !has_no_declaration_section(state);
                     declare_section |= word.eq_ignore_ascii_case("DECLARE");
+                    declare_statement = declares_by_statement(word, state);
                     rest = &rest[wlen..];
                     // T-SQL `DECLARE`는 문장 하나다. 세미콜론 없는 조각에서는 뒤 문장이 기본값으로 읽히지
                     // 않게 다음 문장 머리에서 끝내고 계속 꺼낸다(`tsql_declaration_end`).
@@ -3053,9 +3080,9 @@ fn extract_procedural_statements(
                     // END IF/LOOP/CASE 또는 END <label> — 꼬리 한 단어를 소비한다. T-SQL에서는
                     // 다음 문장의 머리를 꼬리로 먹지 않는다(`end_consumes_tail`).
                     let tail = skip_ws_comments(rest);
-                    let (_tail_word, tail_len) = head_word(tail);
+                    let (tail_word, tail_len) = head_word(tail);
                     if tail_len > 0 && end_consumes_tail(tail, state) {
-                        rest = &tail[tail_len..];
+                        rest = skip_block_label(&tail[tail_len..], tail_word, state);
                     }
                 }
                 // T-SQL의 TRY/CATCH·TRAN/TRANSACTION은 BEGIN/END의 꼬리로만
@@ -3078,10 +3105,15 @@ fn extract_procedural_statements(
                 }
                 "WHILE" => {
                     state.invalidate_control_flow();
+                    // `WHILE … DO`는 MySQL·Db2의 꼴이다. 다른 방언에서 `do`는 조건 안의 이름일 수 있다.
+                    let terms: &[&str] = match state.dialect {
+                        constant_sql::TextDialect::Other => &["LOOP", "BEGIN", "DO"],
+                        _ => &["LOOP", "BEGIN"],
+                    };
                     rest = strip_condition(
                         rest,
                         wlen,
-                        &["LOOP", "BEGIN"],
+                        terms,
                         &mut stmts,
                         &mut unextracted,
                     );
@@ -3089,6 +3121,10 @@ fn extract_procedural_statements(
                 "UNTIL" => {
                     state.invalidate_control_flow();
                     rest = strip_condition(rest, wlen, &["END"], &mut stmts, &mut unextracted);
+                    let tail = skip_ws_comments(rest);
+                    if starts_with_keyword(tail, "REPEAT") {
+                        rest = skip_block_label(&tail["REPEAT".len()..], "REPEAT", state);
+                    }
                 }
                 "FOR" | "FOREACH" => {
                     state.invalidate_control_flow();
@@ -3242,10 +3278,11 @@ fn extract_procedural_statements(
                             _ => {}
                         }
                     }
-                    // `PRINT (SELECT COUNT(*) FROM audit)`의 하위 질의는 읽기다. 절을 버리면 그 읽기가
-                    // 빠진 채 `complete`가 되므로 식으로 꺼낸다(T-SQL `PRINT`의 인자는 식 하나다).
+                    // `PRINT`의 인자는 식 하나라 하위 질의(`(SELECT COUNT(*) FROM audit)`)와 함수 호출
+                    // (`dbo.f(1)`)을 담는다. 절을 버리면 그 의존이 빠진 채 `complete`가 되므로 식으로 꺼낸다.
                     if word.eq_ignore_ascii_case("PRINT")
-                        && !find_all_keywords(clause, "SELECT").is_empty()
+                        && (!find_all_keywords(clause, "SELECT").is_empty()
+                            || calls_qualified_name(clause))
                     {
                         stmts.push(format!("SELECT {}", clause.sql_trim()));
                     }
@@ -3258,7 +3295,7 @@ fn extract_procedural_statements(
                     // 문장 머리가 오면 선언 섹션은 끝났다 — T-SQL은 DECLARE가
                     // BEGIN..END 안의 문장이라 뒤따르는 UPDATE 등이 선언으로
                     // 오인되지 않게 실제 SQL 문장을 우선 본다.
-                    if is_statement_head(word) {
+                    if is_statement_head(word) || opens_replace(word, &rest[wlen..], state) {
                         in_declare = false;
                         // T-SQL 문장 뒤에 세미콜론 없이 붙은 `EXEC`는 다음 문장이다(`tsql_exec_after_statement`).
                         let end = tsql_exec_after_statement(rest, word, state);
@@ -3456,6 +3493,118 @@ fn tsql_declaration_end(after_declare: &str, state: &ExtractionState) -> Option<
 /// 문자열 몸체를 찾지 않는다).
 fn has_no_declaration_section(state: &ExtractionState) -> bool {
     state.dialect == constant_sql::TextDialect::MsSql
+}
+
+/// 한정한 이름의 호출(`dbo.f(…)`·`[dbo].[f](…)`)이 있는가.
+///
+/// T-SQL의 스칼라 사용자 함수는 두 부분 이상의 이름으로만 부른다. 한 부분 이름은 `ERROR_MESSAGE()`처럼 내장 함수다.
+fn calls_qualified_name(text: &str) -> bool {
+    let quotes = QuoteScanner::new(text);
+    let mut at = 0;
+    while at < text.len() {
+        if let Some(end) = quotes.end(at) {
+            at = end;
+            continue;
+        }
+        at += 1;
+        let member = text.as_bytes()[at - 1] == b'.'
+            && identifiers::name_part(
+                skip_ws_comments(&text[at..]),
+                identifiers::Folding::Preserve,
+            )
+            .is_some_and(|(_, after)| skip_ws_comments(after).starts_with('('));
+        if member {
+            return true;
+        }
+    }
+    false
+}
+
+/// 이 방언에서 `word`가 여는 선언이 `;`로 끝나는 문장 하나인가.
+///
+/// MySQL·MariaDB·Db2의 `DECLARE x INT;`와 Informix의 `DEFINE x INT;`는 블록 안의 문장이고 그 뒤는 선언부가 아니다.
+/// 선언 모드를 `;` 너머로 이으면 `DECLARE x INT; LOAD DATA …;`처럼 추출기가 모르는 문장이 선언으로 읽혀, 미추출로
+/// 세지 않은 채 사라진다. PL/SQL 호환 모드의 `IS` 뒤 선언부는 이 단어로 열지 않아 그대로 이어진다.
+fn declares_by_statement(word: &str, state: &ExtractionState) -> bool {
+    state.dialect == constant_sql::TextDialect::Other
+        && (word.eq_ignore_ascii_case("DECLARE") || word.eq_ignore_ascii_case("DEFINE"))
+}
+
+/// 닫는 단어 뒤에 붙은 블록 레이블(`END LOOP lp`)을 건너뛴다.
+///
+/// MySQL·Db2에서만 읽는다. T-SQL은 세미콜론을 생략할 수 있어 그 자리가 다음 문장의 머리일 수 있다.
+fn skip_block_label<'a>(rest: &'a str, closer: &str, state: &ExtractionState) -> &'a str {
+    const CLOSERS: &[&str] = &["LOOP", "WHILE", "REPEAT", "FOR", "CASE", "IF"];
+    if state.dialect != constant_sql::TextDialect::Other || !opens_section(closer, CLOSERS) {
+        return rest;
+    }
+    identifiers::name_part(skip_ws_comments(rest), identifiers::Folding::Preserve)
+        .map_or(rest, |(_, after)| after)
+}
+
+/// `레이블: LOOP|WHILE|REPEAT|FOR|BEGIN …`(MySQL·Db2)에서 레이블 뒤의 블록이다.
+fn labeled_block(text: &str) -> Option<&str> {
+    let (_, after) = identifiers::name_part(text, identifiers::Folding::Preserve)?;
+    let block = skip_ws_comments(skip_ws_comments(after).strip_prefix(':')?);
+    let (head, _) = head_word(block);
+    opens_section(head, &["LOOP", "WHILE", "REPEAT", "FOR", "BEGIN"]).then_some(block)
+}
+
+/// `{EXIT|CONTINUE|UNDO} HANDLER FOR <조건>[, <조건>…] <문장>`(MySQL·Db2)에서 실행할 문장이다.
+///
+/// 핸들러가 아니면 `None`, 핸들러지만 조건이나 문장을 읽지 못하면 `Some(None)`이다. 루프 제어문 `EXIT WHEN`과 첫
+/// 단어가 같아, 거기서 읽으면 핸들러의 첫 문장(보상 쓰기, 로그 호출)이 소리 없이 빠진다.
+fn handler_action(text: &str) -> Option<Option<&str>> {
+    let (kind, length) = head_word(text);
+    let after = skip_ws_comments(&text[length..]);
+    if !opens_section(kind, &["EXIT", "CONTINUE", "UNDO"]) || !starts_with_keyword(after, "HANDLER")
+    {
+        return None;
+    }
+    let after = skip_ws_comments(&after["HANDLER".len()..]);
+    if !starts_with_keyword(after, "FOR") {
+        return Some(None);
+    }
+    let mut rest = &after["FOR".len()..];
+    loop {
+        let Some(after) = skip_handler_condition(skip_ws_comments(rest)) else {
+            return Some(None);
+        };
+        let after = skip_ws_comments(after);
+        match after.strip_prefix(',') {
+            Some(next) => rest = next,
+            None => return Some((!after.is_empty()).then_some(after)),
+        }
+    }
+}
+
+/// 핸들러 조건 하나 — 오류 번호, `SQLSTATE [VALUE] '…'`, `NOT FOUND`, `SQLEXCEPTION` 같은 조건 이름 — 의 뒤다.
+fn skip_handler_condition(text: &str) -> Option<&str> {
+    let number = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    if number.len() < text.len() {
+        return Some(number);
+    }
+    if starts_with_keyword(text, "SQLSTATE") {
+        let mut state = skip_ws_comments(&text["SQLSTATE".len()..]);
+        if starts_with_keyword(state, "VALUE") {
+            state = skip_ws_comments(&state["VALUE".len()..]);
+        }
+        // SQLSTATE는 영숫자 다섯 글자라 이스케이프가 없다.
+        let quote = state.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+        return state[1..].split_once(quote).map(|(_, after)| after);
+    }
+    if starts_with_keyword(text, "NOT") {
+        let found = skip_ws_comments(&text["NOT".len()..]);
+        return starts_with_keyword(found, "FOUND").then(|| &found["FOUND".len()..]);
+    }
+    identifiers::name_part(text, identifiers::Folding::Preserve).map(|(_, after)| after)
+}
+
+/// MySQL·MariaDB의 `REPLACE [INTO] t …` 문장인가. `REPLACE(`는 함수다.
+fn opens_replace(word: &str, after: &str, state: &ExtractionState) -> bool {
+    state.dialect == constant_sql::TextDialect::Other
+        && word.eq_ignore_ascii_case("REPLACE")
+        && !skip_ws_comments(after).starts_with('(')
 }
 
 /// T-SQL `SELECT`·`UPDATE`·`DELETE`·`MERGE` 문장(`statement`, 머리 단어 `head`부터) 바로 뒤에 세미콜론 없이 붙은
@@ -6163,6 +6312,7 @@ fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: Co
                 .into(),
             location: None,
             candidates: Vec::new(),
+            omitted_candidates: 0,
         });
     }
     // COPY FROM의 테이블 쓰기 간선은 write_targets가, 컬럼 쓰기는 DML 분석이 남긴다.
@@ -6175,7 +6325,22 @@ fn collect_trigger_facts(stmt: &Statement, parsed: &mut ParsedTrigger, rules: Co
             message: "COPY FROM loads rows from external data; table and column writes are recorded but the loaded values have no traced source".into(),
             location: None,
             candidates: Vec::new(),
+            omitted_candidates: 0,
         });
+    }
+    let unresolved_view = visit_statements(stmt, |nested| {
+        if inline_view_target(nested, rules).is_some_and(|view| view.base.is_none()) {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    });
+    if unresolved_view.is_break() {
+        parsed.partial = true;
+        parsed.diagnostics.push(schemagraph_core::Diagnostic::new(
+            "SG_DML_TARGET_SHAPE",
+            "DML target is an inline view that does not name a single updatable relation; the relation it writes is not recorded",
+            None,
+        ));
     }
     // 쓰기 대상은 절차형 블록까지 재귀로 본다 — 블록 안의 UPDATE 대상이
     // 부모 문장의 visit_relations에서 reads로 오인되지 않게 미리 다 알아야 한다.
@@ -6537,6 +6702,13 @@ fn nested_statements(stmt: &Statement) -> Vec<&Statement> {
 /// 두 부분 이하의 이름만 돌려준다. 데이터베이스까지 한정한 세 부분 대상은
 /// `qualified_write_targets`가 따로 모은다.
 fn write_targets_shallow(stmt: &Statement, rules: CollectRules) -> Vec<(Option<String>, String)> {
+    if let Some(view) = inline_view_target(stmt, rules) {
+        return view
+            .base
+            .and_then(relation_name_parts)
+            .into_iter()
+            .collect();
+    }
     match stmt {
         Statement::Truncate { table_names, .. } => table_names
             .iter()
@@ -6582,6 +6754,53 @@ fn write_targets_shallow(stmt: &Statement, rules: CollectRules) -> Vec<(Option<S
             .into_iter()
             .filter_map(relation_name_parts)
             .collect(),
+    }
+}
+
+/// 인라인 뷰를 대상으로 하는 DML(`UPDATE (SELECT … FROM t) SET …`)의 대상이다.
+struct InlineViewTarget<'a> {
+    /// 뷰의 관계가 하나뿐이면 그 이름 — 실제로 바뀌는 관계다. 여럿이면 어느 쪽인지 문서로 알 수 없다.
+    base: Option<&'a ObjectName>,
+}
+
+/// UPDATE·DELETE·MERGE의 대상 자리가 인라인 뷰면 그 대상이다.
+///
+/// MySQL의 `UPDATE (SELECT …) d JOIN t … SET t.a = d.a`처럼 조인이 붙으면 파생 테이블이 아니라 옆의 관계를 바꿀 수
+/// 있고, MySQL의 파생 테이블은 바꿀 수 없으므로 기저 관계로 올리지 않는다.
+fn inline_view_target(stmt: &Statement, rules: CollectRules) -> Option<InlineViewTarget<'_>> {
+    let (factor, joined) = match stmt {
+        Statement::Update { table, .. } => (&table.relation, !table.joins.is_empty()),
+        Statement::Merge { table, .. } => (table, false),
+        Statement::Delete(delete) if delete.tables.is_empty() => {
+            let (sqlparser::ast::FromTable::WithFromKeyword(tables)
+            | sqlparser::ast::FromTable::WithoutKeyword(tables)) = &delete.from;
+            let table = tables.first()?;
+            (&table.relation, !table.joins.is_empty())
+        }
+        _ => return None,
+    };
+    matches!(factor, TableFactor::Derived { .. }).then(|| InlineViewTarget {
+        base: inline_view_base(factor).filter(|_| !joined && !rules.mysql),
+    })
+}
+
+/// 인라인 뷰가 읽는 관계가 테이블 하나뿐이면 그 이름이다. 중첩한 인라인 뷰는 따라 내려간다.
+fn inline_view_base(factor: &TableFactor) -> Option<&ObjectName> {
+    let query = match factor {
+        TableFactor::Table {
+            name, args: None, ..
+        } => return Some(name),
+        TableFactor::Derived { subquery, .. } => subquery,
+        _ => return None,
+    };
+    let sqlparser::ast::SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    match select.from.as_slice() {
+        [table] if query.with.is_none() && table.joins.is_empty() => {
+            inline_view_base(&table.relation)
+        }
+        _ => None,
     }
 }
 
@@ -6833,9 +7052,11 @@ fn aliased_relation<'a>(
 fn read_exclusions(
     stmt: &Statement,
     write_targets: &[(Option<String>, String)],
+    rules: CollectRules,
 ) -> Vec<(Option<String>, String)> {
-    // 만드는 관계는 이름 노드로 가린다(`created_relation`). 원천의 같은 이름은 실제 읽기다.
-    if created_relation(stmt).is_some() {
+    // 만드는 관계는 이름 노드로 가린다(`created_relation`). 원천의 같은 이름은 실제 읽기다. 인라인 뷰 대상도
+    // 뷰의 질의가 그 관계를 읽는다.
+    if created_relation(stmt).is_some() || inline_view_target(stmt, rules).is_some() {
         return Vec::new();
     }
     let mut exclusions = write_targets.to_vec();
@@ -6881,6 +7102,9 @@ fn using_alias_references(stmt: &Statement, rules: CollectRules) -> Vec<*const O
 fn qualified_write_targets(stmt: &Statement, rules: CollectRules) -> Vec<ObjectName> {
     let mut names = Vec::new();
     match stmt {
+        _ if inline_view_target(stmt, rules).is_some() => {
+            names.extend(inline_view_target(stmt, rules).and_then(|view| view.base.cloned()))
+        }
         Statement::Update { table, from, .. } => {
             let tables: &[TableWithJoins] = from
                 .as_ref()
@@ -7692,6 +7916,7 @@ fn apply_dml_edges(
                         message,
                         location: None,
                         candidates: Vec::new(),
+                        omitted_candidates: 0,
                     });
                     continue;
                 }

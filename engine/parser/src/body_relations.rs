@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
+use std::rc::Rc;
 
 use sqlparser::ast::{
     CopySource, Expr, ObjectName, ObjectNamePart, Query, Statement, TableFactor, Visit, VisitMut,
@@ -88,6 +89,30 @@ pub(super) fn normalize_identifiers(statement: &mut Statement, folding: Folding)
     }
 }
 
+/// 한 자리에서 보이는 CTE 이름이다.
+///
+/// `WITH` 하나의 이름 표를 정의들이 나눠 갖고, 정의마다 앞에서 몇 개까지 보이는지만 적는다. 정의마다 이름 집합을
+/// 복제하면 CTE를 길게 이은 문장의 일과 메모리가 CTE 수의 제곱이 된다.
+struct CteScope {
+    /// 이름의 비교 키 → `WITH` 안에서 처음 나온 순서.
+    names: Rc<BTreeMap<String, usize>>,
+    /// 이 순서보다 앞의 이름만 보인다.
+    visible: usize,
+    outer: Option<Rc<CteScope>>,
+}
+
+impl CteScope {
+    fn contains(&self, name: &str) -> bool {
+        self.names
+            .get(name)
+            .is_some_and(|&index| index < self.visible)
+            || self
+                .outer
+                .as_ref()
+                .is_some_and(|outer| outer.contains(name))
+    }
+}
+
 /// CTE 정의의 이전 별칭과 본문 별칭을 구분하고 쓰기 제외를 문장 스코프에만 적용한다.
 pub(super) fn collect_reads(
     statement: &Statement,
@@ -97,8 +122,8 @@ pub(super) fn collect_reads(
     struct Relations<'a> {
         parsed: &'a mut ParsedTrigger,
         rules: CollectRules,
-        ctes: Vec<BTreeSet<String>>,
-        definitions: BTreeMap<usize, BTreeSet<String>>,
+        ctes: Vec<Option<Rc<CteScope>>>,
+        definitions: BTreeMap<usize, Option<Rc<CteScope>>>,
         exclusions: Vec<Vec<(Option<String>, String)>>,
         /// 문장마다 읽기로 세지 않을 이름 노드의 주소(MySQL USING 형식의 FROM 목록, 새로 만드는 관계).
         alias_references: Vec<Vec<*const ObjectName>>,
@@ -128,6 +153,7 @@ pub(super) fn collect_reads(
             self.exclusions.push(read_exclusions(
                 statement,
                 &write_targets_shallow(statement, self.rules),
+                self.rules,
             ));
             let mut references = using_alias_references(statement, self.rules);
             references.extend(created_relation(statement).map(|name| name as *const ObjectName));
@@ -155,24 +181,32 @@ pub(super) fn collect_reads(
             let mut visible = self
                 .definitions
                 .remove(&(query as *const Query as usize))
-                .unwrap_or_else(|| self.ctes.last().cloned().unwrap_or_default());
+                .unwrap_or_else(|| self.ctes.last().cloned().flatten());
             if let Some(with) = &query.with {
+                let mut names = BTreeMap::new();
+                for (index, cte) in with.cte_tables.iter().enumerate() {
+                    names
+                        .entry(self.cte_key(&cte.alias.name.value))
+                        .or_insert(index);
+                }
+                let names = Rc::new(names);
+                let outer = visible;
+                let up_to = |visible| {
+                    Some(Rc::new(CteScope {
+                        names: names.clone(),
+                        visible,
+                        outer: outer.clone(),
+                    }))
+                };
                 // RECURSIVE와 SQLite의 WITH는 뒤 형제 CTE 참조도 허용한다. 그 밖의 비재귀는 이전
                 // 별칭만 보인다.
-                if with.recursive || self.rules.sqlite {
-                    let names: Vec<String> = with
-                        .cte_tables
-                        .iter()
-                        .map(|cte| self.cte_key(&cte.alias.name.value))
-                        .collect();
-                    visible.extend(names);
-                }
-                for cte in &with.cte_tables {
-                    let name = self.cte_key(&cte.alias.name.value);
+                let sees_all = with.recursive || self.rules.sqlite;
+                for (index, cte) in with.cte_tables.iter().enumerate() {
+                    let limit = if sees_all { usize::MAX } else { index };
                     self.definitions
-                        .insert(cte.query.as_ref() as *const Query as usize, visible.clone());
-                    visible.insert(name);
+                        .insert(cte.query.as_ref() as *const Query as usize, up_to(limit));
                 }
+                visible = up_to(usize::MAX);
             }
             self.ctes.push(visible);
             ControlFlow::Continue(())
@@ -224,6 +258,7 @@ pub(super) fn collect_reads(
                 && self
                     .ctes
                     .last()
+                    .and_then(Option::as_ref)
                     .is_some_and(|scope| scope.contains(&cte_key));
             let excluded = self
                 .exclusions

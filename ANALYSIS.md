@@ -129,6 +129,17 @@ this field existed have no candidates; scan again to use them. A loaded graph
 keeps only candidates that name one of its vertices and reports how many it
 dropped.
 
+A diagnostic lists at most 64 candidates. When there are more, it also has
+`candidatesTotal` and `candidatesTruncated: true`, and the message gives the full
+count. `dead` then treats every vertex with the same name as a candidate, in any
+schema and ignoring letter case, so an overload left out of the list is never
+reported as unused.
+
+Column resolution stops after 100,000,000 name comparisons in one view or
+routine. The object is `partial` with one `SG_SCOPE_LIMIT` diagnostic. Relations
+and calls after that point are still recorded; columns are not. A chain of about
+10,000 joins reaches the limit.
+
 Commands with `--level` (for example `graph --level`) work on a projected graph,
 and candidates are projected like edge ends: each moves to the vertex that
 represents it at that level. A candidate with no vertex at that level is removed

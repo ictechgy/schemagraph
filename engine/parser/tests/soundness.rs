@@ -4111,3 +4111,299 @@ fn names_after_a_path_change_are_narrowed_by_use() {
         assert_eq!(state(&graph, "s.p"), AnalysisState::Partial, "{statement}");
     }
 }
+
+/// MySQL 계열·Db2 프로시저 `s.p`(Db2는 `s.P`)를 테이블 `t1`·`t2`와 프로시저 `log_err`가 있는 문서에서 분석한다.
+/// 간선은 소문자로 적는다.
+fn block(dialect: &str, statements: &str) -> (Vec<String>, AnalysisState) {
+    let upper = |name: &str| {
+        if matches!(dialect, "db2" | "oracle") {
+            name.to_uppercase()
+        } else {
+            name.to_owned()
+        }
+    };
+    let body = match dialect {
+        "db2" => format!("CREATE PROCEDURE P() LANGUAGE SQL BEGIN {statements} END"),
+        "informix" => format!("CREATE PROCEDURE p() {statements} END PROCEDURE"),
+        _ => format!("BEGIN {statements} END"),
+    };
+    let columns = ["id", "a"].map(upper);
+    let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+    let language = if dialect == "oracle" { "plsql" } else { "sql" };
+    let graph = Fixture::new(dialect)
+        .schema(
+            "s",
+            ["t1", "t2"]
+                .map(|name| object(&upper(name), "table", &columns))
+                .to_vec(),
+            vec![
+                procedure(&upper("p"), language, &body),
+                procedure(&upper("log_err"), language, "BEGIN END"),
+            ],
+        )
+        .graph();
+    let owner = format!("s.{}", upper("p"));
+    let found = edges(&graph, &owner);
+    (
+        found.iter().map(|edge| edge.to_lowercase()).collect(),
+        state(&graph, &owner),
+    )
+}
+
+#[test]
+fn statements_after_a_mysql_or_db2_declaration_are_not_declarations() {
+    let (reads_t1, writes_t1, writes_t2) = ("reads s.t1", "writes s.t1", "writes s.t2");
+    for dialect in ["mysql", "mariadb"] {
+        for statement in [
+            "REPLACE INTO t2(a) SELECT a FROM t1;",
+            "REPLACE t2(a) SELECT a FROM t1;",
+        ] {
+            let (found, _) = block(dialect, &format!("DECLARE x INT; {statement}"));
+            assert_eq!(found, [reads_t1, writes_t2], "{dialect}: {statement}");
+        }
+    }
+    for dialect in ["mysql", "mariadb", "db2"] {
+        for statement in [
+            "lp: LOOP DELETE FROM t2; LEAVE lp; END LOOP lp;",
+            "lp: WHILE x < 3 DO DELETE FROM t2; END WHILE lp;",
+            "lp: REPEAT DELETE FROM t2; UNTIL x > 3 END REPEAT lp;",
+            "lp: BEGIN DELETE FROM t2; END lp;",
+            "WHILE x < 3 DO DELETE FROM t2; END WHILE;",
+        ] {
+            let sql = format!("DECLARE x INT; {statement} DELETE FROM t1;");
+            assert_eq!(
+                block(dialect, &sql),
+                (
+                    vec![writes_t1.to_owned(), writes_t2.to_owned()],
+                    AnalysisState::Complete
+                ),
+                "{dialect}: {statement}"
+            );
+        }
+        // 추출기가 모르는 문장은 간선을 만들지 못해도 `complete`가 아니다.
+        for statement in [
+            "LOAD DATA INFILE 'f' INTO TABLE t2;",
+            "PREPARE st FROM 'DELETE FROM t2';",
+        ] {
+            let sql = format!("DECLARE x INT; {statement} DELETE FROM t1;");
+            assert_eq!(
+                block(dialect, &sql),
+                (vec![writes_t1.to_owned()], AnalysisState::Partial),
+                "{dialect}: {statement}"
+            );
+        }
+        // 선언만 있는 몸체는 그대로 완전 분석이다.
+        for declarations in [
+            "DECLARE x INT; DECLARE y, z INT DEFAULT 0;",
+            "DECLARE x INT; DECLARE dup CONDITION FOR SQLSTATE '23505';",
+        ] {
+            let sql = format!("{declarations} DELETE FROM t1;");
+            assert_eq!(
+                block(dialect, &sql),
+                (vec![writes_t1.to_owned()], AnalysisState::Complete),
+                "{dialect}: {declarations}"
+            );
+        }
+    }
+    let unknown = "DEFINE x INT; DEFINE y INT; NONSENSE t2; DELETE FROM t1;";
+    assert_eq!(
+        block("informix", unknown),
+        (vec![writes_t1.to_owned()], AnalysisState::Partial)
+    );
+    let known = "DEFINE x INT; DEFINE y INT; DELETE FROM t1;";
+    assert_eq!(
+        block("informix", known),
+        (vec![writes_t1.to_owned()], AnalysisState::Complete)
+    );
+}
+
+#[test]
+fn the_first_statement_of_a_condition_handler_is_extracted() {
+    for dialect in ["mysql", "mariadb", "db2"] {
+        for (handler, expected) in [
+            (
+                "EXIT HANDLER FOR SQLEXCEPTION BEGIN DELETE FROM t2 WHERE a = 1; RESIGNAL; END",
+                "writes s.t2",
+            ),
+            (
+                "EXIT HANDLER FOR SQLEXCEPTION CALL log_err",
+                "calls s.log_err",
+            ),
+            ("EXIT HANDLER FOR 1062 DELETE FROM t2", "writes s.t2"),
+            (
+                "CONTINUE HANDLER FOR SQLSTATE '02000' BEGIN DELETE FROM t2; END",
+                "writes s.t2",
+            ),
+            (
+                "UNDO HANDLER FOR SQLSTATE VALUE '23505', NOT FOUND, dup DELETE FROM t2",
+                "writes s.t2",
+            ),
+            (
+                "EXIT HANDLER FOR SQLEXCEPTION, SQLWARNING DELETE FROM t2",
+                "writes s.t2",
+            ),
+        ] {
+            let (found, state) = block(dialect, &format!("DECLARE {handler}; DELETE FROM t1;"));
+            let mut wanted = vec![expected.to_owned(), "writes s.t1".to_owned()];
+            wanted.sort();
+            assert_eq!(found, wanted, "{dialect}: {handler}");
+            assert_eq!(state, AnalysisState::Complete, "{dialect}: {handler}");
+        }
+        // 조건이나 동작을 읽지 못한 핸들러는 센다.
+        for handler in [
+            "EXIT HANDLER FOR SQLEXCEPTION",
+            "EXIT HANDLER DELETE FROM t2",
+        ] {
+            let (found, state) = block(dialect, &format!("DECLARE {handler}; DELETE FROM t1;"));
+            assert_eq!(found, ["writes s.t1"], "{dialect}: {handler}");
+            assert_eq!(state, AnalysisState::Partial, "{dialect}: {handler}");
+        }
+    }
+    // PL/SQL·PL/pgSQL의 루프 제어문은 그대로다.
+    let (found, state) = block(
+        "oracle",
+        "LOOP DELETE FROM t1; EXIT WHEN SQL%NOTFOUND; END LOOP;",
+    );
+    assert_eq!(found, ["writes s.t1"]);
+    assert_eq!(state, AnalysisState::Complete);
+}
+
+#[test]
+fn dml_on_an_inline_view_writes_its_only_relation_or_is_partial() {
+    let both = ["reads s.t1", "writes s.t1"].as_slice();
+    for (statement, expected, wanted) in [
+        ("DELETE FROM (SELECT * FROM t1 WHERE a = 1);", both, AnalysisState::Complete),
+        ("UPDATE (SELECT a FROM (SELECT a, id FROM t1)) SET a = 1;", both, AnalysisState::Complete),
+        (
+            "MERGE INTO (SELECT * FROM t1) x USING t2 y ON (x.id = y.id) WHEN MATCHED THEN UPDATE SET x.a = y.a;",
+            ["reads s.t1", "reads s.t2", "writes s.t1"].as_slice(),
+            AnalysisState::Complete,
+        ),
+        (
+            "UPDATE (SELECT x.a, y.id AS b FROM t1 x JOIN t2 y ON x.id = y.id) SET a = b;",
+            ["reads s.t1", "reads s.t2"].as_slice(),
+            AnalysisState::Partial,
+        ),
+        // 이름을 바로 적은 대상은 이전과 같다.
+        ("DELETE FROM t1 WHERE a = 1;", ["writes s.t1"].as_slice(), AnalysisState::Complete),
+        ("UPDATE t1 SET a = 1;", ["writes s.t1"].as_slice(), AnalysisState::Complete),
+    ] {
+        let (found, state) = block("oracle", statement);
+        assert_eq!(found, expected, "{statement}");
+        assert_eq!(state, wanted, "{statement}");
+    }
+    // MySQL의 파생 테이블은 바꿀 수 없다. 옆에 조인한 테이블이 대상이다.
+    let (found, state) = block(
+        "mysql",
+        "UPDATE (SELECT id, a FROM t2) d JOIN t1 ON d.id = t1.id SET t1.a = d.a;",
+    );
+    assert!(!found.contains(&"writes s.t2".to_owned()), "{found:?}");
+    assert_eq!(state, AnalysisState::Partial);
+}
+
+#[test]
+fn calls_in_print_and_table_factors_are_recorded() {
+    let run = |dialect: &str, sql: &str, as_view: bool| {
+        let mut objects = vec![table("t1")];
+        let mut routines = vec![function("fn", "SELECT 1")];
+        if as_view {
+            objects.push(view("p", sql));
+        } else {
+            routines.push(procedure("p", "sql", sql));
+        }
+        Fixture::new(dialect).schema("s", objects, routines).graph()
+    };
+    let print = |expression: &str| {
+        format!("CREATE PROCEDURE p AS DECLARE @x int = 1; PRINT {expression}; DELETE FROM s.t1;")
+    };
+    for (expression, called) in [
+        ("'x' + CAST(s.fn(1) AS varchar(10))", true),
+        ("'x' + CAST([s].[fn] (1) AS varchar(10))", true),
+        // 문자열 안의 이름과 한 부분 이름의 내장 함수는 호출로 세지 않는다.
+        ("'s.fn(1)' + ERROR_MESSAGE()", false),
+        ("'n: ' + CONVERT(varchar(10), @x)", false),
+    ] {
+        let graph = run("sqlserver", &print(expression), false);
+        let expected: &[&str] = if called {
+            &["Calls s.fn", "Writes s.t1"]
+        } else {
+            &["Writes s.t1"]
+        };
+        assert_eq!(edges(&graph, "s.p"), expected, "{expression}");
+        assert_eq!(
+            state(&graph, "s.p"),
+            AnalysisState::Complete,
+            "{expression}"
+        );
+    }
+    for (dialect, sql, expected, wanted) in [
+        (
+            "postgres",
+            "SELECT id FROM s.t1 TABLESAMPLE BERNOULLI (s.fn(1))",
+            ["Calls s.fn", "Reads s.t1"].as_slice(),
+            AnalysisState::Complete,
+        ),
+        (
+            "postgres",
+            "SELECT id FROM s.t1 TABLESAMPLE BERNOULLI (10)",
+            ["Reads s.t1"].as_slice(),
+            AnalysisState::Complete,
+        ),
+        (
+            "sqlserver",
+            "SELECT id FROM s.t1 (NOLOCK)",
+            ["Reads s.t1"].as_slice(),
+            AnalysisState::Complete,
+        ),
+        (
+            "postgres",
+            "SELECT g AS id FROM generate_series(1, s.fn(1)) g",
+            ["Calls s.fn"].as_slice(),
+            AnalysisState::Partial,
+        ),
+        (
+            "postgres",
+            "SELECT u AS id FROM unnest(ARRAY[s.fn(1), (SELECT max(id) FROM s.t1)]) u",
+            ["Calls s.fn", "Reads s.t1"].as_slice(),
+            AnalysisState::Partial,
+        ),
+    ] {
+        let graph = run(dialect, sql, true);
+        let found: Vec<String> = edges(&graph, "s.p")
+            .into_iter()
+            .filter(|edge| !edge.starts_with("Contains"))
+            .collect();
+        assert_eq!(found, expected, "{sql}");
+        assert_eq!(state(&graph, "s.p"), wanted, "{sql}");
+    }
+}
+
+#[test]
+fn ambiguous_overload_candidates_are_capped_and_counted() {
+    let run = |count: usize| {
+        let overloads = (0..count)
+            .map(|i| signed("calc", Some(&format!("t{i:03}"))))
+            .chain([procedure("p", "plpgsql", "BEGIN PERFORM s.calc(1); END")])
+            .collect();
+        Fixture::new("postgres")
+            .schema("s", vec![view("v", "SELECT s.calc(1) AS id")], overloads)
+            .graph()
+    };
+    for (count, omitted) in [(64, 0), (65, 1), (200, 136)] {
+        let graph = run(count);
+        for owner in ["s.p", "s.v"] {
+            let diagnostics = &graph.analysis()[&VertexId::from_raw(owner)].diagnostics;
+            let diagnostic = diagnostics
+                .iter()
+                .find(|diagnostic| !diagnostic.candidates.is_empty())
+                .unwrap();
+            assert_eq!(diagnostic.candidates.len(), 64, "{owner} {count}");
+            assert_eq!(diagnostic.omitted_candidates, omitted, "{owner} {count}");
+            assert!(
+                diagnostic.message.contains(&count.to_string()),
+                "{}",
+                diagnostic.message
+            );
+        }
+    }
+}
