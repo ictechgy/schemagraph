@@ -1,5 +1,7 @@
 # Unreleased
 
+# schemagraph 0.10.1 - 2026-12-30
+
 - MySQL, MariaDB and Db2 routine bodies no longer lose statements while reporting `complete`. `review --require-complete` could pass a change that broke such a routine.
   - `DECLARE` ends at its `;` (so does Informix `DEFINE`). `REPLACE`, labeled `LOOP`, `WHILE … DO`, `REPEAT` and `BEGIN` blocks after it are read. A statement the extractor does not know (`LOAD DATA`, `PREPARE`) makes the body `partial`.
   - The first statement of a `DECLARE EXIT|CONTINUE|UNDO HANDLER FOR …` is read. A handler whose condition or action cannot be read makes the body `partial`.
