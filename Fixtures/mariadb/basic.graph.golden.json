@@ -720,7 +720,8 @@
     "member id collision: sgfix.order_items.order_id is already taken by another kind; the index vertex is split into sgfix.order_items.order_id@index",
     "member id collision: sgfix.order_items.product_id is already taken by another kind; the index vertex is split into sgfix.order_items.product_id@index",
     "member id collision: sgfix.products.sku is already taken by another kind; the constraint vertex is split into sgfix.products.sku@constraint",
-    "member id collision: sgfix.products.sku is already taken by another kind; the index vertex is split into sgfix.products.sku@index"
+    "member id collision: sgfix.products.sku is already taken by another kind; the index vertex is split into sgfix.products.sku@index",
+    "routine sgfix.touch_customer(int%2811%29): body analysis is partial and dependencies may be missing (SG_COLUMN_UNRESOLVED: 1); see its analysis diagnostics"
   ],
   "origins": [
     {
