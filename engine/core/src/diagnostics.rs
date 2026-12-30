@@ -1,5 +1,7 @@
 //! 해석의 성공 범위와 원문 근거를 그래프와 함께 보존한다.
 
+use std::collections::BTreeSet;
+
 use crate::VertexId;
 
 /// 명시한 분석 범위에서 확인한 상태다. 실행 시점 SQL 전체의 안전성을 뜻하지 않는다.
@@ -23,7 +25,9 @@ pub struct SourceLocation {
 }
 
 /// 메시지 번역과 무관하게 소비자가 누락 원인을 분류하도록 안정적인 코드를 제공한다.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+///
+/// 필드는 늘어날 수 있다. 크레이트 밖에서는 `Diagnostic::new`를 쓰거나 `..Default::default()`로 나머지를 채운다.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Diagnostic {
     pub code: String,
     pub message: String,
@@ -37,7 +41,8 @@ pub struct Diagnostic {
     pub candidates: Vec<VertexId>,
     /// `candidates`에 싣지 못한 후보 수. 0이면 후보를 모두 실었다.
     ///
-    /// 싣지 못한 후보도 이름은 실은 후보와 같다(한 호출의 오버로드다). `dead`는 그 이름의 정점을 모두 후보로 본다.
+    /// 싣지 못한 후보도 이름은 실은 후보와 같다(한 참조의 대상이다). 종류(`ReferenceClass`)가 섞인 후보는 종류마다
+    /// 하나 이상을 실으므로, `dead`는 실은 후보와 이름과 종류가 같은 정점을 모두 후보로 본다.
     pub omitted_candidates: usize,
 }
 
@@ -66,15 +71,50 @@ impl Diagnostic {
     /// 모호한 참조의 후보 정점을 정렬·중복 제거해 싣는다. 같은 입력이 늘 같은 출력이
     /// 되도록 후보 순서를 해석 순서가 아니라 id 순으로 고정한다. `MAX_DIAGNOSTIC_CANDIDATES`를 넘으면 앞에서부터
     /// 그만큼만 싣고 나머지는 수로 남긴다.
-    pub fn with_candidates(mut self, candidates: impl IntoIterator<Item = VertexId>) -> Self {
+    pub fn with_candidates(self, candidates: impl IntoIterator<Item = VertexId>) -> Self {
+        self.with_candidates_by(candidates, |_| ())
+    }
+
+    /// `with_candidates`와 같되, 종류가 섞일 수 있는 후보를 자를 때 종류마다 하나는 남긴다.
+    pub fn with_candidates_by<K: Ord>(
+        mut self,
+        candidates: impl IntoIterator<Item = VertexId>,
+        class: impl Fn(&VertexId) -> K,
+    ) -> Self {
         let mut candidates: Vec<VertexId> = candidates.into_iter().collect();
         candidates.sort();
         candidates.dedup();
-        self.omitted_candidates = candidates.len().saturating_sub(MAX_DIAGNOSTIC_CANDIDATES);
-        candidates.truncate(MAX_DIAGNOSTIC_CANDIDATES);
-        self.candidates = candidates;
+        let total = candidates.len();
+        self.candidates = cap_candidates(candidates, class);
+        self.omitted_candidates = total - self.candidates.len();
         self
     }
+}
+
+/// 정렬한 후보를 `MAX_DIAGNOSTIC_CANDIDATES`개까지만 남긴다.
+///
+/// 앞에서부터 남기되 종류마다 첫 후보는 꼭 남긴다. 한 종류만 남으면 `dead`가 빠진 후보에 다른 종류가 있었다는
+/// 사실을 잃는다. 종류 수는 상한보다 작아야 한다.
+pub fn cap_candidates<K: Ord>(
+    candidates: Vec<VertexId>,
+    class: impl Fn(&VertexId) -> K,
+) -> Vec<VertexId> {
+    if candidates.len() <= MAX_DIAGNOSTIC_CANDIDATES {
+        return candidates;
+    }
+    let mut seen = BTreeSet::new();
+    let first_of_class: Vec<bool> = candidates.iter().map(|id| seen.insert(class(id))).collect();
+    let mut others = MAX_DIAGNOSTIC_CANDIDATES.saturating_sub(seen.len());
+    candidates
+        .into_iter()
+        .zip(first_of_class)
+        .filter(|(_, first)| {
+            let keep = *first || others > 0;
+            others -= usize::from(keep && !first);
+            keep
+        })
+        .map(|(id, _)| id)
+        .collect()
 }
 
 /// 객체별 분석 범위를 보존해 미지원과 성공한 빈 결과를 구별한다.

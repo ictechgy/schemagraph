@@ -1,7 +1,8 @@
 //! core에 serde를 넣지 않고 분석 진단·원문 위치의 전송 계약을 정의한다.
 
 use schemagraph_core::{
-    AnalysisState, Diagnostic, Graph, ObjectAnalysis, Origin, SourceLocation, VertexId,
+    cap_candidates, AnalysisState, Diagnostic, Graph, ObjectAnalysis, Origin, SourceLocation,
+    VertexId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,7 +38,9 @@ impl From<&LocationDoc> for SourceLocation {
 }
 
 /// 안정적인 진단 코드와 표시 메시지를 분리한다.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// 필드는 늘어날 수 있다. 크레이트 밖에서 직접 만들 때는 `..Default::default()`로 나머지를 채운다.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DiagnosticDoc {
     /// 모호한 참조가 가리킬 수 있는 정점 id. 후보가 없는 진단은 키를 생략해 기존 출력과 같다.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -101,35 +104,43 @@ pub fn analysis_docs(graph: &Graph) -> Vec<AnalysisDoc> {
     graph
         .analysis()
         .iter()
-        .map(|(id, a)| analysis_doc(id, a))
+        .map(|(id, a)| analysis_doc(graph, id, a))
         .collect()
 }
 
 /// 분석 기록 하나의 전송 표현 — `analysis_docs`와 진단 보고가 같은 변환을 쓴다.
-fn analysis_doc(id: &VertexId, a: &ObjectAnalysis) -> AnalysisDoc {
+fn analysis_doc(graph: &Graph, id: &VertexId, a: &ObjectAnalysis) -> AnalysisDoc {
     AnalysisDoc {
         body_hash: a.body_hash.clone(),
         diagnostics: a
             .diagnostics
             .iter()
-            .map(|d| DiagnosticDoc {
-                candidates: d
-                    .candidates
-                    .iter()
-                    .map(|id| id.as_str().to_owned())
-                    .collect(),
-                candidates_total: (d.omitted_candidates > 0)
-                    .then(|| d.candidates.len().saturating_add(d.omitted_candidates)),
-                candidates_truncated: d.omitted_candidates > 0,
-                code: d.code.clone(),
-                location: d.location.as_ref().map(Into::into),
-                message: d.message.clone(),
-            })
+            .map(|d| diagnostic_doc(graph, d))
             .collect(),
         id: id.as_str().to_owned(),
         scope: a.scope.clone(),
         source: a.source.clone(),
         state: state_str(a.state).into(),
+    }
+}
+
+/// 진단 하나의 전송 표현이다.
+///
+/// 상한이 생기기 전에 쓴 graph.json은 후보를 모두 싣는다. 읽은 그래프에는 그대로 두어 `dead`가 정확한 후보를 쓰게
+/// 하고, 다시 내보낼 때 상한을 적용한다.
+fn diagnostic_doc(graph: &Graph, d: &Diagnostic) -> DiagnosticDoc {
+    let total = d.candidates.len().saturating_add(d.omitted_candidates);
+    let shown = cap_candidates(d.candidates.clone(), |id| {
+        graph.vertex(id).map(|vertex| vertex.kind.reference_class())
+    });
+    let truncated = shown.len() < total;
+    DiagnosticDoc {
+        candidates: shown.iter().map(|id| id.as_str().to_owned()).collect(),
+        candidates_total: truncated.then_some(total),
+        candidates_truncated: truncated,
+        code: d.code.clone(),
+        location: d.location.as_ref().map(Into::into),
+        message: d.message.clone(),
     }
 }
 
@@ -231,7 +242,7 @@ pub fn report_with_max(graph: &Graph, subject: Option<&VertexId>, max: usize) ->
     let objects: Vec<AnalysisDoc> = records
         .iter()
         .take(max)
-        .map(|(id, a)| analysis_doc(id, a))
+        .map(|(id, a)| analysis_doc(graph, id, a))
         .collect();
     let truncated = objects.len() < records.len();
     let mut value = serde_json::json!({"state":if records.is_empty(){"unavailable"}else{"available"},"summary":{"complete":count(AnalysisState::Complete),"partial":count(AnalysisState::Partial),"unsupported":count(AnalysisState::Unsupported),"total":records.len()},"objects":objects,"limitations":graph.limitations()});
@@ -397,6 +408,67 @@ mod tests {
         let restored = crate::graph_from_doc(&doc);
         let analysis = restored.analysis().values().next().unwrap();
         assert_eq!(analysis.diagnostics[0].omitted_candidates, 1);
+    }
+
+    #[test]
+    fn graphs_written_before_the_cap_are_capped_when_written_again() {
+        // 상한이 없던 버전은 후보를 모두 싣고 전체 수를 적지 않았다. 마지막 후보만 종류가 다르다.
+        let document = |count: usize| {
+            let name = |i: usize| format!("s{i:02}.orders");
+            let vertices: Vec<_> = (0..count)
+                .map(|i| {
+                    let kind = if i + 1 == count { "function" } else { "table" };
+                    serde_json::json!({
+                        "id": name(i), "kind": kind, "level": "object",
+                        "name": "orders", "schema": format!("s{i:02}")
+                    })
+                })
+                .collect();
+            let candidates: Vec<String> = (0..count).map(name).collect();
+            let mut json = serde_json::to_value(crate::graph_to_doc(&Graph::new())).unwrap();
+            json["vertices"] = serde_json::json!(vertices);
+            json["analysis"] = serde_json::json!([{
+                "id": name(0), "state": "partial", "scope": "object-dependencies",
+                "diagnostics": [{"code": "SG", "message": "m", "candidates": candidates}]
+            }]);
+            let doc: crate::GraphDoc = serde_json::from_value(json).unwrap();
+            crate::graph_from_doc(&doc)
+        };
+        let graph = document(65);
+        // 읽은 그래프는 정확한 후보를 지킨다. `dead`가 이것을 쓴다.
+        let restored = &graph.analysis().values().next().unwrap().diagnostics[0];
+        assert_eq!(restored.candidates.len(), 65);
+        assert_eq!(restored.omitted_candidates, 0);
+        let written = serde_json::to_value(crate::graph_to_doc(&graph)).unwrap();
+        let reported = report_with_max(&graph, None, 10);
+        for diagnostic in [
+            &written["analysis"][0]["diagnostics"][0],
+            &reported["objects"][0]["diagnostics"][0],
+        ] {
+            let candidates = diagnostic["candidates"].as_array().unwrap();
+            assert_eq!(candidates.len(), 64);
+            assert_eq!(candidates[63], "s64.orders");
+            assert_eq!(diagnostic["candidatesTotal"], 65);
+            assert_eq!(diagnostic["candidatesTruncated"], true);
+        }
+        let written = serde_json::to_value(crate::graph_to_doc(&document(64))).unwrap();
+        let diagnostic = &written["analysis"][0]["diagnostics"][0];
+        assert_eq!(diagnostic["candidates"].as_array().unwrap().len(), 64);
+        assert!(diagnostic.get("candidatesTotal").is_none());
+        assert!(diagnostic.get("candidatesTruncated").is_none());
+    }
+
+    #[test]
+    fn a_diagnostic_document_can_be_built_from_its_defaults() {
+        let built = DiagnosticDoc {
+            code: "SG".into(),
+            message: "m".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&built).unwrap(),
+            serde_json::json!({"code": "SG", "message": "m"})
+        );
     }
 
     #[test]

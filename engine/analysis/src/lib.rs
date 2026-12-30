@@ -6,7 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use schemagraph_core::{
-    Edge, EdgeKind, Graph, Level, Usage, Vertex, VertexId, VertexKind, DEFAULT_PARTIAL_CODE,
+    merged_sources, split_namespaced_id, Edge, EdgeKind, Graph, Level, ReferenceClass, Usage,
+    Vertex, VertexId, VertexKind, DEFAULT_PARTIAL_CODE,
 };
 
 mod retention;
@@ -319,18 +320,19 @@ struct PossibleCalls<'g> {
     /// 객체가 후보여도 실행되므로 주인의 생존과 상관없이 살아 있다.
     defaults: BTreeSet<&'g VertexId>,
     /// 진단이 후보를 일부만 실은 호출의 이름 묶음(`Diagnostic::omitted_candidates`).
-    overflow: BTreeMap<String, OverflowGroup<'g>>,
+    overflow: BTreeMap<OverflowKey, OverflowGroup<'g>>,
     /// 호출자 → 후보를 일부만 실은 그 호출들의 이름 묶음.
-    overflow_calls: BTreeMap<&'g VertexId, BTreeSet<String>>,
+    overflow_calls: BTreeMap<&'g VertexId, BTreeSet<OverflowKey>>,
+    /// 여러 DB를 합쳐 정점 id마다 source namespace가 붙은 그래프인가.
+    merged: bool,
 }
 
-/// 싣지 못한 후보를 다시 찾는 열쇠다.
+/// 싣지 못한 후보를 다시 찾는 열쇠다 — 합친 그래프의 source, 참조 종류, 소문자로 바꾼 이름.
 ///
-/// 한 진단의 후보는 모두 한 호출의 대상이라 이름이 같다. 스키마와 대소문자 규칙은 진단에 없으므로 둘 다 무시하고
-/// 같은 이름을 모두 후보로 본다 — 쓰이는 routine을 후보로 내는 쪽보다 살리는 쪽이 안전하다.
-fn overflow_key(vertex: &schemagraph_core::Vertex) -> String {
-    vertex.name.to_lowercase()
-}
+/// 한 진단의 후보는 모두 한 참조의 대상이라 이름이 같다. 스키마와 대소문자 규칙은 진단에 없으므로 둘 다 무시하고
+/// 같은 이름을 모두 후보로 본다 — 쓰이는 routine을 후보로 내는 쪽보다 살리는 쪽이 안전하다. 다른 DB의 객체와, 그
+/// 자리에 올 수 없는 종류의 객체(`FROM orders`의 함수 `orders()`)는 후보일 수 없어 가른다.
+type OverflowKey = (String, ReferenceClass, String);
 
 /// 같은 이름의 정점과 그것을 부를 수 있는 호출자들이다. 호출자마다 정점 목록을 복제하지 않는다.
 #[derive(Default)]
@@ -350,6 +352,12 @@ impl<'g> PossibleCalls<'g> {
             defaults: BTreeSet::new(),
             overflow: BTreeMap::new(),
             overflow_calls: BTreeMap::new(),
+            merged: graph
+                .analysis()
+                .values()
+                .flat_map(|analysis| &analysis.diagnostics)
+                .any(|diagnostic| diagnostic.omitted_candidates > 0)
+                && merged_sources(graph).is_some(),
         };
         for (owner, analysis) in graph.analysis() {
             let candidates = analysis
@@ -380,6 +388,20 @@ impl<'g> PossibleCalls<'g> {
         possible
     }
 
+    /// 정점이 드는 이름 묶음의 열쇠.
+    fn overflow_key(&self, vertex: &schemagraph_core::Vertex) -> OverflowKey {
+        let source = self
+            .merged
+            .then(|| split_namespaced_id(&vertex.id))
+            .flatten()
+            .map_or_else(String::new, |(source, _)| source.to_owned());
+        (
+            source,
+            vertex.kind.reference_class(),
+            vertex.name.to_lowercase(),
+        )
+    }
+
     /// 후보를 일부만 실은 진단이면 그 이름 묶음에 호출자를 더한다.
     fn note_overflow(
         &mut self,
@@ -395,7 +417,7 @@ impl<'g> PossibleCalls<'g> {
             .iter()
             .filter_map(|id| graph.vertex(id))
         {
-            let key = overflow_key(vertex);
+            let key = self.overflow_key(vertex);
             let group = self.overflow.entry(key.clone()).or_default();
             group.callers.insert(owner);
             group.default |= diagnostic.code == DEFAULT_PARTIAL_CODE;
@@ -409,7 +431,8 @@ impl<'g> PossibleCalls<'g> {
             return;
         }
         for vertex in graph.vertices() {
-            if let Some(group) = self.overflow.get_mut(&overflow_key(vertex)) {
+            let key = self.overflow_key(vertex);
+            if let Some(group) = self.overflow.get_mut(&key) {
                 group.members.push(&vertex.id);
             }
         }
@@ -421,7 +444,7 @@ impl<'g> PossibleCalls<'g> {
             || !self.overflow.is_empty()
                 && graph
                     .vertex(id)
-                    .and_then(|vertex| self.overflow.get(&overflow_key(vertex)))
+                    .and_then(|vertex| self.overflow.get(&self.overflow_key(vertex)))
                     .is_some_and(|group| group.callers.iter().any(|caller| *caller != id))
     }
 
@@ -442,7 +465,7 @@ impl<'g> PossibleCalls<'g> {
             }
         }
         // 묶음은 한 번만 되살린다. 호출자마다 다시 훑으면 호출자 수 × 오버로드 수가 된다.
-        let mut revived: BTreeSet<&String> = BTreeSet::new();
+        let mut revived: BTreeSet<&OverflowKey> = BTreeSet::new();
         for (key, group) in self.overflow.iter().filter(|(_, group)| group.default) {
             revived.insert(key);
             for target in &group.members {
