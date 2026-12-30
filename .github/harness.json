@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "repo": "schemagraph",
+  "conformanceRepo": null,
+  "tiers": {
+    "0": [
+      "**/*.md",
+      "docs/**",
+      "LICENSE"
+    ],
+    "2": [
+      ".github/harness.json",
+      ".github/workflows/graph-harness.yml"
+    ]
+  }
+}
