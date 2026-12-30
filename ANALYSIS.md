@@ -146,12 +146,15 @@ costs 64 comparisons for each column it copies. The object is `partial` with one
 recorded; columns are not, and a later `*` is not expanded. A chain of about
 10,000 joins reaches the limit.
 
-When a routine or trigger body has diagnostics that no other limitation states,
-the graph gets one limitation for that body with the count of each code, for
+When a routine or trigger body has diagnostics that mean a dependency may be
+missing and no other limitation states them, the graph gets one limitation for
+that body with the count of each code, for
 example `routine app.load: body analysis is partial and dependencies may be
 missing (SG_DML_TARGET_SHAPE: 1); see its analysis diagnostics`. `query` and
 `impact` therefore show it in `limitations`. Their `complete` still describes
-the traversal only.
+the traversal only. `SG_TEMPORAL_SELF_LINEAGE`, `SG_DML_CONTROL_FLOW` and
+`SG_DML_COPY` make a body partial without a missing dependency, so they do not
+add one.
 
 Commands with `--level` (for example `graph --level`) work on a projected graph,
 and candidates are projected like edge ends: each moves to the vertex that

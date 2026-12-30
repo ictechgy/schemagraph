@@ -4941,12 +4941,17 @@ fn missing_body_dependencies_are_graph_limitations() {
         .graph();
     assert!(codes(&graph, "s.p").contains(&"SG_CROSS_DATABASE".to_owned()));
     assert_eq!(graph.limitations().len(), 1, "{:?}", graph.limitations());
-    // 다 읽은 몸체와, 자기 이전 값을 읽을 뿐 빠진 의존이 없는 몸체에는 적지 않는다.
-    for body in [
-        "BEGIN DELETE FROM t1; END",
-        "BEGIN UPDATE t1 SET a = a + 1; END",
+    // 다 읽은 몸체와, 부분 분석이어도 빠진 의존이 없는 몸체에는 적지 않는다.
+    for (body, wanted) in [
+        ("BEGIN DELETE FROM t1; END", AnalysisState::Complete),
+        ("BEGIN UPDATE t1 SET a = a + 1; END", AnalysisState::Partial),
+        (
+            "BEGIN IF 1 = 1 THEN UPDATE t1 SET a = 1; END IF; END",
+            AnalysisState::Partial,
+        ),
     ] {
         let graph = routine_graph("oracle", "plsql", body);
+        assert_eq!(state(&graph, "s.P"), wanted, "{body}");
         assert_eq!(limitation(&graph), Vec::<String>::new(), "{body}");
     }
 }

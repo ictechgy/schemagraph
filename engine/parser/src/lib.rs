@@ -672,7 +672,15 @@ impl NameRules {
 /// `diagnostic_limitation`이 만든 줄의 공통 문구다.
 const BODY_DIAGNOSTICS_NOTE: &str = "body analysis is partial";
 
-/// note로 알리지 않은 구조화 진단을 코드별 건수로 묶은 limitation 한 줄이다. 그런 진단이 없으면 `None`이다.
+/// 부분 분석이지만 빠진 의존은 없다고 밝히는 진단 코드다. 자기 자신으로 가는 간선만 뺐거나, 흐름을 보수적으로
+/// 읽었거나, 값이 데이터베이스 밖에서 온다. 실제로 빠뜨린 것이 있으면 다른 코드가 함께 남는다.
+const NOTHING_MISSING_CODES: [&str; 3] = [
+    "SG_TEMPORAL_SELF_LINEAGE",
+    "SG_DML_CONTROL_FLOW",
+    "SG_DML_COPY",
+];
+
+/// note로 알리지 않은, 의존이 빠졌을 수 있다는 구조화 진단을 코드별 건수로 묶은 limitation 한 줄이다. 그런 진단이 없으면 `None`이다.
 ///
 /// 진단은 객체의 분석에만 실려, 이 줄이 없으면 `query`·`impact`만 읽은 소비자는 빠진 간선을 부재로 읽는다. 몸체
 /// 하나에 진단이 많을 수 있어 뷰처럼 하나씩 늘어놓지 않는다.
@@ -692,8 +700,7 @@ fn diagnostic_limitation(
         .collect();
     let unique: BTreeSet<&schemagraph_core::Diagnostic> = diagnostics
         .iter()
-        // 자기 이전 값을 읽는다는 진단은 자기 자신으로 가는 간선만 뺀 것이라 빠진 의존이 아니다.
-        .filter(|diagnostic| diagnostic.code != "SG_TEMPORAL_SELF_LINEAGE")
+        .filter(|diagnostic| !NOTHING_MISSING_CODES.contains(&diagnostic.code.as_str()))
         .filter(|diagnostic| !noted.contains(diagnostic.message.as_str()))
         .collect();
     let mut codes: BTreeMap<&str, usize> = BTreeMap::new();
@@ -9997,7 +10004,7 @@ mod tests {
             "",
         );
         let (g, notes) = build(&doc);
-        assert!(object_notes(&notes).is_empty(), "notes: {notes:?}");
+        assert!(notes.is_empty(), "notes: {notes:?}");
         let has = |kind: EdgeKind, from: &str, to: &str| {
             g.edges()
                 .iter()
