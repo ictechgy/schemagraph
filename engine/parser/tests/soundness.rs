@@ -4407,3 +4407,670 @@ fn ambiguous_overload_candidates_are_capped_and_counted() {
         }
     }
 }
+
+/// 테이블 `s.t1(id, a)`·`s.t2(id, a, b)`와 함수 `f`·`g`·`n`, 프로시저 `p`를 둔 문서를 분석한다. 이름은 방언의 저장
+/// 철자를 따른다.
+fn routine_graph(dialect: &str, language: &str, body: &str) -> Graph {
+    let stored = |name: &str| {
+        if matches!(dialect, "db2" | "oracle") {
+            name.to_uppercase()
+        } else {
+            name.to_owned()
+        }
+    };
+    let relation = |name: &str, columns: &[&str]| {
+        let columns: Vec<String> = columns.iter().map(|column| stored(column)).collect();
+        let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+        object(&stored(name), "table", &columns)
+    };
+    Fixture::new(dialect)
+        .schema(
+            "s",
+            vec![
+                relation("t1", &["id", "a"]),
+                relation("t2", &["id", "a", "b"]),
+            ],
+            vec![
+                function(&stored("f"), "SELECT 1"),
+                function(&stored("g"), "SELECT 1"),
+                procedure(&stored("p"), language, body),
+            ],
+        )
+        .graph()
+}
+
+/// `routine_graph`에서 `p`가 남긴 테이블·루틴 간선과 상태. 간선은 소문자로 적는다.
+fn routine_edges(dialect: &str, language: &str, body: &str) -> (Vec<String>, AnalysisState) {
+    let graph = routine_graph(dialect, language, body);
+    let owner = if matches!(dialect, "db2" | "oracle") {
+        "s.P"
+    } else {
+        "s.p"
+    };
+    let found = edges(&graph, owner);
+    (
+        found.iter().map(|edge| edge.to_lowercase()).collect(),
+        state(&graph, owner),
+    )
+}
+
+/// `from`에서 나가는 `kind` 간선 가운데 컬럼을 가리키는 것.
+fn column_edges(graph: &Graph, from: &str, kind: EdgeKind) -> Vec<String> {
+    let mut found: Vec<String> = graph
+        .outgoing(&VertexId::from_raw(from))
+        .iter()
+        .filter(|edge| edge.kind == kind)
+        .filter(|edge| {
+            graph
+                .vertex(&edge.to)
+                .is_some_and(|vertex| vertex.kind == schemagraph_core::VertexKind::Column)
+        })
+        .map(|edge| edge.to.to_string())
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn codes(graph: &Graph, owner: &str) -> Vec<String> {
+    let mut found: Vec<String> = graph.analysis()[&VertexId::from_raw(owner)]
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.code.clone())
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn informix_let_assignments_keep_their_dependencies() {
+    let (calls_f, calls_g) = ("calls s.f", "calls s.g");
+    let (reads_t1, writes_t2) = ("reads s.t1", "writes s.t2");
+    for (statements, expected, wanted) in [
+        (
+            "DEFINE x INT; LET x = f(1); INSERT INTO t2(id) VALUES (x);",
+            vec![calls_f, writes_t2],
+            AnalysisState::Complete,
+        ),
+        (
+            "DEFINE x INT; LET x = (SELECT max(id) FROM t1); DELETE FROM t2;",
+            vec![reads_t1, writes_t2],
+            AnalysisState::Complete,
+        ),
+        (
+            "DEFINE x INT; LET x = 1; DELETE FROM t2;",
+            vec![writes_t2],
+            AnalysisState::Complete,
+        ),
+        (
+            "DEFINE a, b INT; LET a, b = f(1), g(2); DELETE FROM t2;",
+            vec![calls_f, calls_g, writes_t2],
+            AnalysisState::Complete,
+        ),
+        (
+            "DEFINE a, b INT; LET a, b = (SELECT id, a FROM t1); DELETE FROM t2;",
+            vec![reads_t1, writes_t2],
+            AnalysisState::Complete,
+        ),
+        // 문자열 안의 이름은 호출이 아니다.
+        (
+            "DEFINE x VARCHAR(9); LET x = 'f(1)'; DELETE FROM t2;",
+            vec![writes_t2],
+            AnalysisState::Complete,
+        ),
+        // 대입 모양이 아니면 읽었다고 하지 않는다.
+        (
+            "DEFINE x INT; LET x; DELETE FROM t2;",
+            vec![writes_t2],
+            AnalysisState::Partial,
+        ),
+        (
+            "DEFINE x INT; LET x = ; DELETE FROM t2;",
+            vec![writes_t2],
+            AnalysisState::Partial,
+        ),
+    ] {
+        let body = format!("CREATE PROCEDURE p() {statements} END PROCEDURE");
+        let (found, state) = routine_edges("informix", "sql", &body);
+        assert_eq!(found, expected, "{statements}");
+        assert_eq!(state, wanted, "{statements}");
+    }
+}
+
+#[test]
+fn db2_signal_expressions_are_dependencies() {
+    let (calls_f, writes_t2) = ("calls s.f", "writes s.t2");
+    for (statements, expected) in [
+        (
+            "DECLARE EXIT HANDLER FOR SQLEXCEPTION SIGNAL SQLSTATE '75000' SET MESSAGE_TEXT = F(1); DELETE FROM T2;",
+            vec![calls_f, writes_t2],
+        ),
+        (
+            "DECLARE EXIT HANDLER FOR SQLEXCEPTION RESIGNAL SQLSTATE '75000' SET MESSAGE_TEXT = F(1); DELETE FROM T2;",
+            vec![calls_f, writes_t2],
+        ),
+        (
+            "DELETE FROM T2; SIGNAL SQLSTATE '75000' SET MESSAGE_TEXT = 'x' || F(1);",
+            vec![calls_f, writes_t2],
+        ),
+        (
+            "DELETE FROM T2; SIGNAL SQLSTATE '75000' (F(1));",
+            vec![calls_f, writes_t2],
+        ),
+        (
+            "DELETE FROM T2; SIGNAL SQLSTATE '75000' SET MESSAGE_TEXT = 'SET x = F(1)';",
+            vec![writes_t2],
+        ),
+        ("DELETE FROM T2; SIGNAL SQLSTATE '75000';", vec![writes_t2]),
+        (
+            "DECLARE EXIT HANDLER FOR SQLEXCEPTION RESIGNAL; DELETE FROM T2;",
+            vec![writes_t2],
+        ),
+    ] {
+        let body = format!("CREATE PROCEDURE P() LANGUAGE SQL BEGIN {statements} END");
+        let (found, state) = routine_edges("db2", "sql", &body);
+        assert_eq!(found, expected, "{statements}");
+        assert_eq!(state, AnalysisState::Complete, "{statements}");
+    }
+    // MySQL은 항목마다 값 하나를 받는다.
+    let (found, state) = routine_edges(
+        "mysql",
+        "sql",
+        "BEGIN DECLARE msg TEXT; DELETE FROM t2; SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = msg, MYSQL_ERRNO = 1001; END",
+    );
+    assert_eq!(found, [writes_t2]);
+    assert_eq!(state, AnalysisState::Complete);
+}
+
+#[test]
+fn repeat_loops_do_not_settle_temporary_table_lineage() {
+    let body = |open: &str, close: &str| {
+        format!(
+            "BEGIN DECLARE x INT DEFAULT 0; CREATE TEMPORARY TABLE tmp AS SELECT id FROM t1; {open} INSERT INTO t2(id) SELECT id FROM tmp; INSERT INTO tmp(id) SELECT a FROM t1; SET x = x + 1; {close} END"
+        )
+    };
+    for dialect in ["mysql", "mariadb"] {
+        for (open, close) in [
+            ("lp: REPEAT", "UNTIL x > 1 END REPEAT lp;"),
+            ("REPEAT", "UNTIL x > 1 END REPEAT;"),
+            ("WHILE x < 2 DO", "END WHILE;"),
+        ] {
+            let sql = body(open, close);
+            let graph = routine_graph(dialect, "sql", &sql);
+            assert_eq!(state(&graph, "s.p"), AnalysisState::Partial, "{sql}");
+        }
+        // 반복이 없으면 순서대로 읽은 계보가 확정이다. `REPEAT(…)`은 문자열 함수다.
+        for (open, close) in [("", ""), ("", "SELECT REPEAT('a', 3);")] {
+            let sql = body(open, close);
+            let graph = routine_graph(dialect, "sql", &sql);
+            assert_eq!(state(&graph, "s.p"), AnalysisState::Complete, "{sql}");
+            assert_eq!(
+                column_edges(&graph, "s.t2.id", EdgeKind::DerivesFrom),
+                ["s.t1.id"],
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[test]
+fn repeated_statements_see_the_temporary_table_as_it_is_then() {
+    let copy = "INSERT INTO t2(id) SELECT id FROM tmp;";
+    let fill = "INSERT INTO tmp(id) SELECT a FROM t1;";
+    let create = "CREATE TEMPORARY TABLE tmp AS SELECT id FROM t1;";
+    for (dialect, language) in [("postgres", "sql"), ("sqlite", "sql"), ("mysql", "sql")] {
+        for (statements, expected) in [
+            (
+                format!("{create} {copy} {fill} {copy}"),
+                vec!["s.t1.a", "s.t1.id"],
+            ),
+            // 채우기 전에만 읽으면 뒤에 넣은 값은 보이지 않는다.
+            (format!("{create} {copy} {copy} {fill}"), vec!["s.t1.id"]),
+        ] {
+            let sql = if dialect == "mysql" {
+                format!("BEGIN {statements} END")
+            } else {
+                statements
+            };
+            let graph = routine_graph(dialect, language, &sql);
+            assert_eq!(
+                column_edges(&graph, "s.t2.id", EdgeKind::DerivesFrom),
+                expected,
+                "{dialect}: {sql}"
+            );
+            assert_eq!(state(&graph, "s.p"), AnalysisState::Complete, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn upsert_updates_are_column_effects() {
+    let effects = |dialect: &str, body: &str| {
+        let graph = routine_graph(dialect, "sql", body);
+        (
+            column_edges(&graph, "s.p", EdgeKind::Writes),
+            column_edges(&graph, "s.p", EdgeKind::Reads),
+            column_edges(&graph, "s.t1.a", EdgeKind::DerivesFrom),
+            state(&graph, "s.p"),
+            graph.limitations().to_vec(),
+        )
+    };
+    let both = ["s.t1.a", "s.t1.id"].as_slice();
+    let id = ["s.t1.id"].as_slice();
+    for (dialect, sql, writes, reads, derives) in [
+        (
+            "postgres",
+            "INSERT INTO s.t1(id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = (SELECT max(b) FROM s.t2)",
+            both,
+            ["s.t2.b"].as_slice(),
+            ["s.t2.b"].as_slice(),
+        ),
+        (
+            "sqlite",
+            "INSERT INTO t1(id) SELECT id FROM t2 WHERE true ON CONFLICT(id) DO UPDATE SET a = (SELECT max(b) FROM t2)",
+            both,
+            &["s.t2.b", "s.t2.id"],
+            &["s.t2.b"],
+        ),
+        // EXCLUDED는 넣으려던 행이다. 목록에 없는 컬럼은 기본값이라 출처가 없다.
+        (
+            "postgres",
+            "INSERT INTO s.t1(id, a) SELECT id, b FROM s.t2 ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a",
+            both,
+            &["s.t2.b", "s.t2.id"],
+            &["s.t2.b"],
+        ),
+        (
+            "postgres",
+            "INSERT INTO s.t1(id) SELECT id FROM s.t2 ON CONFLICT (id) DO UPDATE SET a = excluded.id",
+            both,
+            &["s.t2.id"],
+            &["s.t2.id"],
+        ),
+        (
+            "postgres",
+            "INSERT INTO s.t1(id) SELECT id FROM s.t2 ON CONFLICT (id) DO UPDATE SET a = excluded.a",
+            both,
+            &["s.t2.id"],
+            &[],
+        ),
+        (
+            "postgres",
+            "INSERT INTO s.t1 AS x (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1 WHERE x.a > EXCLUDED.id",
+            both,
+            &["s.t1.a"],
+            &[],
+        ),
+        (
+            "postgres",
+            "INSERT INTO s.t1(id) SELECT id FROM s.t2 ON CONFLICT (id) DO UPDATE SET (a, id) = (SELECT b, a FROM s.t2)",
+            both,
+            &["s.t2.a", "s.t2.b", "s.t2.id"],
+            &["s.t2.b"],
+        ),
+        // 갱신이 없으면 넣은 컬럼에만 쓴다.
+        (
+            "postgres",
+            "INSERT INTO s.t1(id) SELECT id FROM s.t2 ON CONFLICT (id) DO NOTHING",
+            id,
+            &["s.t2.id"],
+            &[],
+        ),
+        (
+            "mysql",
+            "INSERT INTO t1(id) VALUES (1) ON DUPLICATE KEY UPDATE a = (SELECT max(b) FROM t2)",
+            both,
+            &["s.t2.b"],
+            &["s.t2.b"],
+        ),
+        (
+            "mysql",
+            "INSERT INTO t1(id) SELECT id FROM t2 ON DUPLICATE KEY UPDATE a = VALUES(id) + 1",
+            both,
+            &["s.t2.id"],
+            &["s.t2.id"],
+        ),
+        (
+            "mariadb",
+            "INSERT INTO t1(id) SELECT id FROM t2 ON DUPLICATE KEY UPDATE a = VALUE(id)",
+            both,
+            &["s.t2.id"],
+            &["s.t2.id"],
+        ),
+        (
+            "mysql",
+            "INSERT INTO t1(id) VALUES ((SELECT max(b) FROM t2)) AS n ON DUPLICATE KEY UPDATE a = n.id",
+            both,
+            &["s.t2.b"],
+            &["s.t2.b"],
+        ),
+        (
+            "mysql",
+            "INSERT INTO t1(id) VALUES ((SELECT max(b) FROM t2)) AS n(x) ON DUPLICATE KEY UPDATE a = x + n.x",
+            both,
+            &["s.t2.b"],
+            &["s.t2.b"],
+        ),
+        (
+            "mysql",
+            "INSERT INTO t1 SET id = (SELECT max(b) FROM t2) ON DUPLICATE KEY UPDATE a = VALUES(id)",
+            both,
+            &["s.t2.b"],
+            &["s.t2.b"],
+        ),
+        // MySQL은 원천 SELECT의 다른 컬럼도 갱신에서 읽는다.
+        (
+            "mysql",
+            "INSERT INTO t1(id) SELECT q.id FROM t2 q ON DUPLICATE KEY UPDATE a = q.b",
+            both,
+            &["s.t2.b", "s.t2.id"],
+            &["s.t2.b"],
+        ),
+    ] {
+        let (found_writes, found_reads, found_derives, state, notes) = effects(dialect, sql);
+        assert_eq!(found_writes, writes, "{sql}");
+        assert_eq!(found_reads, reads, "{sql}");
+        assert_eq!(found_derives, derives, "{sql}");
+        assert_eq!(state, AnalysisState::Complete, "{sql}: {notes:?}");
+    }
+    // 함수는 객체 간선으로 남고 `VALUES(…)`는 호출이 아니다.
+    let graph = routine_graph(
+        "mysql",
+        "sql",
+        "INSERT INTO t1(id) VALUES (1) ON DUPLICATE KEY UPDATE a = f(VALUES(id))",
+    );
+    assert_eq!(edges(&graph, "s.p"), ["Calls s.f", "Writes s.t1"]);
+    assert_eq!(state(&graph, "s.p"), AnalysisState::Complete);
+    // 넣은 값이나 대상 컬럼을 모르면 확정하지 않는다.
+    for (dialect, sql) in [
+        ("postgres", "INSERT INTO s.t1 SELECT id, b FROM s.t2 ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.id"),
+        ("postgres", "INSERT INTO s.t1(id) SELECT * FROM s.missing ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.id"),
+        ("postgres", "INSERT INTO s.t1(id) VALUES (1) ON CONFLICT (id) DO UPDATE SET missing = 1"),
+        ("postgres", "INSERT INTO s.t1(id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.missing"),
+        ("mysql", "INSERT INTO t1(id) SELECT id FROM t2 UNION SELECT a FROM t2 ON DUPLICATE KEY UPDATE a = b"),
+    ] {
+        assert_eq!(effects(dialect, sql).3, AnalysisState::Partial, "{sql}");
+    }
+}
+
+#[test]
+fn sqlite_trigger_upserts_write_the_updated_column() {
+    let mut owner = object("inp", "table", &["id", "a"]);
+    owner["triggers"] = json!([{
+        "name": "keep", "timing": "AFTER", "events": ["INSERT"], "enabled": true,
+        "body": "CREATE TRIGGER keep AFTER INSERT ON inp BEGIN INSERT INTO log(id) VALUES(NEW.id) ON CONFLICT(id) DO UPDATE SET a = NEW.a; END"
+    }]);
+    let graph = Fixture::new("sqlite")
+        .schema(
+            "main",
+            vec![owner, object("log", "table", &["id", "a"])],
+            vec![],
+        )
+        .graph();
+    assert_eq!(
+        column_edges(&graph, "main.inp.keep", EdgeKind::Writes),
+        ["main.log.a", "main.log.id"]
+    );
+    assert_eq!(
+        column_edges(&graph, "main.log.a", EdgeKind::DerivesFrom),
+        ["main.inp.a"]
+    );
+    assert_eq!(state(&graph, "main.inp.keep"), AnalysisState::Complete);
+}
+
+#[test]
+fn calls_into_another_database_do_not_link_local_routines() {
+    let run = |context: Option<&str>, statement: &str| {
+        let mut fixture = Fixture::new("sqlserver");
+        if let Some(database) = context {
+            fixture = fixture.context(
+                json!({"source_id": "app", "database": database, "catalog_complete": true}),
+            );
+        }
+        fixture
+            .schema(
+                "s",
+                vec![table("t1")],
+                vec![
+                    function("fn", "SELECT 1"),
+                    procedure("q", "sql", "SELECT 1"),
+                    procedure(
+                        "p",
+                        "sql",
+                        &format!("CREATE PROCEDURE s.p AS {statement} DELETE FROM s.t1;"),
+                    ),
+                ],
+            )
+            .graph()
+    };
+    for (statement, target) in [
+        ("PRINT {db}.s.fn(1);", "Calls s.fn"),
+        ("PRINT [{db}].[s].[fn](1);", "Calls s.fn"),
+        ("DECLARE @x int = {db}.s.fn(1);", "Calls s.fn"),
+        ("EXEC {db}.s.q;", "Calls s.q"),
+    ] {
+        let local = run(Some("app"), &statement.replace("{db}", "app"));
+        assert_eq!(edges(&local, "s.p"), [target, "Writes s.t1"], "{statement}");
+        assert_eq!(
+            state(&local, "s.p"),
+            AnalysisState::Complete,
+            "{statement}: {:?}",
+            codes(&local, "s.p")
+        );
+        // 다른 데이터베이스거나 수집한 데이터베이스를 모르면 잇지 않는다.
+        for (context, database) in [(Some("app"), "otherdb"), (None, "app")] {
+            let graph = run(context, &statement.replace("{db}", database));
+            assert_eq!(edges(&graph, "s.p"), ["Writes s.t1"], "{statement}");
+            assert_eq!(state(&graph, "s.p"), AnalysisState::Partial, "{statement}");
+            assert!(
+                codes(&graph, "s.p").contains(&"SG_CROSS_DATABASE".to_owned()),
+                "{statement}: {:?}",
+                codes(&graph, "s.p")
+            );
+        }
+    }
+    let graph = run(Some("app"), "PRINT s.fn(1);");
+    assert_eq!(edges(&graph, "s.p"), ["Calls s.fn", "Writes s.t1"]);
+    assert_eq!(state(&graph, "s.p"), AnalysisState::Complete);
+}
+
+#[test]
+fn inline_view_targets_with_a_database_name_are_read_and_written() {
+    let run = |statement: &str| {
+        Fixture::new("external")
+            .context(json!({"source_id": "app", "database": "app", "catalog_complete": true}))
+            .schema(
+                "s",
+                vec![table("t1"), table("t2")],
+                vec![procedure("p", "sql", statement)],
+            )
+            .graph()
+    };
+    for (statement, expected) in [
+        (
+            "DELETE FROM (SELECT id FROM app.s.t1 WHERE name = 0);",
+            ["Reads s.t1", "Writes s.t1"].as_slice(),
+        ),
+        (
+            "DELETE FROM (SELECT id FROM s.t1 WHERE name = 0);",
+            &["Reads s.t1", "Writes s.t1"],
+        ),
+        ("DELETE FROM app.s.t1;", &["Writes s.t1"]),
+        (
+            "INSERT INTO app.s.t2(id) SELECT id FROM app.s.t1;",
+            &["Reads s.t1", "Writes s.t2"],
+        ),
+    ] {
+        assert_eq!(edges(&run(statement), "s.p"), expected, "{statement}");
+    }
+}
+
+#[test]
+fn missing_body_dependencies_are_graph_limitations() {
+    let limitation = |graph: &Graph| -> Vec<String> {
+        graph
+            .limitations()
+            .iter()
+            .filter(|note| note.contains("body analysis is partial"))
+            .cloned()
+            .collect()
+    };
+    let graph = routine_graph(
+        "oracle",
+        "plsql",
+        "BEGIN DELETE FROM (SELECT x.a, y.id AS b FROM t1 x JOIN t2 y ON x.id = y.id); END",
+    );
+    assert_eq!(state(&graph, "s.P"), AnalysisState::Partial);
+    assert_eq!(
+        limitation(&graph),
+        ["routine s.P: body analysis is partial and dependencies may be missing (SG_DML_TARGET_SHAPE: 1); see its analysis diagnostics"]
+    );
+    // 이미 note로 알린 진단은 다시 적지 않는다.
+    let graph = Fixture::new("sqlserver")
+        .context(json!({"source_id": "app", "database": "app", "catalog_complete": true}))
+        .schema(
+            "s",
+            vec![table("t1")],
+            vec![procedure(
+                "p",
+                "sql",
+                "CREATE PROCEDURE s.p AS BEGIN DELETE FROM other.s.t1; END",
+            )],
+        )
+        .graph();
+    assert!(codes(&graph, "s.p").contains(&"SG_CROSS_DATABASE".to_owned()));
+    assert_eq!(graph.limitations().len(), 1, "{:?}", graph.limitations());
+    // 다 읽은 몸체와, 자기 이전 값을 읽을 뿐 빠진 의존이 없는 몸체에는 적지 않는다.
+    for body in [
+        "BEGIN DELETE FROM t1; END",
+        "BEGIN UPDATE t1 SET a = a + 1; END",
+    ] {
+        let graph = routine_graph("oracle", "plsql", body);
+        assert_eq!(limitation(&graph), Vec::<String>::new(), "{body}");
+    }
+}
+
+#[test]
+fn capped_candidates_keep_each_kind_that_a_name_may_mean() {
+    // 시퀀스와 함수가 섞인 후보에서 한 종류만 남기면 `dead`가 다른 종류의 빠진 후보를 잃는다.
+    let class = |id: &VertexId| id.as_str().starts_with("z.");
+    let all: Vec<VertexId> = (0..70)
+        .map(|i| VertexId::object(&format!("a{i:03}"), "orders"))
+        .chain([VertexId::object("z", "orders")])
+        .collect();
+    let diagnostic = schemagraph_core::Diagnostic::new("SG", "m", None)
+        .with_candidates_by(all.iter().cloned(), class);
+    assert_eq!(diagnostic.candidates.len(), 64);
+    assert_eq!(diagnostic.omitted_candidates, 7);
+    assert_eq!(diagnostic.candidates.last(), all.last());
+    assert_eq!(diagnostic.candidates[..63], all[..63]);
+    // 상한 안에서는 그대로 싣는다.
+    let few = schemagraph_core::Diagnostic::new("SG", "m", None)
+        .with_candidates_by(all[..64].iter().cloned(), class);
+    assert_eq!(few.candidates, all[..64]);
+    assert_eq!(few.omitted_candidates, 0);
+    // 필드가 늘어도 밖에서 만든 진단은 그대로 컴파일된다.
+    let built = schemagraph_core::Diagnostic {
+        code: "SG".into(),
+        message: "m".into(),
+        ..Default::default()
+    };
+    assert_eq!(built, schemagraph_core::Diagnostic::new("SG", "m", None));
+}
+
+/// 뷰 `s.v`가 읽는 컬럼과 상태, `SG_SCOPE_LIMIT` 진단 수.
+fn view_analysis(objects: Vec<Value>, sql: &str) -> (Graph, AnalysisState, usize) {
+    let objects = objects.into_iter().chain([view("v", sql)]).collect();
+    let graph = Fixture::new("postgres")
+        .schema("s", objects, vec![])
+        .graph();
+    let state = state(&graph, "s.v");
+    let limits = graph.analysis()[&VertexId::from_raw("s.v")]
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "SG_SCOPE_LIMIT")
+        .count();
+    (graph, state, limits)
+}
+
+#[test]
+fn qualified_names_are_charged_for_the_columns_they_search() {
+    let columns: Vec<String> = (0..1000).map(|i| format!("c{i}")).collect();
+    let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+    let run = |ctes: usize, qualifier: &str| {
+        let list: Vec<String> = columns
+            .iter()
+            .map(|column| format!("{qualifier}{column}"))
+            .collect();
+        let ctes: Vec<String> = (0..ctes)
+            .map(|i| format!("x{i} AS (SELECT {} FROM s.wide w)", list.join(", ")))
+            .collect();
+        view_analysis(
+            vec![object("wide", "table", &columns)],
+            &format!("WITH {} SELECT c0 AS id FROM x0", ctes.join(", ")),
+        )
+    };
+    // 한정하든 하지 않든 같은 질의는 같은 상한에 닿는다.
+    for qualifier in ["w.", ""] {
+        let (graph, state, limits) = run(101, qualifier);
+        assert_eq!(state, AnalysisState::Partial, "{qualifier:?}");
+        assert_eq!(limits, 1, "{qualifier:?}");
+        assert!(edges(&graph, "s.v").contains(&"Reads s.wide".to_owned()));
+    }
+    let (_, state, limits) = run(3, "w.");
+    assert_eq!((state, limits), (AnalysisState::Complete, 0));
+}
+
+#[test]
+fn wildcards_after_the_work_limit_claim_no_columns() {
+    let run = |joins: usize, projection: &str| {
+        let chain: String = (1..joins)
+            .map(|i| format!(" JOIN s.t1 o{i} ON o{i}.id = o{}.name", i - 1))
+            .collect();
+        view_analysis(
+            vec![table("t1"), object("t2", "table", &["id"])],
+            &format!("SELECT {projection} FROM s.t1 o0{chain} JOIN s.t2 z ON z.id = o0.id"),
+        )
+    };
+    for projection in ["z.id", "z.*"] {
+        let (graph, state, limits) = run(12_000, projection);
+        assert_eq!(state, AnalysisState::Partial, "{projection}");
+        assert_eq!(limits, 1, "{projection}");
+        // 상한 뒤에도 관계는 남고 컬럼은 확정하지 않는다.
+        assert!(edges(&graph, "s.v").contains(&"Reads s.t2".to_owned()));
+        assert!(!column_reads(&graph, "s.v").contains(&"s.t2.id".to_owned()));
+        let derived = column_edges(&graph, "s.v.id", EdgeKind::DerivesFrom);
+        assert_eq!(derived, Vec::<String>::new(), "{projection}");
+        let (graph, state, limits) = run(3, projection);
+        assert_eq!((state, limits), (AnalysisState::Complete, 0));
+        assert_eq!(
+            column_edges(&graph, "s.v.id", EdgeKind::DerivesFrom),
+            ["s.t2.id"],
+            "{projection}"
+        );
+    }
+}
+
+#[test]
+fn nested_double_wildcards_stop_at_the_work_limit() {
+    // CLI처럼 넉넉한 스택에서 돌린다. 테스트 스레드의 2MB는 debug 빌드의 깊은 재귀에 모자란다.
+    let nested = |depth: usize| {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let from = (0..depth).fold("s.t1".to_owned(), |from, i| {
+                    format!("(SELECT *, * FROM {from}) x{i}")
+                });
+                view_analysis(vec![table("t1")], &format!("SELECT 1 AS id FROM {from}"))
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let (graph, state, limits) = nested(20);
+    assert_eq!((state, limits), (AnalysisState::Partial, 1));
+    assert!(edges(&graph, "s.v").contains(&"Reads s.t1".to_owned()));
+    let (_, state, limits) = nested(3);
+    assert_eq!((state, limits), (AnalysisState::Complete, 0));
+}

@@ -12,11 +12,12 @@ use schemagraph_core::{
 use schemagraph_source::document::{CatalogDocument, ObjectDoc, RoutineDoc};
 use sha2::{Digest, Sha256};
 use sqlparser::ast::{
-    visit_relations, AccessExpr, AssignmentTarget, CopySource, Expr, GroupByExpr, Ident,
-    JoinConstraint, JoinOperator, MergeAction, MergeInsertKind, NamedWindowExpr, ObjectName,
-    ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Spanned,
-    Statement, TableAlias, TableFactor, TableObject, TableWithJoins, UpdateTableFromKind, Value,
-    Visit, Visitor, WildcardAdditionalOptions, WindowType,
+    visit_expressions_mut, visit_relations, AccessExpr, Assignment, AssignmentTarget, CopySource,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, JoinConstraint,
+    JoinOperator, MergeAction, MergeInsertKind, NamedWindowExpr, ObjectName, ObjectNamePart,
+    OnConflictAction, OnInsert, Query, Select, SelectItem, SelectItemQualifiedWildcardKind,
+    SetExpr, Spanned, Statement, TableAlias, TableFactor, TableObject, TableWithJoins,
+    UpdateTableFromKind, Value, Visit, Visitor, WildcardAdditionalOptions, WindowType,
 };
 use sqlparser::dialect::Dialect;
 
@@ -1605,6 +1606,7 @@ impl Binder<'_, '_> {
         let scope = Rc::new(scope);
         self.analyze_named_windows(&named_windows, &scope, ctes);
         let mut columns = Vec::new();
+        let mut unexpanded = false;
         for item in &select.projection {
             match item {
                 SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
@@ -1638,7 +1640,15 @@ impl Binder<'_, '_> {
                             location(item),
                         );
                     }
-                    columns.extend(self.wildcard(scope.columns.clone(), options, location(item)));
+                    if self.charge_wildcard(scope.columns.len()) {
+                        columns.extend(self.wildcard(
+                            scope.columns.clone(),
+                            options,
+                            location(item),
+                        ));
+                    } else {
+                        unexpanded = true;
+                    }
                 }
                 SelectItem::QualifiedWildcard(
                     SelectItemQualifiedWildcardKind::ObjectName(qualifier),
@@ -1650,7 +1660,12 @@ impl Binder<'_, '_> {
                         .iter()
                         .filter(|r| r.aliases.contains(&key))
                         .collect();
-                    if matches.len() == 1 && !matches[0].unknown {
+                    if matches.len() == 1
+                        && !matches[0].unknown
+                        && !self.charge_wildcard(matches[0].columns.len())
+                    {
+                        unexpanded = true;
+                    } else if matches.len() == 1 && !matches[0].unknown {
                         columns.extend(self.wildcard(
                             matches[0].columns.clone(),
                             options,
@@ -1736,7 +1751,7 @@ impl Binder<'_, '_> {
                 location(select),
             );
         }
-        let unknown = scope.relations.iter().any(|r| r.unknown);
+        let unknown = unexpanded || scope.relations.iter().any(|r| r.unknown);
         (
             Relation {
                 columns,
@@ -1850,6 +1865,13 @@ impl Binder<'_, '_> {
         let sources = self.named_window_expression_sources(expression, windows, scope, ctes, stack);
         stack.pop();
         sources
+    }
+
+    /// `*`가 복제할 컬럼을 예산에서 뺀다. 거짓이면 펼치지 않고 출력을 모르는 관계로 둔다.
+    ///
+    /// `SELECT *, *`를 겹치면 컬럼 수가 단계마다 두 배가 되므로 복제하기 전에 센다.
+    fn charge_wildcard(&mut self, columns: usize) -> bool {
+        self.charge(columns.saturating_mul(COLUMN_COPY_COST))
     }
 
     fn wildcard(
@@ -2432,13 +2454,24 @@ impl Binder<'_, '_> {
             if !self.charge(visible) {
                 return Sources::new();
             }
-            let candidates: Vec<_> = if qualifier.is_empty() {
-                scope.columns.iter().filter(|c| &c.name == column).collect()
+            let named: Vec<&Relation> = if qualifier.is_empty() {
+                Vec::new()
             } else {
                 scope
                     .relations
                     .iter()
                     .filter(|r| r.aliases.iter().any(|a| a == qualifier))
+                    .collect()
+            };
+            // 한정한 이름은 고른 관계의 컬럼과도 하나씩 견준다.
+            if !self.charge(named.iter().map(|r| r.columns.len()).sum()) {
+                return Sources::new();
+            }
+            let candidates: Vec<_> = if qualifier.is_empty() {
+                scope.columns.iter().filter(|c| &c.name == column).collect()
+            } else {
+                named
+                    .iter()
                     .flat_map(|r| &r.columns)
                     .filter(|c| &c.name == column)
                     .collect()
@@ -2446,10 +2479,7 @@ impl Binder<'_, '_> {
             let unknown = if qualifier.is_empty() {
                 scope.relations.iter().any(|r| r.unknown)
             } else {
-                scope
-                    .relations
-                    .iter()
-                    .any(|r| r.aliases.iter().any(|a| a == qualifier) && r.unknown)
+                named.iter().any(|r| r.unknown)
             };
             if candidates.len() == 1 && !unknown && !candidates[0].unknown {
                 return candidates[0].sources.clone();
@@ -2466,12 +2496,7 @@ impl Binder<'_, '_> {
                 return Sources::new();
             }
             // 로컬 별칭이 존재하면 컬럼 누락을 외부 동명 별칭으로 덮지 않는다.
-            if !qualifier.is_empty()
-                && scope
-                    .relations
-                    .iter()
-                    .any(|r| r.aliases.iter().any(|a| a == qualifier))
-            {
+            if !named.is_empty() {
                 break;
             }
             current = scope.outer.as_deref();
@@ -2923,6 +2948,22 @@ impl DmlAnalyzer<'_, '_> {
             TableObject::TableFunction(_) => None,
         }
         .filter(|_| self.allow_local_temps);
+        let inserted = self.insert_source(insert, &target, local_target.as_deref());
+        if let Some(on) = &insert.on {
+            self.upsert(insert, on, &target, local_target.as_deref(), inserted);
+        }
+    }
+
+    /// INSERT의 원천을 해석하고 대상 컬럼 순서대로 넣는 값을 돌려준다.
+    ///
+    /// 원천이나 컬럼 목록을 모르면 모든 컬럼의 값을 모르는 것으로 둔다. 목록에 없는 컬럼은 기본값이라 출처가 없다.
+    fn insert_source(
+        &mut self,
+        insert: &sqlparser::ast::Insert,
+        target: &Relation,
+        local_target: Option<&[String]>,
+    ) -> Vec<Column> {
+        let unknown = || inserted_row(self.binder.catalog.dialect, target, &insert.columns, None);
         let mut scope = Scope::default();
         scope.add(target.clone());
         let visible = Rc::new(scope.clone());
@@ -2933,25 +2974,32 @@ impl DmlAnalyzer<'_, '_> {
                     "SG_DML_SOURCE_SHAPE",
                     "INSERT SELECT source shape is unresolved; target lineage omitted",
                 );
-                return;
+                return unknown();
             }
-            if let Some(local_target) = &local_target {
+            let inserted = inserted_row(
+                self.binder.catalog.dialect,
+                target,
+                &insert.columns,
+                Some(&result.columns),
+            );
+            if let Some(local_target) = local_target {
                 self.append_local_columns(local_target, &insert.columns, &result.columns);
-                return;
+                return inserted;
             }
-            let target_columns =
-                self.target_columns(&target, &insert.columns, result.columns.len());
+            let target_columns = self.target_columns(target, &insert.columns, result.columns.len());
             let Some(target_columns) = target_columns else {
-                return;
+                return inserted;
             };
             for (target_column, output) in target_columns.into_iter().zip(result.columns) {
                 self.value_effect(target_column, &output.sources, output.location);
             }
-            return;
+            return inserted;
         }
         if !insert.assignments.is_empty() {
             let scope = Rc::new(scope);
+            let mut inserted = default_row(target);
             for assignment in &insert.assignments {
+                let before = self.binder.diagnostics.len();
                 let sources = self.binder.visit(
                     &assignment.value,
                     &scope,
@@ -2960,29 +3008,129 @@ impl DmlAnalyzer<'_, '_> {
                     &[],
                     &BTreeMap::new(),
                 );
-                if let Some(local_target) = &local_target {
-                    let Some(position) = self
-                        .assignment_positions(&target, &assignment.target)
-                        .and_then(|positions| (positions.len() == 1).then_some(positions[0]))
-                    else {
-                        continue;
-                    };
-                    self.merge_local_column(local_target, position, &sources, false);
-                    continue;
-                }
-                let Some(target_column) = self.assignment_target(&target, &assignment.target)
+                let unknown = self.binder.unresolved_since(before);
+                let Some(position) = self
+                    .assignment_positions(target, &assignment.target)
+                    .and_then(|positions| (positions.len() == 1).then_some(positions[0]))
                 else {
                     continue;
                 };
-                self.value_effect(target_column, &sources, None);
+                inserted[position].sources = sources.clone();
+                inserted[position].unknown = unknown;
+                if let Some(local_target) = local_target {
+                    self.merge_local_column(local_target, position, &sources, false);
+                } else if let Some(target_column) = self.physical_column_at(target, position) {
+                    self.value_effect(target_column, &sources, None);
+                }
             }
-            return;
+            return inserted;
         }
         if insert.source.is_none() {
             self.note(
                 "SG_DML_SOURCE_SHAPE",
                 "INSERT has no explicit value source; generated/default target shape is omitted",
             );
+        }
+        unknown()
+    }
+
+    /// `ON CONFLICT DO UPDATE`·`ON DUPLICATE KEY UPDATE`의 대입을 UPDATE와 같은 규칙으로 해석한다.
+    ///
+    /// 넣으려던 행은 `EXCLUDED`(PostgreSQL·SQLite), `VALUES(컬럼)`이나 행 별칭(MySQL)으로 읽는다. 그 컬럼의 출처는
+    /// INSERT 원천의 출처다.
+    fn upsert(
+        &mut self,
+        insert: &sqlparser::ast::Insert,
+        on: &OnInsert,
+        target: &Relation,
+        local_target: Option<&[String]>,
+        inserted: Vec<Column>,
+    ) {
+        let dialect = self.binder.catalog.dialect;
+        let mut scope = Scope::default();
+        scope.add(target.clone());
+        let row = |aliases: Vec<Vec<String>>, columns: Vec<Column>| Relation {
+            aliases,
+            columns,
+            unknown: false,
+        };
+        // 넣으려던 행의 컬럼은 한정해서만 읽는다. `scope.columns`에 더하면 한정하지 않은 대상 컬럼이 모호해진다.
+        match on {
+            OnInsert::OnConflict(conflict) => {
+                let OnConflictAction::DoUpdate(update) = &conflict.action else {
+                    return;
+                };
+                let aliases = ["excluded", "EXCLUDED"]
+                    .map(|spelling| vec![name(dialect, &Ident::new(spelling))]);
+                scope.relations.push(row(aliases.to_vec(), inserted));
+                let scope = Rc::new(scope);
+                for assignment in &update.assignments {
+                    self.update_assignment(target, local_target, assignment, &scope);
+                }
+                if let Some(selection) = &update.selection {
+                    self.binder.visit(
+                        selection,
+                        &scope,
+                        &self.ctes,
+                        "predicate",
+                        &[],
+                        &BTreeMap::new(),
+                    );
+                }
+            }
+            OnInsert::DuplicateKeyUpdate(assignments) => {
+                self.add_insert_select_sources(insert, &mut scope);
+                if let Some(alias) = &insert.insert_alias {
+                    let columns = match alias.col_aliases.as_deref() {
+                        None | Some([]) => inserted.clone(),
+                        Some(names) => {
+                            let renamed =
+                                renamed_row(dialect, target, &insert.columns, names, &inserted);
+                            scope.columns.extend(renamed.iter().cloned());
+                            renamed
+                        }
+                    };
+                    let aliases = vec![self.binder.parts(&alias.row_alias)];
+                    scope.relations.push(row(aliases, columns));
+                }
+                let values = vec![vec![name(dialect, &Ident::new(INSERTED_ROW))]];
+                scope.relations.push(row(values, inserted));
+                let scope = Rc::new(scope);
+                for assignment in assignments {
+                    let assignment = with_inserted_row_references(dialect, assignment);
+                    self.update_assignment(target, local_target, &assignment, &scope);
+                }
+            }
+            _ => self.note(
+                "SG_DML_TARGET_SHAPE",
+                "INSERT conflict action is not supported; its column effects are omitted",
+            ),
+        }
+    }
+
+    /// MySQL의 `INSERT … SELECT … ON DUPLICATE KEY UPDATE`는 SELECT의 FROM 관계도 읽는다.
+    fn add_insert_select_sources(&mut self, insert: &sqlparser::ast::Insert, scope: &mut Scope) {
+        let Some(query) = &insert.source else {
+            return;
+        };
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            return;
+        };
+        let (before, exhausted) = (self.binder.diagnostics.len(), self.binder.exhausted);
+        let bound;
+        let ctes = match &query.with {
+            Some(with) => {
+                bound = self.binder.bind_ctes(with, Some(&self.ctes), None);
+                &bound
+            }
+            None => &self.ctes,
+        };
+        for from in &select.from {
+            self.binder.join(from, scope, ctes);
+        }
+        // 원천을 해석할 때 같은 진단을 이미 남겼다.
+        if self.binder.exhausted == exhausted {
+            self.binder.diagnostics.truncate(before);
         }
     }
 
@@ -3732,6 +3880,127 @@ impl DmlAnalyzer<'_, '_> {
     fn note_diagnostic(&mut self, diagnostic: Diagnostic) {
         self.partial = true;
         self.diagnostics.push(diagnostic);
+    }
+}
+
+/// MySQL `VALUES(컬럼)`을 넣으려던 행의 컬럼 읽기로 바꿔 쓸 때의 관계 이름이다. 예약어라 사용자 별칭과 겹치지 않는다.
+const INSERTED_ROW: &str = "values";
+
+/// 대상의 컬럼마다 기본값을 넣는 행이다.
+fn default_row(target: &Relation) -> Vec<Column> {
+    target
+        .columns
+        .iter()
+        .map(|column| Column {
+            name: column.name.clone(),
+            ..Column::default()
+        })
+        .collect()
+}
+
+/// INSERT가 값을 넣는 대상 컬럼의 위치를 목록 순서대로 돌려준다. 목록이 없으면 대상의 모든 컬럼이다.
+fn inserted_positions(dialect: &str, target: &Relation, names: &[Ident]) -> Option<Vec<usize>> {
+    if target.unknown {
+        return None;
+    }
+    if names.is_empty() {
+        return Some((0..target.columns.len()).collect());
+    }
+    names
+        .iter()
+        .map(|ident| {
+            let wanted = column_name(dialect, ident);
+            target
+                .columns
+                .iter()
+                .position(|column| column.name == wanted)
+        })
+        .collect()
+}
+
+/// INSERT가 넣는 행을 대상 컬럼 순서로 만든다. 값과 컬럼의 짝을 모르면 모든 컬럼을 모르는 값으로 둔다.
+fn inserted_row(
+    dialect: &str,
+    target: &Relation,
+    names: &[Ident],
+    outputs: Option<&[Column]>,
+) -> Vec<Column> {
+    let mut row = default_row(target);
+    let positions = inserted_positions(dialect, target, names);
+    match (positions, outputs) {
+        (Some(positions), Some(outputs)) if positions.len() == outputs.len() => {
+            for (position, output) in positions.into_iter().zip(outputs) {
+                row[position].sources = output.sources.clone();
+                row[position].unknown = output.unknown;
+            }
+        }
+        _ => row.iter_mut().for_each(|column| column.unknown = true),
+    }
+    row
+}
+
+/// MySQL 행 별칭의 컬럼 이름(`AS n(x, y)`)을 INSERT 컬럼 순서대로 붙인 행이다.
+fn renamed_row(
+    dialect: &str,
+    target: &Relation,
+    names: &[Ident],
+    aliases: &[Ident],
+    inserted: &[Column],
+) -> Vec<Column> {
+    let positions = inserted_positions(dialect, target, names)
+        .filter(|positions| positions.len() == aliases.len());
+    aliases
+        .iter()
+        .enumerate()
+        .map(|(index, alias)| Column {
+            name: column_name(dialect, alias),
+            ..match &positions {
+                Some(positions) => inserted[positions[index]].clone(),
+                None => Column {
+                    unknown: true,
+                    ..Column::default()
+                },
+            }
+        })
+        .collect()
+}
+
+/// `VALUES(컬럼)`을 넣으려던 행의 컬럼 읽기로 바꾼 대입이다.
+fn with_inserted_row_references(dialect: &str, assignment: &Assignment) -> Assignment {
+    let mut assignment = assignment.clone();
+    let _ = visit_expressions_mut(&mut assignment.value, |expr: &mut Expr| {
+        if let Some(column) = inserted_column(dialect, expr) {
+            let row = Ident::with_span(column.span, INSERTED_ROW);
+            *expr = Expr::CompoundIdentifier(vec![row, column]);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    assignment
+}
+
+/// `VALUES(컬럼)`·MariaDB `VALUE(컬럼)`이 읽는 컬럼이다. 한정한 이름이면 마지막 부분이다.
+fn inserted_column(dialect: &str, expr: &Expr) -> Option<Ident> {
+    let Expr::Function(function) = expr else {
+        return None;
+    };
+    let [ObjectNamePart::Identifier(name)] = function.name.0.as_slice() else {
+        return None;
+    };
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))] = list.args.as_slice() else {
+        return None;
+    };
+    let reads_row = name.value.eq_ignore_ascii_case("VALUES")
+        || dialect == "mariadb" && name.value.eq_ignore_ascii_case("VALUE");
+    if name.quote_style.is_some() || !reads_row {
+        return None;
+    }
+    match argument {
+        Expr::Identifier(column) => Some(column.clone()),
+        Expr::CompoundIdentifier(parts) => parts.last().cloned(),
+        _ => None,
     }
 }
 

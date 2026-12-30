@@ -771,6 +771,8 @@ fn is_absent_from_postgres(name: &str) -> bool {
             | "ucase"
             | "uncompress"
             | "unix_timestamp"
+            | "value"
+            | "values"
             | "week"
             | "weekday"
             | "year"
@@ -1183,7 +1185,7 @@ pub(crate) fn is_builtin_function(name: &str) -> bool {
             // 기타 흔한 것
             | "count_big" | "checksum_agg" | "grouping" | "grouping_id" | "sha1" | "sha2"
             | "compress" | "uncompress" | "crc32" | "inet_aton" | "inet_ntoa" | "is_ipv4"
-            | "is_ipv6" | "name_const" | "sleep" | "get_lock" | "release_lock" | "pg_sleep"
+            | "is_ipv6" | "name_const" | "values" | "value" | "sleep" | "get_lock" | "release_lock" | "pg_sleep"
             | "generate_series" | "unnest" | "array_length" | "cardinality" | "string_to_array"
             | "array_to_string" | "regexp_replace" | "regexp_matches" | "pg_get_userbyid"
             | "pg_table_is_visible" | "pg_function_is_visible" | "has_table_privilege"
