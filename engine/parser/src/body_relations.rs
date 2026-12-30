@@ -13,9 +13,10 @@ use schemagraph_core::EdgeKind;
 
 use super::identifiers::Folding;
 use super::{
-    copy_to_table, created_relation, is_rejected_delete, is_sqlserver_transition_relation,
-    qualified_write_targets, read_exclusions, relation_name_key, relation_name_parts,
-    table_function, using_alias_references, write_targets_shallow, CollectRules, ParsedTrigger,
+    copy_to_table, created_relation, inline_view_target, is_rejected_delete,
+    is_sqlserver_transition_relation, qualified_write_targets, read_exclusions, relation_name_key,
+    relation_name_parts, table_function, using_alias_references, write_targets_shallow,
+    CollectRules, ParsedTrigger,
 };
 
 /// 컬럼 해석과 같은 인용 규칙을 본문의 관계·호출 이름에도 적용한다.
@@ -161,8 +162,12 @@ pub(super) fn collect_reads(
             let inside_rejected = self.rejected.last().copied().unwrap_or(false);
             self.rejected
                 .push(inside_rejected || is_rejected_delete(statement, self.rules));
+            // 인라인 뷰 대상은 뷰의 질의가 그 관계를 읽는다(`read_exclusions`와 같은 규칙).
             self.qualified_writes
-                .push(qualified_write_targets(statement, self.rules));
+                .push(match inline_view_target(statement, self.rules) {
+                    Some(_) => Vec::new(),
+                    None => qualified_write_targets(statement, self.rules),
+                });
             // COPY TO의 원본 테이블은 visitor가 관계로 방문하지 않는 자리라
             // 같은 관계 판정을 직접 적용한다.
             if let Some(source) = copy_to_table(statement) {

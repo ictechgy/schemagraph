@@ -26,15 +26,17 @@ use schemagraph_source::document::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// 6: 분석 진단이 싣지 못한 후보 수(`omitted_candidates`)를 담는다. 5 이하의 항목은 후보를 상한 없이 실어 cold
+/// 7: 루틴·트리거의 구조화 진단을 묶은 note와 upsert 갱신의 컬럼 간선을 담는다. 6 이하의 항목은 둘 다 없어 cold
 /// 해석과 다르므로 읽지 않는다.
+/// (6: 분석 진단이 싣지 못한 후보 수(`omitted_candidates`)를 담는다. 5 이하의 항목은 후보를 상한 없이 실어 cold
+/// 해석과 다르므로 읽지 않는다.)
 /// (5: 분석 진단이 모호한 참조의 후보 정점(`candidates`)을 싣는다. 4 이하의 항목은 후보가
 /// 없어 cold 해석과 다른 그래프를 복원하므로 읽지 않는다.)
 /// (4: payload를 키 없는 SHA-256 `checksum` 대신 사용자별 비밀 키의 HMAC-SHA256 `tag`로
 /// 인증한다. 공개된 재료(실행 파일·문서)만으로 다시 계산한 위조 항목이 hit가 되지 않게
 /// 하기 위해서다. 3 이하의 항목은 namespace가 달라 읽지 않으므로 한 번 miss가 나고 다시 쓴다.)
 /// (3: notes를 정렬하지 않고 parser 순서로 저장한다.)
-const CACHE_FORMAT_VERSION: u32 = 6;
+const CACHE_FORMAT_VERSION: u32 = 7;
 const MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 const CACHE_SUFFIX: &str = ".json";

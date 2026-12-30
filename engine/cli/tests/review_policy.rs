@@ -1370,3 +1370,72 @@ fn a_dependency_follows_the_kind_of_the_object_it_resolves_to() {
         assert!(found.is_empty(), "{old:?} -> {new:?}: {found:?}");
     }
 }
+
+/// 반복문 안의 임시 테이블 계보는 확정이 아니다. 완전 분석을 요구한 검토가 그것을 기준선으로 승인하지 않는다.
+#[test]
+fn a_repeat_loop_over_a_temporary_table_does_not_approve_a_baseline() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("catalog.json");
+    let baseline = directory.path().join("baseline.json");
+    for (open, close, code) in [("lp: REPEAT", "UNTIL x > 1 END REPEAT lp;", 2), ("", "", 0)] {
+        with_objects(
+            &path,
+            "mysql",
+            vec![
+                object("t1", "table", &["id", "a"], vec![]),
+                object("t2", "table", &["id", "a"], vec![]),
+            ],
+        );
+        edit_document(&path, |doc| {
+            doc["schemas"][0]["routines"] = json!([{
+                "name": "p", "kind": "procedure", "language": "sql",
+                "body": format!("BEGIN DECLARE x INT DEFAULT 0; CREATE TEMPORARY TABLE tmp AS SELECT id FROM t1; {open} INSERT INTO t2(id) SELECT id FROM tmp; INSERT INTO tmp(id) SELECT a FROM t1; SET x = x + 1; {close} END")
+            }]);
+        });
+        let target = baseline.to_str().unwrap();
+        let output = run(
+            &path,
+            &path,
+            &["--require-complete", "--write-baseline", target],
+        );
+        assert_eq!(output.status.code(), Some(code), "{open:?}: {output:?}");
+        assert_eq!(baseline.exists(), code == 0, "{open:?}");
+    }
+}
+
+/// `ON CONFLICT DO UPDATE`만 쓰는 컬럼을 지우면 그 루틴이 영향에 든다.
+#[test]
+fn removing_a_column_written_only_by_an_upsert_reports_the_routine() {
+    let directory = tempfile::tempdir().unwrap();
+    let before = directory.path().join("before.json");
+    let after = directory.path().join("after.json");
+    let write = |path: &Path, columns: &[&str], action: &str| {
+        with_objects(
+            path,
+            "postgres",
+            vec![object("t1", "table", columns, vec![])],
+        );
+        edit_document(path, |doc| {
+            doc["schemas"][0]["routines"] = json!([{
+                "name": "p", "kind": "procedure", "language": "sql",
+                "body": format!("INSERT INTO app.t1(id) VALUES (1) ON CONFLICT (id) {action}")
+            }]);
+        });
+    };
+    for (action, impacted) in [("DO UPDATE SET a = 1", true), ("DO NOTHING", false)] {
+        write(&before, &["id", "a"], action);
+        write(&after, &["id"], action);
+        let report = json_output(&run(&before, &after, &[]));
+        let removed = report["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|change| change["change"] == "column-removed")
+            .unwrap_or_else(|| panic!("{report}"));
+        assert_eq!(
+            removed["impacted"].to_string().contains("app.p"),
+            impacted,
+            "{action}: {report}"
+        );
+    }
+}

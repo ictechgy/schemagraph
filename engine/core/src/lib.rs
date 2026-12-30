@@ -13,7 +13,9 @@ mod diagnostics;
 mod merge;
 pub use merge::{merge_graphs, merged_sources, namespaced_id, split_namespaced_id};
 mod schema_metadata;
-pub use diagnostics::{AnalysisState, Diagnostic, ObjectAnalysis, Origin, SourceLocation};
+pub use diagnostics::{
+    cap_candidates, AnalysisState, Diagnostic, ObjectAnalysis, Origin, SourceLocation,
+};
 pub use schema_metadata::{ColumnMetadata, ForeignKeyMetadata, IndexMetadata, SchemaMetadata};
 
 /// SQL 근거를 실제 간선에만 연결하기 위한 식별 키다.
@@ -55,7 +57,35 @@ pub enum VertexKind {
     Query,
 }
 
+/// SQL의 한 자리에서 같은 이름으로 서로 바꿔 쓸 수 있는 정점 종류의 묶음이다.
+///
+/// `FROM orders`는 함수 `orders()`를 가리킬 수 없고 `orders()` 호출은 테이블을 가리킬 수 없다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReferenceClass {
+    /// 테이블·뷰·시노님·시퀀스. 시퀀스도 `SELECT last_value FROM q`로 읽으므로 관계와 가르지 않는다.
+    Relation,
+    /// 함수·프로시저·패키지.
+    Routine,
+    /// 이름으로 읽거나 부르는 대상이 아닌 정점.
+    Other,
+}
+
 impl VertexKind {
+    /// 이름이 같은 다른 정점과 바꿔 가리킬 수 있는 종류의 묶음.
+    pub fn reference_class(self) -> ReferenceClass {
+        match self {
+            VertexKind::Table
+            | VertexKind::View
+            | VertexKind::MaterializedView
+            | VertexKind::Synonym
+            | VertexKind::Sequence => ReferenceClass::Relation,
+            VertexKind::Function | VertexKind::Procedure | VertexKind::Package => {
+                ReferenceClass::Routine
+            }
+            _ => ReferenceClass::Other,
+        }
+    }
+
     /// 이 정점이 속하는 집계 레벨.
     pub fn level(self) -> Level {
         match self {

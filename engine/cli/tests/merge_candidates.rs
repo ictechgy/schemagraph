@@ -97,3 +97,129 @@ fn merged_graph_keeps_ambiguous_call_candidates_for_dead() {
         "{report}"
     );
 }
+
+/// 인자 타입만 다른 `calc` 오버로드 `count`개와 그것을 부르는 `caller`.
+fn overloaded(count: usize) -> Value {
+    let mut routines = vec![
+        json!({"name": "caller", "kind": "function", "language": "sql", "body": "SELECT calc(1)"}),
+    ];
+    routines.extend((0..count).map(|i| {
+        json!({"name": "calc", "kind": "function", "language": "sql",
+               "signature": format!("t{i:03}"), "body": "SELECT 1"})
+    }));
+    json!(routines)
+}
+
+fn candidate_ids(report: &Value) -> Vec<&str> {
+    report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|candidate| candidate["id"].as_str().unwrap())
+        .collect()
+}
+
+/// 후보를 일부만 실은 진단은 이름으로 나머지를 되찾는다. 다른 DB의 동명 routine은 그 이름이 아니다.
+#[test]
+fn capped_candidates_do_not_reach_another_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    document(
+        root,
+        "other.json",
+        "other",
+        json!([{"name": "calc", "kind": "function", "language": "sql",
+                "signature": "integer", "body": "SELECT 1"}]),
+    );
+    for count in [64, 65, 100] {
+        document(root, "app.json", "app", overloaded(count));
+        let (code, _) = run(
+            root,
+            &["merge", "app.json", "other.json", "-o", "graph.json"],
+        );
+        assert_eq!(code, 0);
+        let (code, report) = run(
+            root,
+            &[
+                "dead",
+                "-g",
+                "graph.json",
+                "--retain",
+                "app::public.caller",
+                "--strict",
+            ],
+        );
+        // 같은 DB의 오버로드는 싣지 못한 것까지 살아 있고, 다른 DB의 함수만 후보다.
+        assert_eq!(code, 1, "{count}: {report}");
+        assert_eq!(
+            candidate_ids(&report),
+            ["other::public.calc(integer)"],
+            "{count}"
+        );
+        assert!(
+            report["limitations"].as_array().unwrap().iter().any(|note| note
+                == &json!(format!("routines named by ambiguous overloaded calls: {count}; each is kept while a live caller may reach it"))),
+            "{count}: {report}"
+        );
+    }
+}
+
+/// `FROM orders`가 가리킬 수 있는 것은 관계다. 같은 이름의 함수는 후보를 싣지 못했어도 불리지 않는다.
+#[test]
+fn capped_relation_candidates_do_not_name_a_routine() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for count in [64, 65] {
+        let mut schemas: Vec<Value> = (0..count)
+            .map(|i| {
+                json!({"name": format!("s{i:03}"), "routines": [], "objects": [{
+                    "name": "orders", "kind": "table", "constraints": [], "indexes": [], "triggers": [],
+                    "columns": [{"name": "id", "data_type": "integer", "nullable": false,
+                                 "ordinal": 1, "pk_position": 1}]}]})
+            })
+            .collect();
+        schemas.push(json!({"name": "tools", "objects": [], "routines": [
+            {"name": "keeper", "kind": "function", "language": "plpgsql",
+             "body": "BEGIN SET LOCAL search_path = s000; PERFORM count(*) FROM orders; END"},
+            {"name": "orders", "kind": "function", "language": "sql", "body": "SELECT 1"}
+        ]}));
+        let value = json!({
+            "version": 1, "reader": "fixture", "dialect": "postgres", "limitations": [],
+            "schemas": schemas
+        });
+        fs::write(
+            root.join("catalog.json"),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+        let (code, _) = run(
+            root,
+            &["scan", "--document", "catalog.json", "-o", "graph.json"],
+        );
+        assert_eq!(code, 0);
+        let graph: Value =
+            serde_json::from_slice(&fs::read(root.join("graph.json")).unwrap()).unwrap();
+        // 전제: 관계 후보를 실은 진단이 있다.
+        let shown = graph["analysis"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|analysis| analysis["diagnostics"].as_array().into_iter().flatten())
+            .filter_map(|diagnostic| diagnostic["candidates"].as_array())
+            .map(Vec::len)
+            .max();
+        assert_eq!(shown, Some(64), "{count}: {graph}");
+        let (_, report) = run(
+            root,
+            &["dead", "-g", "graph.json", "--retain", "tools.keeper"],
+        );
+        assert!(
+            candidate_ids(&report).contains(&"tools.orders"),
+            "{count}: {report}"
+        );
+        assert!(
+            !report.to_string().contains("ambiguous overloaded calls"),
+            "{report}"
+        );
+    }
+}

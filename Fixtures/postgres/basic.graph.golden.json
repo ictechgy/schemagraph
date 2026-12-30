@@ -907,7 +907,8 @@
     "track_functions=none \u2014 routine usage unavailable because function statistics are disabled",
     "member id collision: public.products.products_sku_key is already taken by another kind; the index vertex is split into public.products.products_sku_key@index",
     "routine public.dynamic_branch(flag boolean): 1 body statement(s) not extracted (dynamic SQL or non-SQL syntax); body edges incomplete",
-    "routine public.dynamic_cleanup(suffix text): 1 body statement(s) not extracted (dynamic SQL or non-SQL syntax); body edges incomplete"
+    "routine public.dynamic_cleanup(suffix text): 1 body statement(s) not extracted (dynamic SQL or non-SQL syntax); body edges incomplete",
+    "routine public.trg_orders_touch_fn: body analysis is partial and dependencies may be missing (SG_COLUMN_UNRESOLVED: 1); see its analysis diagnostics"
   ],
   "origins": [
     {

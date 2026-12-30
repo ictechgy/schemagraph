@@ -258,3 +258,64 @@ fn warm_cache_reparses_definitions_split_across_lines_when_their_relations_chang
         );
     }
 }
+
+/// 몸체에서 빠진 의존이 있으면 `query`·`impact`의 응답만 읽어도 알 수 있다. 캐시에서 읽은 몸체도 같다.
+#[test]
+fn query_and_impact_report_partial_bodies_from_cold_and_warm_caches() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let table = |name: &str| {
+        let columns: Vec<Value> = ["ID", "A"]
+            .iter()
+            .enumerate()
+            .map(|(i, column)| {
+                json!({"name": column, "data_type": "NUMBER", "nullable": true,
+                       "ordinal": i + 1, "pk_position": 0})
+            })
+            .collect();
+        json!({"name": name, "kind": "table", "constraints": [], "indexes": [], "triggers": [],
+               "columns": columns})
+    };
+    let write = |body: &str| {
+        let document = json!({
+            "version": 1, "reader": "fixture", "dialect": "oracle", "limitations": [],
+            "schemas": [{"name": "S", "objects": [table("T1"), table("T2")],
+                "routines": [{"name": "P", "kind": "procedure", "language": "plsql", "body": body}]}]
+        });
+        fs::write(
+            root.join("catalog.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+    };
+    let limitations = |graph: &str, args: [&str; 2]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_schemagraph"))
+            .current_dir(root)
+            .args(args)
+            .args(["-g", graph])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["complete"], true, "{report}");
+        report["limitations"].clone()
+    };
+    for (body, expected) in [
+        (
+            "BEGIN DELETE FROM (SELECT x.a, y.id AS b FROM t1 x JOIN t2 y ON x.id = y.id); END",
+            json!(["routine S.P: body analysis is partial and dependencies may be missing (SG_DML_TARGET_SHAPE: 1); see its analysis diagnostics"]),
+        ),
+        ("BEGIN DELETE FROM t1 WHERE id IN (SELECT id FROM t2); END", json!([])),
+    ] {
+        write(body);
+        let (cold, _) = scan(root, "cold.json", Some("cache"));
+        let (warm, stderr) = scan(root, "warm.json", Some("cache"));
+        assert!(stderr.contains("hits=1 misses=0"), "{stderr}");
+        assert!(cold == warm, "warm cache scan changed graph.json bytes");
+        for graph in ["cold.json", "warm.json"] {
+            for args in [["query", "S.P"], ["impact", "S.T1"]] {
+                assert_eq!(limitations(graph, args), expected, "{graph} {args:?}");
+            }
+        }
+    }
+}

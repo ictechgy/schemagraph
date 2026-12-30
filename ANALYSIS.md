@@ -130,15 +130,31 @@ keeps only candidates that name one of its vertices and reports how many it
 dropped.
 
 A diagnostic lists at most 64 candidates. When there are more, it also has
-`candidatesTotal` and `candidatesTruncated: true`, and the message gives the full
-count. `dead` then treats every vertex with the same name as a candidate, in any
-schema and ignoring letter case, so an overload left out of the list is never
-reported as unused.
+`candidatesTruncated: true` and the full count in `candidatesTotal`; the message
+may not repeat the count. `dead` then treats every vertex with the same name and
+the same kind of reference (relation or routine) as a candidate, in any schema
+and ignoring letter case, so an overload left out of the list is never reported
+as unused. In a merged graph this stays within the source of the listed
+candidates. When a name may mean either kind, the list keeps at least one of
+each. A graph file written before the limit keeps its full list when read and is
+cut when written again.
 
 Column resolution stops after 100,000,000 name comparisons in one view or
-routine. The object is `partial` with one `SG_SCOPE_LIMIT` diagnostic. Relations
-and calls after that point are still recorded; columns are not. A chain of about
+routine. A qualified name costs the columns of the relation it names, and `*`
+costs 64 comparisons for each column it copies. The object is `partial` with one
+`SG_SCOPE_LIMIT` diagnostic. Relations and calls after that point are still
+recorded; columns are not, and a later `*` is not expanded. A chain of about
 10,000 joins reaches the limit.
+
+When a routine or trigger body has diagnostics that mean a dependency may be
+missing and no other limitation states them, the graph gets one limitation for
+that body with the count of each code, for
+example `routine app.load: body analysis is partial and dependencies may be
+missing (SG_DML_TARGET_SHAPE: 1); see its analysis diagnostics`. `query` and
+`impact` therefore show it in `limitations`. Their `complete` still describes
+the traversal only. `SG_TEMPORAL_SELF_LINEAGE`, `SG_DML_CONTROL_FLOW` and
+`SG_DML_COPY` make a body partial without a missing dependency, so they do not
+add one.
 
 Commands with `--level` (for example `graph --level`) work on a projected graph,
 and candidates are projected like edge ends: each moves to the vertex that
@@ -331,7 +347,12 @@ predicate `reads`, and value-only `derives-from` edges for the supported static
 INSERT SELECT, CTAS/SELECT INTO, UPDATE, MERGE, and straight-line temp-table
 subset. Temporary symbols never create catalog vertices. A self-update such as
 `x = x + 1` records its read/write facts and `SG_TEMPORAL_SELF_LINEAGE`, with
-partial state instead of a fabricated physical self-edge. Implicit INSERT
+partial state instead of a fabricated physical self-edge. The assignments of
+`ON CONFLICT … DO UPDATE` and `ON DUPLICATE KEY UPDATE` are read like those of an
+UPDATE: `EXCLUDED`, `VALUES(column)` and a MySQL row alias stand for the inserted
+row, so their columns come from the INSERT source. A repeated statement that
+reads a temporary table is analyzed at each place it runs, and a `REPEAT` loop
+over one is partial like the other loops. Implicit INSERT
 destination shape and unknown procedural effects remain conservative. See
 [the independent DML corpus](DML-ACCURACY.md) and [external imports](EXTERNAL-SQL.md).
 
