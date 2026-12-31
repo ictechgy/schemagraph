@@ -677,6 +677,7 @@ pub(crate) enum ReviewOutputFormat {
     Json,
     Markdown,
     Sarif,
+    Agent,
 }
 
 pub(crate) struct ReviewOptions<'a> {
@@ -847,6 +848,13 @@ pub(crate) fn run_with_options(options: ReviewOptions<'_>) -> Result<i32> {
             ),
             None => print!("{}", schemagraph_export::review::to_markdown(&report)),
         },
+        ReviewOutputFormat::Agent => {
+            let policy = evaluation.as_ref().map(serde_json::to_value).transpose()?;
+            print!(
+                "{}",
+                schemagraph_export::agent::review(&report, policy.as_ref())
+            );
+        }
         ReviewOutputFormat::Json => {
             let value = match &evaluation {
                 Some(evaluation) => schemagraph_export::review::to_value_with_policy(

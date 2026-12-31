@@ -149,6 +149,7 @@ JDBC 기본 수집 범위는 드라이버가 제공하는 스키마·테이블·
 | `query <name> --depth N` | 의존 대상과 의존자를 근거 간선과 함께 조회합니다. |
 | `impact <name>` | 변경의 영향을 받을 수 있는 의존자를 추적합니다. |
 | `impact <name>… --format language-traversal` | 여러 subject를 한 번에 탐색해 isthmus `language-traversal` 문서로 냅니다(한 방향은 `query --direction`). |
+| `impact <name> --format agent`, `review … --format agent` | 코딩 에이전트용 압축 텍스트를 냅니다. 객체마다 한 줄, 최대 20줄이며 생략한 수와 limitation 수를 함께 적습니다. |
 | `cycles` | 의존성 순환과 자기루프를 보고합니다. |
 | `dead` | 보존 루트·예외를 적용해 도달할 수 없는 뷰·루틴 후보를 보고합니다. |
 | `diagnostics` | SQL 분석 상태와 위치가 있는 미해결·미지원 진단을 보고합니다. |
