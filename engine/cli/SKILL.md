@@ -87,6 +87,10 @@ schemagraph serve --graph graph.json            # read-only MCP over one snapsho
   path. A `via` may be absent from a list cut by `max`. `edges` is not only the
   `via` edge: it lists every dependency kind seen between the neighbor and any
   expanded vertex; use `path` for the kinds on one specific path.
+- `impact <x> --format agent` and `review … --format agent` print compact text:
+  one object per line, nearest dependents or review-required changes first, at
+  most 20 lines. `... +N more`, `truncated:<reasons>` and `unknown: K
+  limitation(s)` mean the text is not the whole answer; use JSON for details.
 - `impact <x> <y>… --format language-traversal` (or `query … --direction
   dependencies|dependents --format language-traversal`) traverses several
   subjects in one pass and writes an isthmus `language-traversal` v1 document.

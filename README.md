@@ -159,6 +159,7 @@ read that file by default; use `--graph <path>` to select another snapshot.
 | `query <name> --depth N` | List dependencies and dependents, with supporting edges. |
 | `impact <name>` | Trace dependents that may be affected by a change. |
 | `impact <name>… --format language-traversal` | Trace several subjects in one pass as an isthmus `language-traversal` document (`query --direction` for one direction). |
+| `impact <name> --format agent`, `review … --format agent` | Print compact text for coding agents: one object per line, at most 20 lines, with omitted and limitation counts. |
 | `cycles` | Report dependency cycles and self-loops. |
 | `dead` | Report unreachable view/routine candidates, with declared retention roots and suppressions. |
 | `diagnostics` | Report SQL analysis state and located unresolved or unsupported constructs. |

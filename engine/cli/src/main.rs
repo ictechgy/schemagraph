@@ -442,6 +442,8 @@ enum ReportFormat {
     Json,
     /// isthmus language-traversal v1 document.
     LanguageTraversal,
+    /// Compact text for `impact` only: one object per line, at most 20 lines.
+    Agent,
 }
 
 /// `query --direction`의 CLI 값 — 와이어 라벨은 export가 소유한다.
@@ -498,6 +500,8 @@ enum ReviewFormat {
     Json,
     Markdown,
     Sarif,
+    /// Compact text: one changed object per line, at most 20 lines.
+    Agent,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -630,11 +634,14 @@ async fn run(cli: Cli) -> Result<i32> {
             };
             match report.format {
                 ReportFormat::Json => {
-                    let name = single_json_subject("query", &names, &report)?;
+                    let name = single_subject("query JSON", &names, &report)?;
                     if direction.is_some() {
                         bail!("--direction applies only to --format language-traversal; the default query JSON reports both directions");
                     }
                     query(name, &graph, depth, max, max_visited, max_examined_edges)
+                }
+                ReportFormat::Agent => {
+                    bail!("--format agent applies only to impact and review; use impact <name> --format agent, or drop --format for query JSON")
                 }
                 ReportFormat::LanguageTraversal => {
                     let direction = direction.ok_or_else(|| {
@@ -660,9 +667,19 @@ async fn run(cli: Cli) -> Result<i32> {
             max_examined_edges,
             report,
         } => match report.format {
-            ReportFormat::Json => {
-                let name = single_json_subject("impact", &names, &report)?;
-                impact(name, &graph, max, max_visited, max_examined_edges)
+            ReportFormat::Json | ReportFormat::Agent => {
+                let agent = report.format == ReportFormat::Agent;
+                let output = if agent {
+                    "impact agent output"
+                } else {
+                    "impact JSON"
+                };
+                let name = single_subject(output, &names, &report)?;
+                let budget = analysis::budget::Budget {
+                    max_visited,
+                    max_examined_edges,
+                };
+                impact(name, &graph, max, budget, agent)
             }
             ReportFormat::LanguageTraversal => {
                 let request = TraversalRequest {
@@ -750,6 +767,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 ReviewFormat::Json => review::ReviewOutputFormat::Json,
                 ReviewFormat::Markdown => review::ReviewOutputFormat::Markdown,
                 ReviewFormat::Sarif => review::ReviewOutputFormat::Sarif,
+                ReviewFormat::Agent => review::ReviewOutputFormat::Agent,
             },
             policy: policy.as_deref(),
             baseline: baseline.as_deref(),
@@ -1610,40 +1628,42 @@ fn query(
 }
 
 /// impact — query와 같은 resolve 경로를 타고, 결과만 역방향 클로저로 다르다.
+/// `agent`면 같은 보고를 JSON 대신 압축 텍스트로 쓰고, 종료 코드는 같다.
 fn impact(
     name: &str,
     path: &std::path::Path,
     max: usize,
-    max_visited: usize,
-    max_examined_edges: usize,
+    budget: analysis::budget::Budget,
+    agent: bool,
 ) -> Result<i32> {
     let cancel = cancellation::install()?;
     let graph = load_graph(path)?;
     match analysis::resolve(&graph, name) {
         Resolve::Found(id) => {
-            let report = analysis::budget::walk(
-                &graph,
-                &id,
-                u32::MAX,
-                max,
-                true,
-                analysis::budget::Budget {
-                    max_visited,
-                    max_examined_edges,
-                },
-                Some(cancel),
-            );
-            let value = export::budgeted_impact_to_value(
-                graph
-                    .vertex(&id)
-                    .expect("resolve verified the impact subject"),
-                &report,
-                graph.limitations(),
-            );
+            let report =
+                analysis::budget::walk(&graph, &id, u32::MAX, max, true, budget, Some(cancel));
+            let subject = graph
+                .vertex(&id)
+                .expect("resolve verified the impact subject");
+            if agent {
+                print!(
+                    "{}",
+                    export::agent::impact(subject, &report, graph.limitations())
+                );
+                return Ok(0);
+            }
+            let value = export::budgeted_impact_to_value(subject, &report, graph.limitations());
             println!("{}", serde_json::to_string_pretty(&value)?);
             Ok(0)
         }
         Resolve::NotFound { candidates } => {
+            if agent {
+                print!(
+                    "{}",
+                    export::agent::not_found(name, &candidates, graph.limitations())
+                );
+                return Ok(1);
+            }
             let value = export::not_found_value(name, &candidates, graph.limitations());
             println!("{}", serde_json::to_string_pretty(&value)?);
             Ok(1)
@@ -1651,15 +1671,11 @@ fn impact(
     }
 }
 
-/// 기본 JSON 형식의 subject 하나를 꺼낸다.
+/// 기본 JSON·agent 형식의 subject 하나를 꺼낸다. `output`은 오류 문구에 쓰는 출력 이름이다.
 ///
 /// 기본 `schemagraph-query`·`schemagraph-impact` 문서는 subject가 하나인 계약이라 여러
 /// 이름을 받지 않는다. language-traversal 전용 머리 값도 여기서 거절한다.
-fn single_json_subject<'a>(
-    command: &str,
-    names: &'a [String],
-    report: &ReportArgs,
-) -> Result<&'a str> {
+fn single_subject<'a>(output: &str, names: &'a [String], report: &ReportArgs) -> Result<&'a str> {
     let unused = [
         ("--project", report.project.is_some()),
         ("--revision", report.revision.is_some()),
@@ -1671,7 +1687,7 @@ fn single_json_subject<'a>(
     match names {
         [name] => Ok(name),
         _ => bail!(
-            "{command} JSON reports one subject but {} were given; pass one name, or add --format language-traversal for several",
+            "{output} reports one subject but {} were given; pass one name, or add --format language-traversal for several",
             names.len()
         ),
     }

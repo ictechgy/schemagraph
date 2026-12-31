@@ -13,6 +13,7 @@ use schemagraph_core::{Edge, EdgeKind, EvidenceLayer, Graph, Level, Vertex, Vert
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+pub mod agent;
 pub mod diagnostics;
 pub mod explain;
 pub mod html;

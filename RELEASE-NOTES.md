@@ -1,5 +1,7 @@
 # Unreleased
 
+- `impact` and `review` accept `--format agent`: compact text with one object per line, at most 20 lines, and counts of omitted objects and limitations. The default output is unchanged.
+
 # schemagraph 0.10.1 - 2026-12-30
 
 - MySQL, MariaDB and Db2 routine bodies no longer lose statements while reporting `complete`. `review --require-complete` could pass a change that broke such a routine.
