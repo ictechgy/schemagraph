@@ -1,5 +1,7 @@
 # Unreleased
 
+# schemagraph 0.11.0 - 2027-01-01
+
 - `impact` and `review` accept `--format agent`: compact text with one object per line, at most 20 lines, and counts of omitted objects and limitations. The default output is unchanged.
 
 # schemagraph 0.10.1 - 2026-12-30
