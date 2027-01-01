@@ -1,6 +1,6 @@
 # schemagraph
 
-릴리스 대상은 **0.10.1**이다. GitHub 바이너리·crates.io `schemagraph-cli`·Maven은 별도 배포 채널이므로 설치 전에 정확한 버전을 확인한다. [설치 안내](INSTALLATION.md)와 [Breaking 변경](RELEASE-NOTES.md)을 참고한다.
+릴리스 대상은 **0.11.0**이다. GitHub 바이너리·crates.io `schemagraph-cli`·Maven은 별도 배포 채널이므로 설치 전에 정확한 버전을 확인한다. [설치 안내](INSTALLATION.md)와 [Breaking 변경](RELEASE-NOTES.md)을 참고한다.
 
 SQLite SQL migration의 재현 가능한 전후 카탈로그 준비와 앱 계약 연결은
 [격리 migration capture](MIGRATION-CAPTURE.md)를 참고하세요.
@@ -34,7 +34,7 @@ schemagraph --version
 
 Cargo와 GitHub 바이너리는 별도로 게시되며 모든 버전이 모든 채널에 있지는 않습니다.
 crates.io에는 0.7.1·0.8.0·0.8.1이 없습니다(SQLite migration helper와 `merge`·`openlineage`는
-Cargo 사용자에게 0.10.1에서 처음 제공됐습니다). [설치 안내](INSTALLATION.md)의 같은 버전
+Cargo 사용자에게 0.11.0에서 처음 제공됐습니다). [설치 안내](INSTALLATION.md)의 같은 버전
 바이너리 archive나 source tag를 사용하고, crate 버전을 고정하기 전에
 [RELEASE-NOTES.md](RELEASE-NOTES.md#publication-channels)의 채널 표를 확인하세요.
 
