@@ -890,7 +890,7 @@ def tool_payload(result: dict[str, object]) -> object:
         parsed = json.loads(text)
     except json.JSONDecodeError as error:
         fail(f"MCP tool text content was not JSON: {error}")
-    if not result.get("isError") and isinstance(parsed, dict) and result.get("structuredContent") != parsed:
+    if "structuredContent" in result and result["structuredContent"] != parsed:
         fail("MCP tool result structuredContent must match text JSON")
     return parsed
 
