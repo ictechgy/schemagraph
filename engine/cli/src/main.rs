@@ -305,7 +305,12 @@ enum Command {
     /// Serve read-only MCP tools over one preloaded graph (stdio JSON-RPC; v1 standard alias: `mcp`).
     #[command(visible_alias = "mcp")]
     Serve {
-        #[arg(short, long, visible_alias = "graph-file", default_value = "graph.json")]
+        #[arg(
+            short,
+            long,
+            visible_alias = "graph-file",
+            default_value = "graph.json"
+        )]
         graph: PathBuf,
         /// Retention policy for the `dead` tool; schemagraph.toml is not read implicitly.
         #[arg(long)]
