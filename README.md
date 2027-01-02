@@ -9,7 +9,7 @@ Before you change a table or column, schemagraph traces the views, routines, and
 Run the demo in an empty directory with `sqlite3`. Install with Cargo below or skip the build with a [prebuilt binary](INSTALLATION.md#choose-an-artifact).
 
 ```sh
-cargo install --git https://github.com/ictechgy/schemagraph --tag v0.11.0 --locked schemagraph-cli
+cargo install --git https://github.com/ictechgy/schemagraph --tag v0.12.0 --locked schemagraph-cli
 sqlite3 shop.db 'CREATE TABLE orders(id INTEGER); CREATE VIEW sales AS SELECT id FROM orders;'
 schemagraph scan sqlite:shop.db
 schemagraph impact main.orders --format agent
@@ -48,7 +48,7 @@ For a larger example, load [the SQLite fixture](Fixtures/sqlite/basic.sql) with 
 <details>
 <summary>Installation, release channels, and older versions</summary>
 
-This guide targets **0.11.0**. Check `schemagraph --version` before using agent output. GitHub binaries, [Cargo packages](INSTALLATION.md), and [Maven artifacts](MAVEN.md) ship separately. When installing from a checkout, run `cargo install --path engine/cli --locked`.
+This guide targets **0.12.0**. Check `schemagraph --version` before using agent output. GitHub binaries, [Cargo packages](INSTALLATION.md), and [Maven artifacts](MAVEN.md) ship separately. When installing from a checkout, run `cargo install --path engine/cli --locked`.
 
 See the [release notes](RELEASE-NOTES.md) for breaking changes and the [channel history](RELEASE-NOTES.md#publication-channels) for gaps on crates.io (0.7.1, 0.8.0, 0.8.1). Earlier milestones include [request cancellation](ANALYSIS.md#trace-a-dependency) (0.4.2), Go probe `--url-env` (0.4.3), and the [review Action](REVIEW-ACTION.md) (v0.5.0).
 

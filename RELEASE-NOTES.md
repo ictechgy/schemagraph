@@ -1,5 +1,9 @@
 # Unreleased
 
+# schemagraph 0.12.0 - 2027-01-02
+
+- Align MCP server to the 9-tool common MCP v1 standard: add `mcp` alias for `serve` and `--graph-file` alias for `--graph`, `2025-11-25` unknown-version fallback, `-32700` oversized frame error, and dual `structuredContent` output.
+
 # schemagraph 0.11.0 - 2027-01-01
 
 - `impact` and `review` accept `--format agent`: compact text with one object per line, at most 20 lines, and counts of omitted objects and limitations. The default output is unchanged.

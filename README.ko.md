@@ -9,7 +9,7 @@
 Cargo와 `sqlite3`가 있으면 빈 디렉터리에서 실행해 보세요. 빌드 시간을 아끼려면 [바이너리](INSTALLATION.md#choose-an-artifact)를 설치하고 첫 줄을 건너뛰세요.
 
 ```sh
-cargo install --git https://github.com/ictechgy/schemagraph --tag v0.11.0 --locked schemagraph-cli
+cargo install --git https://github.com/ictechgy/schemagraph --tag v0.12.0 --locked schemagraph-cli
 sqlite3 shop.db 'CREATE TABLE orders(id INTEGER); CREATE VIEW sales AS SELECT id FROM orders;'
 schemagraph scan sqlite:shop.db
 schemagraph impact main.orders --format agent
@@ -48,7 +48,7 @@ schemagraph graph --format html > shop.html
 <details>
 <summary>설치 방법과 버전별 배포 이력</summary>
 
-이 문서는 **0.11.0** 기준입니다. 에이전트 형식을 쓰기 전에 `schemagraph --version`으로 버전을 확인하세요. GitHub 바이너리, [Cargo 패키지](INSTALLATION.md), [Maven 패키지](MAVEN.md)는 따로 배포합니다. 복제한 저장소에서 설치하려면 `cargo install --path engine/cli --locked`를 실행하세요.
+이 문서는 **0.12.0** 기준입니다. 에이전트 형식을 쓰기 전에 `schemagraph --version`으로 버전을 확인하세요. GitHub 바이너리, [Cargo 패키지](INSTALLATION.md), [Maven 패키지](MAVEN.md)는 따로 배포합니다. 복제한 저장소에서 설치하려면 `cargo install --path engine/cli --locked`를 실행하세요.
 
 호환성에 영향을 주는 변경은 [릴리스 노트](RELEASE-NOTES.md)에, crates.io에 없는 버전(0.7.1, 0.8.0, 0.8.1)은 [채널별 배포 이력](RELEASE-NOTES.md#publication-channels)에 정리돼 있습니다. [요청 취소](ANALYSIS.md#trace-a-dependency)는 v0.4.2, Go 프로브의 `--url-env`는 0.4.3, [검토용 GitHub Action](REVIEW-ACTION.md)은 v0.5.0부터 지원합니다.
 
