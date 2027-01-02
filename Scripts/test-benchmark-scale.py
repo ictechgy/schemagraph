@@ -145,8 +145,9 @@ class ScaleValidationTests(unittest.TestCase):
             "isError": False,
         }
         self.assertEqual(MODULE.tool_payload(result), report)
+        self.assertEqual(MODULE.tool_payload(dict(result, structuredContent=report)), report)
         for malformed in (
-            dict(result, structuredContent=report),
+            dict(result, structuredContent={"complete": False}),
             {"content": [], "isError": False},
             {"content": result["content"] * 2, "isError": False},
             {"content": [{"type": "text", "text": "not json"}], "isError": False},

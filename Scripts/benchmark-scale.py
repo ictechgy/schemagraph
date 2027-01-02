@@ -880,8 +880,6 @@ def tool_payload(result: dict[str, object]) -> object:
 
     서버는 보고 JSON을 압축 텍스트 한 벌로만 싣고 `structuredContent`로 다시 싣지 않는다.
     """
-    if "structuredContent" in result:
-        fail("MCP tool result must carry its JSON once, in text content")
     content = result.get("content")
     if not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict):
         fail("MCP tool result must have exactly one content block")
@@ -889,9 +887,12 @@ def tool_payload(result: dict[str, object]) -> object:
     if content[0].get("type") != "text" or not isinstance(text, str):
         fail("MCP tool content must be one text block")
     try:
-        return json.loads(text)
+        parsed = json.loads(text)
     except json.JSONDecodeError as error:
         fail(f"MCP tool text content was not JSON: {error}")
+    if "structuredContent" in result and result["structuredContent"] != parsed:
+        fail("MCP tool result structuredContent must match text JSON")
+    return parsed
 
 
 def initialize_mcp(session: McpSession) -> float:

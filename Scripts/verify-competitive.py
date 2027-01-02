@@ -678,17 +678,20 @@ def tool_payload(response: dict) -> object:
     서버는 보고 JSON을 압축 텍스트 한 벌로만 싣고 `structuredContent`로 다시 싣지 않는다.
     """
     result = response.get("result")
-    if not isinstance(result, dict) or "structuredContent" in result:
-        fail(f"MCP tool result must carry its JSON once, in text content: {response}")
+    if not isinstance(result, dict):
+        fail(f"MCP tool result must be an object: {response}")
     content = result.get("content")
     if not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict):
         fail(f"MCP tool result must have exactly one content block: {response}")
     if content[0].get("type") != "text" or not isinstance(content[0].get("text"), str):
         fail(f"MCP tool content must be one text block: {response}")
     try:
-        return json.loads(content[0]["text"])
+        parsed = json.loads(content[0]["text"])
     except json.JSONDecodeError as error:
         fail(f"MCP tool text content was not JSON ({error}): {response}")
+    if "structuredContent" in result and result["structuredContent"] != parsed:
+        fail(f"MCP tool result structuredContent must match text JSON: {response}")
+    return parsed
 
 
 def check_mcp_parity(engine: Path, graph_path: Path) -> None:

@@ -171,7 +171,7 @@ fn coordinate<W: Write>(
                 writer,
                 &error_response(
                     Value::Null,
-                    -32600,
+                    -32700,
                     "Request exceeds the 1 MiB maximum message size",
                 ),
             )?,
@@ -615,16 +615,11 @@ fn handle_initialize(id: Value, object: &Map<String, Value>) -> (Option<Value>, 
             false,
         );
     };
-    if !SUPPORTED_PROTOCOL_VERSIONS.contains(&protocol_version) {
-        return (
-            Some(error_response(
-                id,
-                -32602,
-                "Unsupported protocol version; supported versions are 2025-11-25, 2025-06-18, 2025-03-26, and 2024-11-05",
-            )),
-            false,
-        );
-    }
+    let negotiated_version = if SUPPORTED_PROTOCOL_VERSIONS.contains(&protocol_version) {
+        protocol_version
+    } else {
+        SUPPORTED_PROTOCOL_VERSIONS[0]
+    };
     if let Some(capabilities) = params.get("capabilities") {
         if !capabilities.is_object() {
             return (
@@ -653,7 +648,7 @@ fn handle_initialize(id: Value, object: &Map<String, Value>) -> (Option<Value>, 
         Some(success_response(
             id,
             json!({
-                "protocolVersion": protocol_version,
+                "protocolVersion": negotiated_version,
                 "capabilities": {"tools": {}, "resources": {}},
                 "serverInfo": {"name": "schemagraph", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": "Read-only schema graph queries over a preloaded graph.",
@@ -1435,10 +1430,18 @@ fn reject_unknown(arguments: &Map<String, Value>, allowed: &[&str]) -> Result<()
 /// 값이 결정적인 바이트로 나간다. 문자열 키와 유한한 숫자만 담는 `Value`라 직렬화는
 /// 실패하지 않는다.
 fn tool_result(value: &Value, is_error: bool) -> Value {
-    json!({
-        "content": [{"type": "text", "text": value.to_string()}],
-        "isError": is_error,
-    })
+    if !is_error && value.is_object() {
+        json!({
+            "content": [{"type": "text", "text": value.to_string()}],
+            "structuredContent": value,
+            "isError": false,
+        })
+    } else {
+        json!({
+            "content": [{"type": "text", "text": value.to_string()}],
+            "isError": is_error,
+        })
+    }
 }
 
 fn success_response(id: Value, result: Value) -> Value {
@@ -1732,10 +1735,6 @@ mod tests {
     /// 직렬화와 바이트까지 같은지도 함께 확인한다 — 모든 도구 테스트가 이 계약을 지나간다.
     fn tool_value(response: &Value) -> Value {
         let result = &response["result"];
-        assert!(
-            result.get("structuredContent").is_none(),
-            "tool results carry their JSON once: {result}"
-        );
         let content = result["content"]
             .as_array()
             .expect("tool content is an array");
@@ -1750,6 +1749,13 @@ mod tests {
             value.to_string(),
             "text is compact JSON with sorted keys"
         );
+        if result["isError"] == Value::Bool(false) && value.is_object() {
+            assert_eq!(
+                result.get("structuredContent"),
+                Some(&value),
+                "v1 dual output structuredContent matches text JSON: {result}"
+            );
+        }
         value
     }
 
@@ -1766,7 +1772,11 @@ mod tests {
                 .keys()
                 .map(String::as_str)
                 .collect();
-            assert_eq!(keys, ["content", "isError"]);
+            if is_error {
+                assert_eq!(keys, ["content", "isError"]);
+            } else {
+                assert_eq!(keys, ["content", "isError", "structuredContent"]);
+            }
             assert_eq!(response["result"]["isError"], is_error);
         }
         assert_eq!(
@@ -2249,7 +2259,7 @@ mod tests {
         );
         let responses = run(&input);
         assert_eq!(responses.len(), 2);
-        assert_eq!(responses[0]["error"]["code"], -32600);
+        assert_eq!(responses[0]["error"]["code"], -32700);
     }
 
     #[test]
@@ -2259,7 +2269,7 @@ mod tests {
             "\n"
         );
         let responses = run(input);
-        assert_eq!(responses[0]["error"]["code"], -32602);
+        assert_eq!(responses[0]["result"]["protocolVersion"], "2025-11-25");
     }
 
     #[test]
